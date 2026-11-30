@@ -40,7 +40,7 @@ import torch.nn as nn
 import torch_harmonics as th
 from torch_harmonics.fft import rfft
 from torch_harmonics.grid import _rejects_legacy_signature, require_regular_grid
-from torch_harmonics.sht import _analysis_contraction, _blocks, _real_and_imaginary
+from torch_harmonics.sht import _analysis_contraction, _blocks, _real_and_imaginary, _scale_nyquist
 from torch_harmonics.utils import recast_buffers_for
 
 
@@ -183,7 +183,8 @@ class ShallowWaterSolver(nn.Module):
 
     def divspec(self, ugrid):
         """Compute only the divergence from velocity field, i.e. vrtdivspec(ugrid)[1] without the vorticity contractions."""
-        x = _real_and_imaginary(rfft(ugrid, nmodes=self.vsht.mmax, dim=-1, norm="forward").transpose(-1, -2))
+        x = rfft(ugrid, nmodes=self.vsht.mmax, dim=-1, norm="forward")
+        x = _real_and_imaginary(_scale_nyquist(x, self.nlon, 0.5).transpose(-1, -2))
         tables = [w.to(x.dtype) for w in _blocks(self.vsht)]
         # same contractions as the toroidal component in RealVectorSHT.forward: the second
         # tangential component with the first derivative table, the first with the second

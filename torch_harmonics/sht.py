@@ -494,6 +494,17 @@ def _real_and_imaginary(x: torch.Tensor) -> torch.Tensor:
     return torch.stack((x.real, x.imag))
 
 
+def _scale_nyquist(x: torch.Tensor, nlon: int, factor: float) -> torch.Tensor:
+    """Convert between a regular-grid FFT bin and the two harmonic orders that coincide there."""
+    nyquist = nlon // 2
+    if nlon % 2 == 0 and nyquist < x.shape[-1]:
+        bins = torch.arange(x.shape[-1], device=x.device)
+        scale = torch.where(bins == nyquist, factor, 1.0).to(x.real.dtype)
+        return torch.view_as_complex((torch.view_as_real(x) * scale[:, None]).contiguous())
+    else:
+        return x
+
+
 class RealSHT(SharedBufferMixin, nn.Module):
     r"""
     Defines a module for computing the forward (real-valued) SHT.
@@ -528,6 +539,10 @@ class RealSHT(SharedBufferMixin, nn.Module):
     truncation is unchanged. Extended analysis is intended for float32 and
     float64; its latitude FFT has length ``2 * (nlat - 1)`` for equiangular
     and ``2 * nlat`` for Fejér-1 grids.
+
+    If an even regular grid's longitude Nyquist order is explicitly retained,
+    analysis halves the FFT bin to match the one-sided harmonic convention.
+    The samples cannot distinguish the two signs of that Fourier order.
 
     On a :class:`~torch_harmonics.healpix.HealpixGrid` the field is flat, ``(...,
     npix)`` in RING order, and the coefficients have the same ``(..., lmax, mmax)``
@@ -742,9 +757,10 @@ class RealSHT(SharedBufferMixin, nn.Module):
 
     def _analyze(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         # Fourier transform in longitude. The 2*pi scale factor is folded into the
-        # quadrature weights, so no scaling of the complex output is needed here.
+        # quadrature weights. The Nyquist bin combines the two signs of that order.
         if self.ring_fft is None:
             x = rfft(x, nmodes=self.mmax, dim=-1, norm="forward")
+            x = _scale_nyquist(x, self.nlon, 0.5)
         else:
             x = self.ring_fft(x)
 
@@ -837,7 +853,8 @@ class InverseRealSHT(SharedBufferMixin, nn.Module):
         The inverse real FFT (C2R transform) expects the DC component (:math:`m = 0`)
         and, when ``nlon`` is even, the Nyquist component (:math:`m = N_\lambda / 2`)
         to be purely real.  This routine zeros out the imaginary parts of these
-        components before calling the transform.
+        components before calling the transform. It also doubles the retained
+        Nyquist bin to sum the two signs of the harmonic order.
 
     Raises
     ------
@@ -963,6 +980,7 @@ class InverseRealSHT(SharedBufferMixin, nn.Module):
 
         # apply the inverse (real) FFT
         if self.ring_fft is None:
+            x = _scale_nyquist(x, self.nlon, 2.0)
             return irfft(x, n=self.nlon, dim=-1, norm="forward")
         return self.ring_fft.inverse(x)
 
@@ -1179,9 +1197,10 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
 
     def _analyze(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         # Fourier transform in longitude, per component. The 2*pi scale factor is folded
-        # into the quadrature weights, so no scaling of the complex output is needed here.
+        # into the quadrature weights. The Nyquist bin combines the two signs of that order.
         if self.ring_fft is None:
             x = rfft(x, nmodes=self.mmax, dim=-1, norm="forward")
+            x = _scale_nyquist(x, self.nlon, 0.5)
         else:
             x = self.ring_fft(x)
 
@@ -1291,7 +1310,8 @@ class InverseRealVectorSHT(SharedBufferMixin, nn.Module):
         The inverse real FFT (C2R transform) expects the DC component (:math:`m = 0`)
         and, when ``nlon`` is even, the Nyquist component (:math:`m = N_\lambda / 2`)
         to be purely real.  This routine zeros out the imaginary parts of these
-        components before calling the transform.
+        components before calling the transform. It also doubles the retained
+        Nyquist bin to sum the two signs of the harmonic order.
 
     References
     ----------
@@ -1427,5 +1447,6 @@ class InverseRealVectorSHT(SharedBufferMixin, nn.Module):
         out_im = torch.stack((sim, tim), dim=cdim)
         xs = torch.complex(out_re, out_im)
         if self.ring_fft is None:
+            xs = _scale_nyquist(xs, self.nlon, 2.0)
             return irfft(xs, n=self.nlon, dim=-1, norm="forward")
         return self.ring_fft.inverse(xs)
