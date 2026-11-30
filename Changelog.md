@@ -4,6 +4,10 @@
 
 ### v1.0.0rc1 (unreleased)
 
+* Fixed the example `W11LossS2` and `NormalLossS2` to differentiate in colatitude on the actual grid nodes. `NormalLossS2` includes the documented L1 term and applies each sample's mask to its own loss.
+* The example `L2LossS2` now has a zero gradient at an exact fit. `DiceLossS2` skips fully ignored samples and gives zero loss and gradients for a fully ignored batch.
+* **Breaking** for the example Ginzburg–Landau solver. The state now holds separate spectra for the real and imaginary fields, and the cubic term is `|u|²u`. Initialize the state with `SphereSolver.grid2spec` on a complex field or `SphereSolver.randspec(complex_field=True)`.
+* Fixed the example FFT2 wrappers to retain the requested modes at `lmax=1` and restore negative latitude frequencies to their original bins after truncation.
 * Fixed longitude Nyquist normalization in the regular-grid scalar and vector SHTs, including the distributed variants. When an even grid's Nyquist order is explicitly retained, analysis halves its FFT bin and synthesis combines the two signed harmonic contributions. A mode synthesized on a coarse grid now agrees with the same mode evaluated at shared longitudes on a finer grid.
 * Experimental: a Hankel/Toeplitz tensor-core forward of the DISCO convolution for B200 / GB200 and H100, fp16 and bf16, allowed with `TORCH_HARMONICS_DISCO_ENABLE_HANKEL_KERNEL=1` (default off). `regular-kpacked` and `regular-fft` take it for the sizes it covers and run the kpacked forward elsewhere; it takes per-call scratch of about twice the input. The forward of the production layers is 15-25x faster than the kpacked forward on GB200 and 3.8-6.8x on H100, with the same accuracy. The H100 kernel is a wgmma port of the B200 one, and the two share their planning, input extension and host code.
 * Restored forward-mode autodiff through `torch_harmonics.fft.rfft` and serial scalar and vector SHT analysis. Inputs carrying a tangent use the native FFT operations.

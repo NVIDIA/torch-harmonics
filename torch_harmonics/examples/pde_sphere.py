@@ -45,7 +45,12 @@ class SphereSolver(nn.Module):
     """
     Solver class on the sphere. Can solve the following PDEs:
     - Allen-Cahn equation
-    - Ginzburg-Landau equation
+    - Complex Ginzburg-Landau equation
+
+    The complex Ginzburg-Landau state stores separate one-sided SHT spectra for
+    the real and imaginary components in a length-two axis before the spectral
+    axes. Use :meth:`grid2spec` on a complex field or :meth:`randspec` with
+    `complex_field=True` to initialize it.
 
     Parameters
     ----------
@@ -119,10 +124,18 @@ class SphereSolver(nn.Module):
         return buf.to(torch.promote_types(like.real.dtype, torch.float32))
 
     def grid2spec(self, u):
+        """Transform real data or both components of a complex field."""
+        if u.is_complex():
+            u = torch.stack((u.real, u.imag), dim=-3)
         return self.sht(u)
 
-    def spec2grid(self, uspec):
-        """Convert spectral coefficients to spatial data."""
+    def spec2grid(self, uspec, *, complex_field=False):
+        """Convert spectral coefficients to spatial data, combining both components for a complex field."""
+        if complex_field:
+            if uspec.ndim < 3 or uspec.shape[-3] != 2:
+                raise ValueError("A complex field requires separate real and imaginary spectra along the axis before the spectral axes.")
+            real, imag = self.isht(uspec).unbind(dim=-3)
+            return torch.complex(real, imag)
         return self.isht(uspec)
 
     def dudtspec(self, uspec, pde="allen-cahn"):
@@ -133,19 +146,22 @@ class SphereSolver(nn.Module):
             u3spec = self.grid2spec(ugrid**3)
             dudtspec = self.coeff * self._cast(self.lap, uspec) * uspec + uspec - u3spec
         elif pde == "ginzburg-landau":
-            ugrid = self.spec2grid(uspec)
-            u3spec = self.grid2spec(ugrid**3)
-            dudtspec = uspec + (1.0 + 2.0j) * self.coeff * self._cast(self.lap, uspec) * uspec - (1.0 + 2.0j) * u3spec
+            ugrid = self.spec2grid(uspec, complex_field=True)
+            nonlinear = self.grid2spec(ugrid.abs().square() * ugrid)
+            laplacian = self._cast(self.lap, uspec) * uspec
+            real, imag = (self.coeff * laplacian - nonlinear).unbind(dim=-3)
+            # Apply 1 + 2i to the physical field by mixing its component spectra.
+            dudtspec = uspec + torch.stack((real - 2.0 * imag, imag + 2.0 * real), dim=-3)
         else:
             raise NotImplementedError(f"PDE type {pde} not implemented")
 
         return dudtspec
 
-    def randspec(self):
-        """Generate random spectral data on the sphere."""
+    def randspec(self, *, complex_field=False):
+        """Generate random spectra for a real or complex field on the sphere."""
         ctype = torch.complex128 if self.lap.dtype == torch.float64 else torch.complex64
-        rspec = torch.randn_like(self.lap, dtype=ctype) / 4 / torch.pi
-        return rspec
+        shape = (2, *self.lap.shape) if complex_field else self.lap.shape
+        return torch.randn(shape, device=self.lap.device, dtype=ctype) / 4 / torch.pi
 
     def plot_griddata(self, data, fig, cmap="twilight_shifted", vmax=None, vmin=None, projection="3d", title=None, antialiased=False):
         """
@@ -224,6 +240,7 @@ class SphereSolver(nn.Module):
 
         return im
 
-    def plot_specdata(self, data, fig, **kwargs):
-        """Plot spectral data by converting to spatial data first."""
-        return self.plot_griddata(self.isht(data), fig, **kwargs)
+    def plot_specdata(self, data, fig, *, complex_field=False, **kwargs):
+        """Plot the real component of a field given its spectral data."""
+        ugrid = self.spec2grid(data, complex_field=complex_field)
+        return self.plot_griddata(ugrid.real, fig, **kwargs)

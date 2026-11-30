@@ -100,6 +100,26 @@ class TestDiceLossIgnoredPixels(unittest.TestCase):
         self.assertEqual(torch.count_nonzero(actual_gradient[ignored]).item(), 0)
         self.assertTrue(torch.equal(target, before))
 
+    @parameterized.expand(list(itertools.product(["micro", "macro"], [0.0, 0.1])))
+    def test_fully_ignored_samples_are_excluded(self, mode, smooth, verbose=False):
+        grid = as_grid("equiangular", nlat=6, nlon=8)
+        loss = DiceLossS2(grid, mode=mode, smooth=smooth).double()
+        logits = torch.zeros((2, 3, *grid.shape), dtype=torch.float64, requires_grad=True)
+        target = torch.zeros((2, *grid.shape), dtype=torch.long)
+        target[1] = -100
+
+        mixed = loss(logits, target)
+        valid = loss(logits[:1], target[:1])
+        empty = loss(logits[1:], target[1:])
+        mixed_grad = torch.autograd.grad(mixed, logits)[0]
+        valid_grad = torch.autograd.grad(valid, logits)[0]
+        empty_grad = torch.autograd.grad(empty, logits)[0]
+
+        self.assertTrue(compare_tensors("mixed loss", mixed, valid, atol=1e-12, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("mixed gradient", mixed_grad, valid_grad, atol=1e-12, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("fully ignored loss", empty, torch.zeros_like(empty), atol=0.0, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("fully ignored gradient", empty_grad, torch.zeros_like(empty_grad), atol=0.0, rtol=0.0, verbose=verbose))
+
     @parameterized.expand([("equiangular",), ("legendre-gauss",), ("lobatto",)])
     def test_perfect_valid_predictions_have_zero_loss(self, grid):
         logits = torch.empty((1, 2, 6, 8), dtype=torch.float64)
@@ -307,6 +327,22 @@ class TestSphericalRegressionLosses(unittest.TestCase):
             compare_tensors("l2 is the root of the squared loss", L2LossS2(as_grid("equiangular", nlat=8, nlon=16)).double()(prd, tar), torch.sqrt(squared), atol=1e-12, rtol=1e-12)
         )
 
+    def test_l2_exact_fit_has_zero_gradient(self, verbose=False):
+        grid = as_grid("equiangular", nlat=8, nlon=16)
+        loss = L2LossS2(grid).double()
+        prediction = torch.full((2, 1, *grid.shape), 2.0, dtype=torch.float64, requires_grad=True)
+        target = prediction.detach().clone()
+        target[1] -= 1.0
+
+        value = loss(prediction, target)
+        gradient = torch.autograd.grad(value, prediction)[0]
+        area = loss.quad_weights.sum()
+        expected_gradient = torch.zeros_like(prediction)
+        expected_gradient[1] = loss.quad_weights / (2 * area.sqrt())
+
+        self.assertTrue(compare_tensors("mixed exact and nonzero loss", value, area.sqrt() / 2, atol=1e-12, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("exact-fit gradient", gradient, expected_gradient, atol=1e-12, rtol=0.0, verbose=verbose))
+
     @parameterized.expand([(SquaredL2LossS2,), (L1LossS2,)])
     def test_mask_normalizes_by_the_valid_area(self, loss_type):
         """A constant error over the valid region integrates to that error whatever the
@@ -338,7 +374,7 @@ def longitude_wave(nlat, nlon, order, dtype=torch.float64):
 
 
 class TestW11LossS2(unittest.TestCase):
-    """W11LossS2 compares FFT-derived first derivatives."""
+    """W11LossS2 compares first derivatives in the angular coordinates."""
 
     @parameterized.expand([(1,), (2,), (3,)])
     def test_matches_analytic_derivative(self, order):
@@ -347,6 +383,18 @@ class TestW11LossS2(unittest.TestCase):
         # the target is flat, so the theta term drops out and only |d/dphi| survives
         expected = area_weighted_mean(loss.quad_weights.double(), derivative.abs()).mean()
         self.assertTrue(compare_tensors("matches analytic derivative", loss(field.float(), torch.zeros_like(field).float()).double(), expected, atol=1e-6, rtol=1e-5))
+
+    @parameterized.expand([["equiangular"], ["legendre-gauss"]])
+    def test_matches_analytic_colatitude_derivative(self, grid_type, verbose=False):
+        grid = as_grid(grid_type, nlat=12, nlon=16)
+        loss = W11LossS2(grid).double()
+        field = grid.colats[:, None].square().expand(*grid.shape).contiguous()
+        derivative = 2 * grid.colats[:, None]
+        expected = area_weighted_mean(loss.quad_weights, derivative)
+
+        actual = loss(field, torch.zeros_like(field))
+
+        self.assertTrue(compare_tensors("colatitude derivative loss", actual, expected, atol=1e-12, rtol=0.0, verbose=verbose))
 
     def test_a_constant_offset_is_invisible(self):
         """Characterizes a real consequence of the definition: the loss term is built
@@ -371,20 +419,61 @@ class TestNormalLossS2(unittest.TestCase):
     """NormalLossS2 builds surface normals from the same derivatives and compares directions."""
 
     @parameterized.expand([(1,), (2,)])
-    def test_matches_analytic_cosine_distance(self, order):
+    def test_matches_analytic_l1_and_cosine_distance(self, order):
         field, derivative = longitude_wave(8, 16, order)
         loss = NormalLossS2(as_grid("equiangular", nlat=8, nlon=16))
         # normals are [-d/dphi, -d/dtheta, 1] normalized; against a flat target whose
         # normal is [0, 0, 1] the cosine reduces to 1 / sqrt(1 + (d/dphi)^2)
         cosine = 1.0 / torch.sqrt(1.0 + derivative**2)
-        expected = area_weighted_mean(loss.quad_weights.double(), 1.0 - cosine).mean()
-        self.assertTrue(compare_tensors("matches analytic cosine distance", loss(field.float(), torch.zeros_like(field).float()).double(), expected, atol=1e-6, rtol=1e-5))
+        expected = area_weighted_mean(loss.quad_weights.double(), field.abs() + (1.0 - cosine)).mean()
+        self.assertTrue(compare_tensors("matches analytic L1 and cosine distance", loss(field.float(), torch.zeros_like(field).float()).double(), expected, atol=1e-6, rtol=1e-5))
+
+    @parameterized.expand([["equiangular"], ["legendre-gauss"]])
+    def test_colatitude_gradient_uses_grid_nodes(self, grid_type, verbose=False):
+        grid = as_grid(grid_type, nlat=12, nlon=16)
+        loss = NormalLossS2(grid).double()
+        field = grid.colats[:, None].square().expand(*grid.shape).contiguous()
+        expected = (2 * grid.colats[:, None]).expand(1, *grid.shape)
+
+        colatitude, longitude = loss.compute_gradients(field)
+
+        self.assertTrue(compare_tensors("colatitude gradient", colatitude, expected, atol=1e-12, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("longitude gradient", longitude, torch.zeros_like(expected), atol=1e-12, rtol=0.0, verbose=verbose))
+
+    def test_batch_masks_are_applied_to_the_matching_sample(self, verbose=False):
+        grid = as_grid("equiangular", nlat=8, nlon=16)
+        loss = NormalLossS2(grid).double()
+        field, _ = longitude_wave(*grid.shape, order=1)
+        prediction = torch.cat((field, 4 * field), dim=0).requires_grad_()
+        target = torch.zeros_like(prediction)
+        mask = torch.zeros((2, *grid.shape), dtype=torch.bool)
+        mask[0, :, :3] = True
+        mask[1, :, 4:8] = True
+
+        actual = loss(prediction, target, mask)
+        expected = torch.stack([loss(prediction[b : b + 1], target[b : b + 1], mask[b : b + 1]) for b in range(2)]).mean()
+        actual_grad = torch.autograd.grad(actual, prediction)[0]
+        expected_grad = torch.autograd.grad(expected, prediction)[0]
+
+        self.assertTrue(compare_tensors("per-sample masks", actual, expected, atol=1e-12, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("per-sample mask gradient", actual_grad, expected_grad, atol=1e-12, rtol=0.0, verbose=verbose))
+
+    def test_constant_offset_contributes_l1(self, verbose=False):
+        grid = as_grid("equiangular", nlat=8, nlon=16)
+        loss = NormalLossS2(grid).double()
+        target = torch.zeros((1, 1, *grid.shape), dtype=torch.float64)
+        prediction = torch.full_like(target, 2.0, requires_grad=True)
+        value = loss(prediction, target)
+        gradient = torch.autograd.grad(value, prediction)[0]
+
+        self.assertTrue(compare_tensors("L1 contribution", value, 2 * loss.quad_weights.sum(), atol=1e-12, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("L1 gradient", gradient, loss.quad_weights.expand_as(prediction), atol=1e-12, rtol=0.0, verbose=verbose))
 
     def test_a_constant_offset_leaves_the_normals_unchanged(self):
         generator = torch.Generator().manual_seed(42)
-        tar = torch.randn((1, 1, 8, 16), generator=generator)
+        tar = torch.randn((1, 1, 8, 16), dtype=torch.float64, generator=generator)
         loss = NormalLossS2(as_grid("equiangular", nlat=8, nlon=16))
-        self.assertTrue(compare_tensors("a constant offset leaves the normals unchanged", loss(tar + 5.0, tar), torch.tensor(0.0), atol=1e-6, rtol=0))
+        self.assertTrue(compare_tensors("a constant offset leaves the normals unchanged", loss.compute_normals(tar + 5.0), loss.compute_normals(tar), atol=1e-12, rtol=0))
 
 
 class TestSphericalLossIntegration(unittest.TestCase):

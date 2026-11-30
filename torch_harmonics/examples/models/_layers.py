@@ -289,9 +289,9 @@ class RealFFT2(nn.Module):
     nlon : int
         Number of longitude points
     lmax : int, optional
-        Maximum spherical harmonic degree, by default None (same as nlat)
+        Number of retained latitude frequencies, by default nlat
     mmax : int, optional
-        Maximum spherical harmonic order, by default None (nlon//2 + 1)
+        Number of retained longitude frequencies, by default nlon//2 + 1
     """
 
     def __init__(self, nlat, nlon, lmax=None, mmax=None):
@@ -305,7 +305,9 @@ class RealFFT2(nn.Module):
     def forward(self, x):
 
         y = torch.fft.rfft2(x, dim=(-2, -1), norm="ortho")
-        y = torch.cat((y[..., : math.ceil(self.lmax / 2), : self.mmax], y[..., -math.floor(self.lmax / 2) :, : self.mmax]), dim=-2)
+        positive = (self.lmax + 1) // 2
+        negative_start = max(0, y.shape[-2] - self.lmax // 2)
+        y = torch.cat((y[..., :positive, : self.mmax], y[..., negative_start:, : self.mmax]), dim=-2)
         return y
 
 
@@ -315,6 +317,8 @@ class InverseRealFFT2(nn.Module):
 
     This module provides a wrapper around PyTorch's inverse real FFT2D that mimics
     the interface of inverse spherical harmonic transforms for consistency.
+    When the input has fewer than nlat rows, zeros are inserted between its
+    nonnegative and negative latitude frequencies, as packed by RealFFT2.
 
     Parameters
     ----------
@@ -323,9 +327,9 @@ class InverseRealFFT2(nn.Module):
     nlon : int
         Number of longitude points
     lmax : int, optional
-        Maximum spherical harmonic degree, by default None (same as nlat)
+        Number of retained latitude frequencies, by default nlat
     mmax : int, optional
-        Maximum spherical harmonic order, by default None (nlon//2 + 1)
+        Number of retained longitude frequencies, by default nlon//2 + 1
     """
 
     def __init__(self, nlat, nlon, lmax=None, mmax=None):
@@ -338,6 +342,10 @@ class InverseRealFFT2(nn.Module):
 
     def forward(self, x):
 
+        if x.shape[-2] < self.nlat:
+            split = (x.shape[-2] + 1) // 2
+            zeros = x.new_zeros((*x.shape[:-2], self.nlat - x.shape[-2], x.shape[-1]))
+            x = torch.cat((x[..., :split, :], zeros, x[..., split:, :]), dim=-2)
         return torch.fft.irfft2(x, dim=(-2, -1), s=(self.nlat, self.nlon), norm="ortho")
 
 
