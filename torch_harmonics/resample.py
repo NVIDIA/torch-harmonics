@@ -60,7 +60,7 @@ def _slerp_shortest_arc(start: torch.Tensor, end: torch.Tensor, weight: torch.Te
     .. math::
 
         f(t) = f_0 + t \cdot \mathrm{wrap}_\pi(f_1 - f_0),
-        \qquad \mathrm{wrap}_\pi(\delta) \in (-\pi, \pi]
+        \qquad \mathrm{wrap}_\pi(\delta) \in [-\pi, \pi)
 
     so no trigonometry, no division, and no singularity are needed. Note the
     weights of the vector form are deliberately *not* a partition of unity --
@@ -68,10 +68,9 @@ def _slerp_shortest_arc(start: torch.Tensor, end: torch.Tensor, weight: torch.Te
     must never be applied to scalar samples directly.
 
     Because :math:`\mathrm{wrap}_\pi` is the identity whenever
-    :math:`|f_1 - f_0| \le \pi`, this agrees exactly with plain linear
-    interpolation everywhere except across a phase wrap, which is the case this
-    mode exists to handle. It is exactly shift-equivariant, reproduces both
-    endpoints, and never returns a value outside the range spanned by the arc.
+    :math:`|f_1 - f_0| < \pi`, the interpolation agrees with the linear
+    formula within this range. It is shift-equivariant, reproduces both
+    endpoints modulo :math:`2\pi`, and stays within the shorter arc.
 
     Parameters
     ----------
@@ -86,9 +85,11 @@ def _slerp_shortest_arc(start: torch.Tensor, end: torch.Tensor, weight: torch.Te
         Interpolated angles, expressed as a continuous lift from ``start``
         (i.e. not re-wrapped), so the result stays adjacent to ``start``.
     """
-    # antipodal samples (delta = +-pi) are a genuine tie: both arcs are equally
-    # short. remainder() resolves it consistently towards -pi.
-    delta = torch.remainder(end - start + math.pi, 2.0 * math.pi) - math.pi
+    # Reduce whole turns without shifting small signed differences by pi.
+    # At an antipodal tie, choose the arc of length -pi.
+    delta = torch.fmod(end - start, 2.0 * math.pi)
+    delta = torch.where(delta >= math.pi, delta - 2.0 * math.pi, delta)
+    delta = torch.where(delta < -math.pi, delta + 2.0 * math.pi, delta)
     return start + weight * delta
 
 
@@ -227,7 +228,7 @@ class ResampleS2(nn.Module):
       .. math::
 
           f(t) = f_0 + t \cdot \mathrm{wrap}_\pi(f_1 - f_0),
-          \qquad \mathrm{wrap}_\pi(\delta) \in (-\pi, \pi]
+          \qquad \mathrm{wrap}_\pi(\delta) \in [-\pi, \pi)
 
       This is the two-dimensional closed form of slerp.  Since
       :math:`\mathrm{wrap}_\pi` is the identity whenever
