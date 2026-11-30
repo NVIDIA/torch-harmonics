@@ -185,7 +185,8 @@ def _normalize_psi_vals(
         support_scale_per_nz = support.view(-1)[gid]
         psi_vals = psi_vals / support_scale_per_nz.clamp(min=eps)
     elif basis_norm_mode == "geometric":
-        geometric_scale = (1.0 - math.cos(theta_cutoff)) / 2.0 / 2.0
+        # Express the cap area as a fraction of the sphere to match the quadrature weights.
+        geometric_scale = (1.0 - math.cos(theta_cutoff)) / 2.0
         psi_vals = psi_vals / max(geometric_scale, eps)
     elif basis_norm_mode == "none":
         pass

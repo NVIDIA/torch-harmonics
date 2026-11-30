@@ -38,7 +38,7 @@ from unittest import mock
 
 import torch
 from parameterized import parameterized, parameterized_class
-from testutils import _is_sm90, _is_sm100, _ProductGridAsRagged, compare_tensors, maybe_autocast, param_grad_ulps, requires_torch_compile, set_seed
+from testutils import _is_sm90, _is_sm100, _ProductGridAsRagged, compare_tensors, make_grid, maybe_autocast, param_grad_ulps, requires_torch_compile, set_seed
 from torch.library import opcheck
 
 from torch_harmonics import DiscreteContinuousConvS2, DiscreteContinuousConvTransposeS2, HealpixGrid, as_grid
@@ -143,7 +143,7 @@ def _normalize_convolution_tensor_dense(
 
     # precompute the "geometric" scalar once; it's ik/ilat-independent
     if basis_norm_mode == "geometric":
-        geometric_scale = (1.0 - math.cos(theta_cutoff)) / 2.0 / 2.0
+        geometric_scale = (1.0 - math.cos(theta_cutoff)) / 2.0
 
     for ik in range(kernel_size):
         for ilat in range(n_olat):
@@ -276,6 +276,49 @@ def _precompute_convolution_tensor_dense(
 @parameterized_class(("device"), _devices)
 class TestDiscreteContinuousConvolution(unittest.TestCase):
     """Test the discrete-continuous convolution module (CPU/CUDA if available)."""
+
+    @parameterized.expand(
+        [
+            ["legendre-gauss", (8, 16), False],
+            ["legendre-gauss", (8, 16), True],
+            ["healpix", (2,), False],
+            ["healpix", (2,), True],
+        ],
+        skip_on_empty=True,
+    )
+    def test_geometric_normalization_full_sphere(self, grid_type, shape, transpose, verbose=False):
+        """A full-sphere cap has unit area in DISCO's normalized measure."""
+        grid = make_grid(grid_type, shape)
+        if transpose:
+            layer = DiscreteContinuousConvTransposeS2
+        else:
+            layer = DiscreteContinuousConvS2
+        conv = layer(
+            grid,
+            grid,
+            in_channels=1,
+            out_channels=1,
+            kernel_shape=1,
+            basis_type="zernike",
+            basis_norm_mode="geometric",
+            bias=False,
+            theta_cutoff=math.pi,
+            optimized_kernel=False,
+        ).to(device=self.device, dtype=torch.float64)
+        with torch.no_grad():
+            conv.weight.fill_(1.0)
+
+        x = torch.ones((1, 1, *grid.shape), device=self.device, dtype=torch.float64, requires_grad=True)
+        y = conv(x)
+        y.mean().backward()
+
+        # The only basis function is constant on the whole sphere.
+        basis_value = 1.0 / math.sqrt(math.pi)
+        expected = torch.full_like(y, basis_value)
+        quad = grid.point_weights(torch.float64).to(self.device).reshape_as(x) / (4.0 * math.pi)
+        self.assertTrue(compare_tensors("output", y, expected, atol=1e-13, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("input gradient", x.grad, basis_value * quad, atol=1e-13, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("weight gradient", conv.weight.grad, torch.full_like(conv.weight, basis_value), atol=1e-13, rtol=0.0, verbose=verbose))
 
     @parameterized.expand(
         [
