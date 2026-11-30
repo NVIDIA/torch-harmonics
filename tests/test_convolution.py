@@ -30,7 +30,10 @@
 #
 
 import math
+import os
+import types
 import unittest
+import warnings
 from unittest import mock
 
 import torch
@@ -41,13 +44,24 @@ from torch.library import opcheck
 from torch_harmonics import DiscreteContinuousConvS2, DiscreteContinuousConvTransposeS2, HealpixGrid, as_grid
 from torch_harmonics.disco import backends as disco_backends
 from torch_harmonics.disco import cuda_kernels_is_available, optimized_kernels_is_available
+from torch_harmonics.disco._disco_utils import _weight_contraction, _weight_expansion, _weight_gradient
 from torch_harmonics.disco._psi_layouts import arcs_to_coo, build_arcs, build_kpacked
-from torch_harmonics.disco.backends import RaggedOptimizedBackend, RaggedReferenceBackend, RegularOptimizedBackend, RegularReferenceBackend
+from torch_harmonics.disco.backends import (
+    RaggedOptimizedBackend,
+    RaggedReferenceBackend,
+    RegularFftBackend,
+    RegularKpackedBackend,
+    RegularOptimizedBackend,
+    RegularReferenceBackend,
+)
 from torch_harmonics.disco.convolution import (
     _precompute_convolution_tensor_s2,
 )
-from torch_harmonics.disco.optimized import disco_optimized
-from torch_harmonics.disco.optimized.disco_optimized import _kpacked_k_pad, _kpacked_supported_on_device
+from torch_harmonics.disco.optimized import disco_arch
+from torch_harmonics.disco.optimized.disco_optimized import _kpacked_k_pad
+from torch_harmonics.disco.optimized.disco_plan import ArcPlanS2
+from torch_harmonics.disco.optimized.disco_plan_fft import fft_scatter_available
+from torch_harmonics.disco.optimized.disco_plan_hankel import hankel_forward_available
 from torch_harmonics.filter_basis import get_filter_basis
 from torch_harmonics.grid import RegularGridS2
 from torch_harmonics.quadrature import compute_theta_cutoff, precompute_latitudes, precompute_longitudes
@@ -523,7 +537,7 @@ class TestDiscreteContinuousConvolution(unittest.TestCase):
             [8, 4, 2, (24, 48), (12, 24), (2, 2), "harmonic", "mean", "equiangular", "equiangular", torch.bfloat16, False, True, 5e-2, 5e-2],
             # The fused input gradient takes the spatial-first path only when the output is less than
             # half as wide as the input, as in the 4 -> 2 rows above; equal and widening channel
-            # counts take the weight-first path, with the einsum ahead of the sparse transpose
+            # counts take the weight-first path, with the weight matmul ahead of the sparse transpose
             [8, 4, 4, (16, 32), (16, 32), (3), "piecewise linear", "mean", "equiangular", "equiangular", torch.float32, False, True, 1e-4, 1e-4],
             [8, 2, 4, (24, 48), (12, 24), (2, 2), "harmonic", "mean", "equiangular", "equiangular", torch.float32, False, True, 1e-4, 1e-4],
             [8, 4, 4, (16, 32), (16, 32), (3), "piecewise linear", "mean", "equiangular", "equiangular", torch.float16, False, True, 2e-2, 1e-2],
@@ -868,7 +882,7 @@ class TestDiscreteContinuousConvolution(unittest.TestCase):
         """Direct check that the autocast registration on the optimized DISCO custom_ops
         produces output in the active autocast dtype.
 
-        Uses bias=False so the final op of the conv module is the einsum, which is
+        Uses bias=False so the final op of the conv module is the weight matmul, which is
         autocast-eligible and preserves the autocast dtype. A bias add of bf16+fp32
         would dtype-promote to fp32 and mask the autocast contract we're testing.
         """
@@ -1079,7 +1093,7 @@ class TestDiscreteContinuousConvolution(unittest.TestCase):
         schema are int index buffers, float ``vals`` registered as a non-grad buffer, and Python
         ints. So the contract reduces to: when ``inp.requires_grad=False``, the backward must not
         crash and ``inp.grad`` must remain ``None`` — while the conv's learnable weight still gets
-        a gradient via the einsum that sits outside the custom op.
+        a gradient via the weight matmul that sits outside the custom op.
 
         Baseline (``inp.requires_grad=True``) is also exercised as a sanity check.
         """
@@ -1120,7 +1134,7 @@ class TestDiscreteContinuousConvolution(unittest.TestCase):
         out = conv(inp_nograd)
         out.sum().backward()
         self.assertIsNone(inp_nograd.grad, "contract violation: inp.grad must be None when requires_grad=False")
-        self.assertIsNotNone(conv.weight.grad, "weight.grad should still be populated via the einsum outside the op")
+        self.assertIsNotNone(conv.weight.grad, "weight.grad should still be populated via the weight matmul outside the op")
 
         # --- contract: psi_* buffers must never accumulate gradients ---
         # (they are non-learnable index/value tensors registered via register_buffer)
@@ -1185,8 +1199,8 @@ class TestDiscreteContinuousConvolution(unittest.TestCase):
 
 
 # A supported device is not sufficient: the kpacked buffers are only built when
-# this build actually contains the matching kernel (BUILD_KPACKED_SM90 / SM100 / SM103,
-# set from TORCH_CUDA_ARCH_LIST). A build targeting an architecture newer than
+# this build actually contains the matching kernel (an arch-specific extension holding
+# the image of the device's target, see disco_arch). A build targeting an architecture newer than
 # the ones with kpacked kernels reports e.g. major == 10 while carrying no
 # sm_100a cubin, so a device-only guard runs these tests against buffers that
 # were deliberately never constructed. Ask the same question the library asks.
@@ -1204,7 +1218,7 @@ def _kpacked_runnable_here():
     """Defer to the library, so the tests and the dispatch cannot disagree."""
     if not torch.cuda.is_available():
         return False
-    return _kpacked_supported_on_device(torch.cuda.current_device())
+    return disco_arch.kpacked_supported_on_device(torch.cuda.current_device())
 
 
 def _is_kpacked_supported():
@@ -1212,31 +1226,964 @@ def _is_kpacked_supported():
     return _kpacked_built_for_sm90() or _kpacked_built_for_sm100()
 
 
+class _CountingPlan(ArcPlanS2):
+    """
+    The arc plan with a state tensor of its own and a count of the calls it serves.
+
+    Stands in for a drop-in kernel: its gather and scatter read their values from
+    ``psi_vals_plan``, which its backend builds in ``prepare``, rather than from the arcs, so
+    the tests see that the plan's own state reaches it through the autograd nodes. It claims
+    the gather for every dtype, so ``contract`` runs it too.
+    """
+
+    calls = None
+
+    def has_gather(self, dtype):
+        return True
+
+    def has_scatter(self, dtype):
+        return True
+
+    def _count(self, op):
+        # a side effect Dynamo will not trace inside the autograd node; the compile test does not count
+        if not torch.compiler.is_compiling():
+            type(self).calls[op] += 1
+
+    def _with_own_vals(self, t):
+        own = dict(zip(self.state_names, t))
+        own["psi_vals"] = own["psi_vals_plan"]
+        return tuple(own[name] for name in self.state_names)
+
+    def gather(self, x, t, tc=()):
+        self._count("gather")
+        return super().gather(x, self._with_own_vals(t), tc)
+
+    def scatter(self, g, t, tc, nlat_in, nlon_in):
+        self._count("scatter")
+        return super().scatter(g, self._with_own_vals(t), tc, nlat_in, nlon_in)
+
+    def scatter_split(self, g, t, tc, nlat_in, nlon_in):
+        self._count("scatter_split")
+        return super().scatter_split(g, self._with_own_vals(t), tc, nlat_in, nlon_in)
+
+
+class _KeyedPlan(ArcPlanS2):
+    """
+    The arc plan with call state: each operation reads its values from state built for the
+    planes it contracts, as a drop-in kernel reads psi laid out for the launch configuration
+    it picks from B * C. Records the keys it builds and the keys each operation is run with.
+    """
+
+    has_call_state = True
+    built = None
+    shapes = None
+    used = None
+
+    def has_gather(self, dtype):
+        return True
+
+    def call_state(self, op, bc, dtype, in_shape, t):
+        type(self).built.append((op, bc, dtype))
+        type(self).shapes.append(in_shape)
+        # the values, and the key they were built for
+        return (self.arcs(t)[-1].clone(), torch.tensor([bc], device=t[0].device))
+
+    def _use(self, op, x, t, tc):
+        vals, bc = tc
+        if not torch.compiler.is_compiling():
+            type(self).used.append((op, int(bc.item()), x.shape[0] * x.shape[1]))
+        return t[: self._index["psi_vals"]] + (vals,) + t[self._index["psi_vals"] + 1 :]
+
+    def gather(self, x, t, tc=()):
+        return super().gather(x, self._use("gather", x, t, tc), tc)
+
+    def scatter(self, g, t, tc, nlat_in, nlon_in):
+        return super().scatter(g, self._use("scatter", g, t, tc), tc, nlat_in, nlon_in)
+
+    def scatter_split(self, g, t, tc, nlat_in, nlon_in):
+        return super().scatter_split(g, self._use("scatter_split", g, t, tc), tc, nlat_in, nlon_in)
+
+
+class _KeyedBackend(RegularOptimizedBackend):
+    """A backend whose plan has call state."""
+
+    name = "regular-keyed"
+    plan_class = _KeyedPlan
+
+
+class _CountingBackend(RegularOptimizedBackend):
+    """A backend that differs from the arc one only in its plan and the state that plan adds."""
+
+    name = "regular-counting"
+    plan_class = _CountingPlan
+
+    def prepare(self, layer, device):
+        state = self._arc_state(layer, device)
+        state["psi_vals_plan"] = state["psi_vals"].clone()
+        self.plan = self._make_plan(layer, state)
+        return state
+
+
+@unittest.skipUnless(optimized_kernels_is_available(), "skipping plan tests: optimized kernels not available")
+@parameterized_class(("device",), _devices)
+class TestDiscoPlan(unittest.TestCase):
+    """A backend brings its kernels as a plan and inherits the autograd nodes around them."""
+
+    def setUp(self):
+        if (self.device.type == "cuda") and (not cuda_kernels_is_available()):
+            raise unittest.SkipTest("skipping test because CUDA kernels are not available")
+        _CountingPlan.calls = {"gather": 0, "scatter": 0, "scatter_split": 0}
+        _KeyedPlan.built, _KeyedPlan.shapes, _KeyedPlan.used = [], [], []
+
+    def _pair(self, in_channels, out_channels, fused, backend=None):
+        """The same layer twice, with the counting (or the given) backend and with the arc backend."""
+        convs = []
+        for backend in (backend or _CountingBackend, RegularOptimizedBackend):
+            set_seed(333)
+            conv = DiscreteContinuousConvS2(
+                as_grid("equiangular", nlat=16, nlon=32),
+                as_grid("equiangular", nlat=8, nlon=16),
+                in_channels,
+                out_channels,
+                (3, 2),
+                basis_type="harmonic",
+                bias=False,
+                theta_cutoff=0.3,
+                fused=fused,
+            )
+            conv._backends = (backend, RegularReferenceBackend)
+            conv._select_backend()
+            convs.append(conv.to(self.device))
+        self.assertEqual(convs[1].backend.name, "regular-optimized")
+        return convs
+
+    @parameterized.expand(
+        [
+            # in_channels, out_channels, fused: weight-first and spatial-first input gradient
+            [4, 4, False],
+            [4, 4, True],
+            [8, 2, False],
+            [8, 2, True],
+        ]
+    )
+    def test_drop_in_plan_runs_the_conv(self, in_channels, out_channels, fused):
+        """The plan's gather, scatter and recompute run in place of the arc kernels, with the same result."""
+        conv, conv_arc = self._pair(in_channels, out_channels, fused)
+        self.assertEqual(conv.backend.name, "regular-counting")
+        self.assertIn("psi_vals_plan", dict(conv.named_buffers()))
+
+        x = torch.randn(2, in_channels, 16, 32, device=self.device)
+        x1, x2 = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+        out, out_arc = conv(x1), conv_arc(x2)
+        grad = torch.randn_like(out)
+        out.backward(grad)
+        out_arc.backward(grad)
+
+        self.assertTrue(compare_tensors("output", out, out_arc, atol=1e-6, rtol=1e-6))
+        self.assertTrue(compare_tensors("input grad", x1.grad, x2.grad, atol=1e-6, rtol=1e-6))
+        self.assertTrue(compare_tensors("weight grad", conv.weight.grad, conv_arc.weight.grad, atol=1e-6, rtol=1e-6))
+
+        spatial_first = conv._needs_split
+        self.assertEqual(spatial_first, out_channels * 2 <= in_channels)
+        # the forward, and the recompute of the fused layer
+        self.assertEqual(_CountingPlan.calls["gather"], 2 if fused else 1)
+        self.assertEqual(_CountingPlan.calls["scatter_split"], 1 if spatial_first else 0)
+        self.assertEqual(_CountingPlan.calls["scatter"], 0 if spatial_first else 1)
+
+    @parameterized.expand([["both"], ["scatter"]])
+    def test_drop_in_plan_runs_the_contraction(self, claims):
+        """A plan with kernels of its own serves ``contract`` (the unfused distributed convolution) too, forward and backward."""
+        conv, conv_arc = self._pair(4, 4, False)
+        if claims == "scatter":
+            # a plan with only a scatter of its own still takes the contraction's backward
+            conv.backend.plan.has_gather = lambda dtype: False
+        x = torch.randn(2, 4, 16, 32, device=self.device)
+        x1, x2 = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+        y, y_arc = conv.backend.contract(conv, x1), conv_arc.backend.contract(conv_arc, x2)
+        grad = torch.randn_like(y)
+        y.backward(grad)
+        y_arc.backward(grad)
+
+        self.assertEqual(_CountingPlan.calls["gather"], 1)
+        self.assertEqual(_CountingPlan.calls["scatter"], 1)
+        self.assertTrue(compare_tensors("contraction", y, y_arc, atol=1e-6, rtol=1e-6))
+        self.assertTrue(compare_tensors("input grad", x1.grad, x2.grad, atol=1e-6, rtol=1e-6))
+
+    def test_drop_in_plan_contraction_double_backward(self):
+        """Under ``create_graph=True`` the contraction's backward is built from ops autograd sees, and stays differentiable."""
+        conv, conv_arc = self._pair(4, 4, False)
+        x = torch.randn(2, 4, 16, 32, device=self.device, dtype=torch.float64)
+        conv, conv_arc = conv.double(), conv_arc.double()
+        grads = []
+        for c in (conv, conv_arc):
+            xi = x.clone().requires_grad_(True)
+            y = c.backend.contract(c, xi)
+            (g,) = torch.autograd.grad(y.square().sum(), xi, create_graph=True)
+            if c is conv:
+                # the differentiable path, not the plan's raw scatter
+                self.assertEqual(_CountingPlan.calls["scatter"], 0)
+            (gg,) = torch.autograd.grad(g.square().sum(), xi)
+            if c is conv:
+                # the second pass builds no graph: back through the node, it is the plan's scatter
+                self.assertEqual(_CountingPlan.calls["scatter"], 1)
+            grads.append((g.detach(), gg))
+        self.assertEqual(conv.backend.name, "regular-counting")
+        self.assertTrue(compare_tensors("first derivative", grads[0][0], grads[1][0], atol=1e-10, rtol=1e-10))
+        self.assertTrue(compare_tensors("second derivative", grads[0][1], grads[1][1], atol=1e-10, rtol=1e-10))
+
+    def test_plan_state_goes_with_the_backend(self):
+        """The plan's own tensors are the backend's state: registered with it, removed when another backend is selected."""
+        conv, _ = self._pair(4, 4, False)
+        self.assertIn("psi_vals_plan", dict(conv.named_buffers()))
+        conv._backends = (RegularOptimizedBackend, RegularReferenceBackend)
+        conv._select_backend()
+        self.assertEqual(conv.backend.name, "regular-optimized")
+        self.assertNotIn("psi_vals_plan", dict(conv.named_buffers()))
+
+    @parameterized.expand(
+        [
+            # in_channels, out_channels, fused: weight-first and spatial-first input gradient
+            [4, 4, False],
+            [4, 4, True],
+            [8, 2, False],
+        ]
+    )
+    def test_call_state_is_built_once_per_key(self, in_channels, out_channels, fused):
+        """Call state is built per operation and number of planes, reused across calls, and each operation gets its own."""
+        conv, conv_arc = self._pair(in_channels, out_channels, fused, backend=_KeyedBackend)
+        self.assertEqual(conv.backend.name, "regular-keyed")
+        spatial_first = conv._needs_split
+        dgrad_op = "scatter_split" if spatial_first else "scatter"
+
+        for batch in (2, 2, 3, 2):
+            x = torch.randn(batch, in_channels, 16, 32, device=self.device)
+            x1, x2 = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+            out, out_arc = conv(x1), conv_arc(x2)
+            grad = torch.randn_like(out)
+            out.backward(grad)
+            out_arc.backward(grad)
+            self.assertTrue(compare_tensors("output", out, out_arc, atol=1e-6, rtol=1e-6))
+            self.assertTrue(compare_tensors("input grad", x1.grad, x2.grad, atol=1e-6, rtol=1e-6))
+            self.assertTrue(compare_tensors("weight grad", conv.weight.grad, conv_arc.weight.grad, atol=1e-6, rtol=1e-6))
+            conv.weight.grad = conv_arc.weight.grad = None
+
+        # built once per (op, planes), for batch 2 and for batch 3; the input gradient's over
+        # the input's planes weight-first, over the output gradient's spatial-first
+        dgrad_channels = out_channels if spatial_first else in_channels
+        expected = [(op, b * c, torch.float32) for b in (2, 3) for op, c in (("gather", in_channels), (dgrad_op, dgrad_channels))]
+        self.assertEqual(_KeyedPlan.built, expected)
+        # with the shape of the contraction's input, the gather's and the scatters' alike
+        self.assertEqual(set(_KeyedPlan.shapes), {(16, 32)})
+        # every operation ran with the state built for the planes it contracted
+        for op, bc_built, bc_seen in _KeyedPlan.used:
+            self.assertEqual(bc_built, bc_seen, f"{op} ran with the call state of another key")
+        gathers = 4 * (2 if fused else 1)
+        self.assertEqual(sum(op == "gather" for op, _, _ in _KeyedPlan.used), gathers)
+        self.assertEqual(sum(op == dgrad_op for op, _, _ in _KeyedPlan.used), 4)
+
+    def test_call_state_built_under_inference_serves_training(self):
+        """Call state first built under inference mode is ordinary state: a later training call reuses it and runs backward."""
+        conv, conv_arc = self._pair(4, 4, False, backend=_KeyedBackend)
+        x = torch.randn(2, 4, 16, 32, device=self.device)
+        with torch.inference_mode():
+            conv(x)
+        self.assertEqual(_KeyedPlan.built, [("gather", 8, torch.float32)])
+        state = conv.backend.plan._call_states[("gather", 8, torch.float32, (16, 32))]
+        self.assertFalse(any(s.is_inference() or s.requires_grad for s in state))
+
+        x1, x2 = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+        out, out_arc = conv(x1), conv_arc(x2)
+        grad = torch.randn_like(out)
+        out.backward(grad)
+        out_arc.backward(grad)
+        # the gather's state was reused, the scatter's built now
+        self.assertEqual(_KeyedPlan.built, [("gather", 8, torch.float32), ("scatter", 8, torch.float32)])
+        self.assertTrue(compare_tensors("input grad", x1.grad, x2.grad, atol=1e-6, rtol=1e-6))
+        self.assertTrue(compare_tensors("weight grad", conv.weight.grad, conv_arc.weight.grad, atol=1e-6, rtol=1e-6))
+
+    def test_call_states_are_kept_until_cleared(self):
+        """Nothing evicts call state: the plan keeps every key, warns once past call_state_warn, and frees them on request."""
+        conv, _ = self._pair(4, 4, False, backend=_KeyedBackend)
+        plan = conv.backend.plan
+        t = plan.state(conv)
+        for bc in range(1, plan.call_state_warn + 1):
+            plan.bind((("gather", bc),), torch.float32, (16, 32), t)
+        with self.assertWarnsRegex(UserWarning, "clear_call_states"):
+            plan.bind((("gather", plan.call_state_warn + 1),), torch.float32, (16, 32), t)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            plan.bind((("gather", plan.call_state_warn + 2),), torch.float32, (16, 32), t)
+        self.assertEqual(len(plan._call_states), plan.call_state_warn + 2)
+        with mock.patch.object(torch.cuda, "synchronize") as synchronize:
+            plan.clear_call_states()
+        # the device holding the state, whichever is current
+        self.assertEqual([c.args[0] for c in synchronize.call_args_list], [conv.psi_vals.device] if self.device.type == "cuda" else [])
+        self.assertEqual(len(plan._call_states), 0)
+        # rebuilt as needed
+        plan.bind((("gather", 1),), torch.float32, (16, 32), t)
+        self.assertEqual(_KeyedPlan.built.count(("gather", 1, torch.float32)), 2)
+
+    def test_call_state_is_not_built_during_capture(self):
+        """A call that would build call state during CUDA graph capture raises; one that finds it cached does not."""
+        conv, _ = self._pair(4, 4, False, backend=_KeyedBackend)
+        plan = conv.backend.plan
+        t = plan.state(conv)
+        plan.bind((("gather", 8),), torch.float32, (16, 32), t)
+        with mock.patch.object(torch.cuda, "is_available", return_value=True), mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
+            plan.bind((("gather", 8),), torch.float32, (16, 32), t)
+            with self.assertRaisesRegex(RuntimeError, "during CUDA graph capture"):
+                plan.bind((("gather", 16),), torch.float32, (16, 32), t)
+
+    def test_call_state_is_complete_before_it_is_cached(self):
+        """The build synchronizes its stream, once per key, so another stream can use the cached state without waiting."""
+        if self.device.type != "cuda":
+            raise unittest.SkipTest("streams are CUDA only")
+        conv, conv_arc = self._pair(4, 4, False, backend=_KeyedBackend)
+        x = torch.randn(2, 4, 16, 32, device=self.device)
+        built_on, other = torch.cuda.Stream(), torch.cuda.Stream()
+        built_on.wait_stream(torch.cuda.current_stream())
+        synchronize = torch.cuda.Stream.synchronize
+        with mock.patch.object(torch.cuda.Stream, "synchronize", autospec=True, side_effect=synchronize) as syncs:
+            with torch.cuda.stream(built_on):
+                conv(x)
+            self.assertEqual(syncs.call_count, 1, "one build, one synchronization")
+            with torch.cuda.stream(built_on):
+                conv(x)
+            other.wait_stream(built_on)
+            with torch.cuda.stream(other):
+                out = conv(x)
+            self.assertEqual(syncs.call_count, 1, "cached state needs no further synchronization")
+        torch.cuda.synchronize()
+        self.assertTrue(compare_tensors("output", out, conv_arc(x), atol=1e-6, rtol=1e-6))
+
+    def test_empty_call_state_is_remembered(self):
+        """An operation without call state is built once and found again, also during capture."""
+        conv, _ = self._pair(4, 4, False, backend=_KeyedBackend)
+        plan = conv.backend.plan
+        t = plan.state(conv)
+        with mock.patch.object(_KeyedPlan, "call_state", return_value=()) as build:
+            plan.bind((("gather", 2),), torch.float32, (16, 32), t)
+            plan.bind((("gather", 2),), torch.float32, (16, 32), t)
+            with mock.patch.object(torch.cuda, "is_available", return_value=True), mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
+                layout, tc = plan.bind((("gather", 2),), torch.float32, (16, 32), t)
+        self.assertEqual(build.call_count, 1)
+        self.assertEqual((layout, tc), ((("gather", 0, 0),), ()))
+
+    def test_contraction_binds_its_operations(self):
+        """``contract`` binds the gather's call state over the input's planes, and the scatter's only when the gradient is needed."""
+        conv, conv_arc = self._pair(4, 4, False, backend=_KeyedBackend)
+        x = torch.randn(3, 4, 16, 32, device=self.device)
+        y, y_arc = conv.backend.contract(conv, x), conv_arc.backend.contract(conv_arc, x)
+        self.assertTrue(compare_tensors("contraction", y, y_arc, atol=1e-6, rtol=1e-6))
+        self.assertEqual(_KeyedPlan.built, [("gather", 12, torch.float32)])
+
+        x1, x2 = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+        y, y_arc = conv.backend.contract(conv, x1), conv_arc.backend.contract(conv_arc, x2)
+        grad = torch.randn_like(y)
+        y.backward(grad)
+        y_arc.backward(grad)
+        self.assertTrue(compare_tensors("input grad", x1.grad, x2.grad, atol=1e-6, rtol=1e-6))
+        self.assertEqual(_KeyedPlan.built, [("gather", 12, torch.float32), ("scatter", 12, torch.float32)])
+        self.assertIn(("scatter", 12, 12), _KeyedPlan.used)
+
+    def test_conv_without_input_grad_binds_no_scatter(self):
+        """Inference binds only the gather: no call state is built for a gradient that is never taken."""
+        conv, _ = self._pair(4, 4, False, backend=_KeyedBackend)
+        with torch.no_grad():
+            conv(torch.randn(2, 4, 16, 32, device=self.device))
+        self.assertEqual(_KeyedPlan.built, [("gather", 8, torch.float32)])
+
+    @parameterized.expand([[False], [True]])
+    @requires_torch_compile
+    def test_keyed_plan_compiles(self, fused):
+        """
+        A keyed plan's conv traces as a whole. A compiled call that misses the cache builds its
+        call state for itself without caching it; once an eager call has cached it, compiled
+        calls use the cache.
+        """
+        conv, _ = self._pair(8, 2, fused, backend=_KeyedBackend)
+        compiled = torch.compile(conv, backend="aot_eager", fullgraph=True)
+        x = torch.randn(2, 8, 16, 32, device=self.device)
+        grad = None
+        results = []
+        # compiled before any eager call, then eager, then compiled again
+        for run in (compiled, conv, compiled):
+            xi = x.clone().requires_grad_(True)
+            out = run(xi)
+            if grad is None:
+                grad = torch.randn_like(out)
+            out.backward(grad)
+            results.append((out.detach(), xi.grad, conv.weight.grad.clone()))
+            conv.weight.grad = None
+            if run is compiled and len(results) == 1:
+                self.assertEqual(len(conv.backend.plan._call_states), 0, "a compiled call must not fill the cache")
+        self.assertEqual(len(conv.backend.plan._call_states), 2)
+        for (out, gx, gw), name in zip(results[1:], ("eager", "compiled after eager")):
+            self.assertTrue(compare_tensors(f"output, {name}", out, results[0][0], atol=1e-6, rtol=1e-6))
+            self.assertTrue(compare_tensors(f"input grad, {name}", gx, results[0][1], atol=1e-6, rtol=1e-6))
+            self.assertTrue(compare_tensors(f"weight grad, {name}", gw, results[0][2], atol=1e-6, rtol=1e-6))
+
+    @requires_torch_compile
+    def test_compiled_inference_does_not_poison_training(self):
+        """Call state a compiled call builds under inference mode is not cached, so a later training call builds and trains."""
+        conv, conv_arc = self._pair(4, 4, False, backend=_KeyedBackend)
+        compiled = torch.compile(conv, backend="aot_eager", fullgraph=True)
+        x = torch.randn(2, 4, 16, 32, device=self.device)
+        with torch.inference_mode():
+            compiled(x)
+        self.assertEqual(len(conv.backend.plan._call_states), 0)
+
+        x1, x2 = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+        out, out_arc = conv(x1), conv_arc(x2)
+        grad = torch.randn_like(out)
+        out.backward(grad)
+        out_arc.backward(grad)
+        self.assertTrue(compare_tensors("input grad", x1.grad, x2.grad, atol=1e-6, rtol=1e-6))
+        self.assertFalse(any(s.is_inference() for state in conv.backend.plan._call_states.values() for s in state))
+
+    @parameterized.expand([[False], [True]])
+    @requires_torch_compile
+    def test_drop_in_plan_compiles(self, fused):
+        """The conv node traces as a whole with a plan's kernels in it, forward and backward."""
+        conv, _ = self._pair(8, 2, fused)
+        compiled = torch.compile(conv, backend="aot_eager", fullgraph=True)
+        x = torch.randn(2, 8, 16, 32, device=self.device)
+        x1, x2 = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+        out, out_compiled = conv(x1), compiled(x2)
+        grad = torch.randn_like(out)
+        out.backward(grad)
+        weight_grad = conv.weight.grad.clone()
+        conv.weight.grad = None
+        out_compiled.backward(grad)
+        self.assertTrue(compare_tensors("output", out_compiled, out, atol=1e-6, rtol=1e-6))
+        self.assertTrue(compare_tensors("input grad", x2.grad, x1.grad, atol=1e-6, rtol=1e-6))
+        self.assertTrue(compare_tensors("weight grad", conv.weight.grad, weight_grad, atol=1e-6, rtol=1e-6))
+
+
+@parameterized_class(("device"), _devices)
+class TestWeightContraction(unittest.TestCase):
+    """The matmul weight contractions of the DISCO layers against einsum, including the outer-product cases."""
+
+    @parameterized.expand(
+        [
+            # [batch, groups, in_per_group, out_per_group, kernel_size, spatial]
+            [2, 1, 4, 6, 3, (5, 7)],
+            [2, 3, 4, 2, 3, (5, 7)],
+            [1, 4, 2, 3, 1, (11,)],
+            # one in-channel per group and K = 1: the contraction is an outer product
+            [2, 4, 1, 3, 1, (5, 7)],
+            # one out-channel per group: the expansion is an outer product
+            [2, 4, 3, 1, 2, (5, 7)],
+        ],
+        skip_on_empty=True,
+    )
+    def test_against_einsum(self, B, G, Cg, Og, K, spatial):
+        set_seed(333)
+        kw = dict(device=self.device, dtype=torch.float64)
+        w = torch.randn(G, Og, Cg, K, **kw)
+        x = torch.randn(B, G * Cg, K, *spatial, **kw)
+        y = torch.randn(B, G * Og, *spatial, **kw)
+        xg, yg = x.reshape(B, G, Cg, K, -1), y.reshape(B, G, Og, -1)
+
+        out = torch.einsum("bgckn,gock->bgon", xg, w).reshape(B, G * Og, *spatial)
+        self.assertTrue(torch.allclose(_weight_contraction(x, w), out))
+        exp = torch.einsum("bgon,gock->bgckn", yg, w).reshape(B, G * Cg, K, *spatial)
+        self.assertTrue(torch.allclose(_weight_expansion(y, w), exp))
+        grad = torch.einsum("bgon,bgckn->gock", yg, xg)
+        self.assertTrue(torch.allclose(_weight_gradient(y, x, G), grad))
+
+    @parameterized.expand([[1], [2]], skip_on_empty=True)
+    def test_gradient_cancels_across_batch(self, groups):
+        """Half-precision partial sums over each batch entry overflow float16 but cancel across the batch: the gradient stays finite."""
+        dtype = torch.float16
+        # each batch entry contributes +-8 * 16384 = +-131072 to every weight entry, beyond float16's 65504
+        x = torch.full((2, groups, 1, 8), 128.0, device=self.device, dtype=dtype)
+        go = torch.full((2, groups, 8), 128.0, device=self.device, dtype=dtype)
+        go[1] = -128.0
+        grad = _weight_gradient(go, x, groups)
+        self.assertTrue(torch.equal(grad, torch.zeros_like(grad)), f"{grad}")
+
+    @parameterized.expand([[1, 3], [3, 1], [3, 3]], skip_on_empty=True)
+    def test_autocast_keeps_float64(self, Cg, Og):
+        """Autocast leaves float64 alone, in the outer-product cases as in the matmul."""
+        w = torch.randn(2, Og, Cg, 1, device=self.device, dtype=torch.float64)
+        x = torch.randn(2, 2 * Cg, 1, 4, 8, device=self.device, dtype=torch.float64)
+        y = torch.randn(2, 2 * Og, 4, 8, device=self.device, dtype=torch.float64)
+        out = torch.einsum("bgckn,gock->bgon", x.reshape(2, 2, Cg, 1, -1), w).reshape(2, 2 * Og, 4, 8)
+        exp = torch.einsum("bgon,gock->bgckn", y.reshape(2, 2, Og, -1), w).reshape(2, 2 * Cg, 1, 4, 8)
+        dtype = torch.float16 if self.device.type == "cuda" else torch.bfloat16
+        with torch.autocast(self.device.type, dtype=dtype):
+            got_out, got_exp = _weight_contraction(x, w), _weight_expansion(y, w)
+        self.assertEqual((got_out.dtype, got_exp.dtype), (torch.float64, torch.float64))
+        self.assertTrue(torch.allclose(got_out, out) and torch.allclose(got_exp, exp))
+
+    @parameterized.expand([[1, 3], [3, 1], [3, 3]], skip_on_empty=True)
+    def test_autocast_dtype(self, Cg, Og):
+        """Under autocast the outer-product cases give the autocast dtype, as the matmul does."""
+        if self.device.type != "cuda":
+            raise unittest.SkipTest("autocast to float16 is checked on CUDA")
+        w = torch.randn(2, Og, Cg, 1, device=self.device)
+        with torch.autocast("cuda", dtype=torch.float16):
+            self.assertEqual(_weight_contraction(torch.randn(2, 2 * Cg, 1, 4, 8, device=self.device), w).dtype, torch.float16)
+            self.assertEqual(_weight_expansion(torch.randn(2, 2 * Og, 4, 8, device=self.device), w).dtype, torch.float16)
+
+
+# Opt-in gate for expensive cases, as in test_distributed_convolution.py
+_run_slow_tests = os.getenv("TORCH_HARMONICS_RUN_SLOW_TESTS", "0") == "1"
+
+
+class TestDiscoKernelFlags(unittest.TestCase):
+    """The environment variables that allow the arch-specific kernels; runs anywhere."""
+
+    @parameterized.expand(
+        [
+            # value (None: unset), default, expected
+            [None, True, True],
+            [None, False, False],
+            ["", False, False],
+            ["1", False, True],
+            [" ON ", False, True],
+            ["true", False, True],
+            ["yes", False, True],
+            ["0", True, False],
+            ["off", True, False],
+            ["False", True, False],
+            ["no", True, False],
+        ]
+    )
+    def test_flag_values(self, value, default, expected):
+        name = "TORCH_HARMONICS_TEST_FLAG"
+        with mock.patch.dict(os.environ, {} if value is None else {name: value}):
+            if value is None:
+                os.environ.pop(name, None)
+            self.assertEqual(disco_backends._env_flag(name, default), expected)
+
+    def test_flag_rejects_other_values(self):
+        with mock.patch.dict(os.environ, {"TORCH_HARMONICS_TEST_FLAG": "2"}):
+            with self.assertRaises(ValueError):
+                disco_backends._env_flag("TORCH_HARMONICS_TEST_FLAG", False)
+
+    def test_defaults(self):
+        """The fft scatter is off and the kpacked forward on unless the environment says otherwise."""
+        with mock.patch.dict(os.environ):
+            os.environ.pop(disco_backends.ENABLE_FFT_KERNEL, None)
+            os.environ.pop(disco_backends.ENABLE_KPACKED_KERNEL, None)
+            self.assertFalse(disco_backends.fft_kernel_enabled())
+            self.assertTrue(disco_backends.kpacked_kernel_enabled())
+
+    def test_fft_is_tried_before_kpacked(self):
+        """Selection takes the first allowed backend that accepts the layer: the fft backend comes ahead of kpacked."""
+        order = [cls.name for cls in disco_backends.BACKENDS]
+        self.assertLess(order.index("regular-fft"), order.index("regular-kpacked"))
+        self.assertLess(order.index("regular-kpacked"), order.index("regular-optimized"))
+
+
+def _fft_scatter_here():
+    return torch.cuda.is_available() and fft_scatter_available(torch.device("cuda"))
+
+
+@unittest.skipUnless(_fft_scatter_here(), "the frequency-space scatter needs a 9.0 or 10.0 GPU and a build with 9.0a / 10.0a in TORCH_CUDA_ARCH_LIST")
+class TestFftScatter(unittest.TestCase):
+    """The regular-fft backend: the kpacked forward with the frequency-space arc scatter for fp16 and bf16."""
+
+    device = torch.device("cuda")
+
+    def setUp(self):
+        # the backend is off by default: allow it for these tests; the forward stays the kpacked op's
+        env = mock.patch.dict(os.environ, {disco_backends.ENABLE_FFT_KERNEL: "1", disco_backends.ENABLE_HANKEL_KERNEL: "0"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _default_backend(self, in_shape=(32, 64), out_shape=(16, 32)):
+        """The backend a layer with the default candidates selects on this device."""
+        conv = DiscreteContinuousConvS2(
+            as_grid("equiangular", nlat=in_shape[0], nlon=in_shape[1]),
+            as_grid("equiangular", nlat=out_shape[0], nlon=out_shape[1]),
+            4,
+            4,
+            (3, 3),
+            basis_type="harmonic",
+            theta_cutoff=2.5 * torch.pi / float(out_shape[0] - 1),
+        )
+        return conv.to(self.device).backend.name
+
+    @parameterized.expand(
+        [
+            # TORCH_HARMONICS_DISCO_ENABLE_FFT_KERNEL, ..._KPACKED_KERNEL (None: unset), the backend selected
+            ["1", None, "regular-fft"],
+            ["1", "1", "regular-fft"],
+            [None, None, "regular-kpacked"],
+            ["0", "1", "regular-kpacked"],
+            # the fft backend runs the kpacked forward, so it needs the kpacked kernel allowed too
+            ["1", "0", "regular-optimized"],
+            ["0", "0", "regular-optimized"],
+        ]
+    )
+    def test_environment_selects_the_kernels(self, fft, kpacked, expected):
+        """Of the kernels the environment allows, a layer takes the fft scatter over the kpacked forward over the arc kernels."""
+        env = {disco_backends.ENABLE_FFT_KERNEL: fft, disco_backends.ENABLE_KPACKED_KERNEL: kpacked}
+        with mock.patch.dict(os.environ, {k: v for k, v in env.items() if v is not None}):
+            for k, v in env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+            self.assertEqual(self._default_backend(), expected)
+
+    def test_environment_is_read_on_selection(self):
+        """The flags are read when a layer selects its backend, so a layer moved after a change follows it."""
+        conv = DiscreteContinuousConvS2(
+            as_grid("equiangular", nlat=32, nlon=64), as_grid("equiangular", nlat=16, nlon=32), 4, 4, (3, 3), basis_type="harmonic", theta_cutoff=2.5 * torch.pi / 15.0
+        )
+        self.assertEqual(conv.to(self.device).backend.name, "regular-fft")
+        with mock.patch.dict(os.environ, {disco_backends.ENABLE_FFT_KERNEL: "0"}):
+            self.assertEqual(conv.cpu().to(self.device).backend.name, "regular-kpacked")
+
+    def _pair(self, in_channels, out_channels, in_shape, out_shape, fused=False, kernel_shape=(3, 3)):
+        """The same fp16 layer with the fft backend and with the kpacked one (same forward, arc scatter)."""
+        convs = []
+        for backend in (RegularFftBackend, RegularKpackedBackend):
+            set_seed(333)
+            conv = DiscreteContinuousConvS2(
+                as_grid("equiangular", nlat=in_shape[0], nlon=in_shape[1]),
+                as_grid("equiangular", nlat=out_shape[0], nlon=out_shape[1]),
+                in_channels,
+                out_channels,
+                kernel_shape,
+                basis_type="harmonic",
+                bias=False,
+                theta_cutoff=2.5 * torch.pi / float(out_shape[0] - 1),
+                fused=fused,
+            )
+            conv._backends = (backend, RegularOptimizedBackend, RegularReferenceBackend)
+            conv._select_backend()
+            convs.append(conv.to(self.device))
+        self.assertEqual(convs[0].backend.name, "regular-fft")
+        self.assertEqual(convs[1].backend.name, "regular-kpacked")
+        return convs
+
+    def _check_conv(self, conv, conv_ref, batch, in_shape, dtype=torch.float16):
+        x = torch.randn(batch, conv.groupsize * conv.groups, *in_shape, device=self.device, dtype=dtype)
+        x1, x2 = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+        out, out_ref = conv(x1), conv_ref(x2)
+        grad = torch.randn_like(out)
+        out.backward(grad)
+        out_ref.backward(grad)
+        # the forward and the weight gradient run the same kernels in both
+        self.assertTrue(torch.equal(out, out_ref))
+        self.assertTrue(torch.equal(conv.weight.grad, conv_ref.weight.grad))
+        # the input gradient: frequency space (fp32 FFTs, rounded once to the dtype) against the arc scatter; bf16
+        # keeps 8 mantissa bits to fp16's 11
+        tol = 2e-2 if dtype == torch.float16 else 8e-2
+        self.assertTrue(compare_tensors("input grad", x1.grad.float(), x2.grad.float(), atol=tol, rtol=tol))
+        conv.weight.grad = conv_ref.weight.grad = None
+
+    @parameterized.expand(
+        [
+            # in_channels, out_channels, in_shape, out_shape, fused, dtype: pscale 1 and 2, weight-first and
+            # spatial-first, fp16 and bf16
+            [in_ch, out_ch, in_shape, out_shape, fused, dtype]
+            for in_ch, out_ch, in_shape, out_shape, fused in (
+                (4, 4, (32, 64), (32, 64), False),
+                (4, 4, (32, 64), (16, 32), False),
+                (4, 4, (32, 64), (16, 32), True),
+                (8, 2, (32, 64), (16, 32), False),
+                (8, 2, (32, 64), (32, 64), True),
+                (2, 16, (64, 128), (32, 64), False),
+            )
+            for dtype in (torch.float16, torch.bfloat16)
+        ]
+    )
+    def test_matches_the_arc_scatter(self, in_channels, out_channels, in_shape, out_shape, fused, dtype):
+        conv, conv_ref = self._pair(in_channels, out_channels, in_shape, out_shape, fused)
+        # batch sizes across the scatter's channel-group and tile thresholds
+        for batch in (1, 2, 3, 8):
+            with self.subTest(batch=batch):
+                self._check_conv(conv, conv_ref, batch, in_shape, dtype)
+
+    @parameterized.expand(
+        [
+            # name, in_shape, out_shape, expected (mode, fast, input transform, output transform) with None for "any",
+            # slow, dtype. mode 1: direct gather; 2: frequency space. transforms 1: two-pass, 2: multi-pass FFT
+            [name, in_shape, out_shape, expected, slow, dtype]
+            for name, in_shape, out_shape, expected, slow in (
+                # 56 longitudes: n = 28 = 4 * 7 has no FFT plan
+                ("direct gather", (16, 56), (16, 56), (1, 0, 0, 0), False),
+                # pscale 4 and 3: the generic contraction
+                ("generic contraction, pscale 4", (16, 128), (8, 32), (2, 0, 1, 1), False),
+                ("generic contraction, pscale 3", (24, 96), (8, 32), (2, 0, 1, 1), False),
+                # the multi-pass transform needs n smooth but not a product of two radices up to 32, which first happens
+                # at 1000 longitudes and more; slow, gated behind TORCH_HARMONICS_RUN_SLOW_TESTS=1.
+                # n = 500 splits into two radices, n = 1000 only in passes
+                ("two-pass and multi-pass", (16, 2000), (8, 1000), (2, None, 1, 2), True),
+                # n = 972 on both sides
+                ("multi-pass", (8, 1944), (8, 1944), (2, None, 2, 2), True),
+            )
+            for dtype in (torch.float16, torch.bfloat16)
+        ]
+    )
+    def test_fallback_paths(self, name, in_shape, out_shape, expected, slow, dtype):
+        """The paths besides the fast one -- direct gather, generic contraction, multi-pass transforms -- match the arc scatter."""
+        if slow and not _run_slow_tests:
+            raise unittest.SkipTest(f"{name}: large grid, set TORCH_HARMONICS_RUN_SLOW_TESTS=1 to run")
+        conv, conv_ref = self._pair(4, 4, in_shape, out_shape)
+        batch = 2
+        path = disco_arch.fft_scatter_config_op(torch.cuda.current_device())(
+            batch * 4, conv.kernel_size, *out_shape, *in_shape, conv.psi_row_ker.numel(), conv.psi_seg.shape[0], conv.psi_vals.numel()
+        )
+        for got, want, what in zip(path, expected, ("mode", "fast contraction", "input transform", "output transform")):
+            if want is not None:
+                self.assertEqual(got, want, f"{name}: {what}")
+        self._check_conv(conv, conv_ref, batch, in_shape, dtype)
+
+    def test_plans_are_built_once_per_shape(self):
+        """The scatter's plan is call state: built once per number of planes and input shape, then reused."""
+        conv, conv_ref = self._pair(4, 4, (32, 64), (16, 32))
+        for batch in (2, 2, 3, 2):
+            self._check_conv(conv, conv_ref, batch, (32, 64))
+        plan = conv.backend.plan
+        # the scatter has a plan per batch size; the kpacked gather has no call state
+        self.assertEqual(sorted((op, bc) for op, bc, _, _ in plan._call_states), [("gather", 8), ("gather", 12), ("scatter", 8), ("scatter", 12)])
+        self.assertTrue(all(len(state) == (1 if op == "scatter" else 0) for (op, *_), state in plan._call_states.items()))
+
+    def test_bf16_plans_are_their_own(self):
+        """fp16 and bf16 gradients of the same shape get plans of their own: the call state is keyed by dtype."""
+        conv, conv_ref = self._pair(4, 4, (32, 64), (16, 32))
+        for dtype in (torch.float16, torch.bfloat16, torch.float16):
+            self._check_conv(conv, conv_ref, 2, (32, 64), dtype)
+        scatter_keys = sorted(str(dtype) for op, _, dtype, _ in conv.backend.plan._call_states if op == "scatter")
+        self.assertEqual(scatter_keys, ["torch.bfloat16", "torch.float16"])
+
+    def test_other_dtypes_take_the_arc_scatter(self):
+        """fp32 gradients take the arc scatter: no plan is built and the result is the kpacked backend's."""
+        conv, conv_ref = self._pair(4, 4, (32, 64), (16, 32))
+        x = torch.randn(2, 4, 32, 64, device=self.device, dtype=torch.float32)
+        x1, x2 = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+        out, out_ref = conv(x1), conv_ref(x2)
+        out.backward(torch.ones_like(out))
+        out_ref.backward(torch.ones_like(out_ref))
+        # the same arc scatter in both; its fp32 atomics need not sum in the same order
+        self.assertTrue(compare_tensors("input grad", x1.grad, x2.grad, atol=1e-6, rtol=1e-6))
+        self.assertFalse(any(state for state in conv.backend.plan._call_states.values()))
+
+    @parameterized.expand([[torch.float16], [torch.bfloat16]])
+    def test_cuda_graph_replay(self, dtype):
+        """After an eager warmup, forward and backward capture into a CUDA graph and replay correctly on new inputs."""
+        conv, conv_ref = self._pair(8, 2, (32, 64), (16, 32))
+        static_x = torch.randn(2, 8, 32, 64, device=self.device, dtype=dtype, requires_grad=True)
+        static_grad = torch.randn(2, 2, 16, 32, device=self.device, dtype=dtype)
+
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                static_x.grad = None
+                conv(static_x).backward(static_grad)
+        torch.cuda.current_stream().wait_stream(side)
+
+        graph = torch.cuda.CUDAGraph()
+        static_x.grad = None
+        with torch.cuda.graph(graph):
+            static_out = conv(static_x)
+            static_out.backward(static_grad)
+
+        for _ in range(3):
+            x = torch.randn_like(static_x)
+            grad = torch.randn_like(static_grad)
+            with torch.no_grad():
+                static_x.copy_(x)
+                static_grad.copy_(grad)
+            graph.replay()
+            x_ref = x.clone().requires_grad_(True)
+            out_ref = conv_ref(x_ref)
+            out_ref.backward(grad)
+            self.assertTrue(torch.equal(static_out, out_ref))
+            tol = 2e-2 if dtype == torch.float16 else 8e-2
+            self.assertTrue(compare_tensors("input grad", static_x.grad.float(), x_ref.grad.float(), atol=tol, rtol=tol))
+
+    @requires_torch_compile
+    def test_compiles_after_warmup(self):
+        """The conv node traces as a whole with the fft plan, using the plans an eager call built."""
+        conv, _ = self._pair(8, 2, (32, 64), (16, 32))
+        x = torch.randn(2, 8, 32, 64, device=self.device, dtype=torch.float16)
+        x1, x2 = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+        out = conv(x1)
+        grad = torch.randn_like(out)
+        out.backward(grad)
+        weight_grad = conv.weight.grad.clone()
+        conv.weight.grad = None
+        compiled = torch.compile(conv, backend="aot_eager", fullgraph=True)
+        out_compiled = compiled(x2)
+        out_compiled.backward(grad)
+        self.assertTrue(torch.equal(out_compiled, out))
+        self.assertTrue(compare_tensors("input grad", x2.grad.float(), x1.grad.float(), atol=1e-3, rtol=1e-3))
+        self.assertTrue(compare_tensors("weight grad", conv.weight.grad.float(), weight_grad.float(), atol=1e-3, rtol=1e-3))
+
+
+def _hankel_forward_here():
+    return torch.cuda.is_available() and hankel_forward_available(torch.device("cuda"))
+
+
+@unittest.skipUnless(_hankel_forward_here(), "the Hankel/Toeplitz forward needs a 9.0 or 10.0 GPU and a build with 9.0a / 10.0a in TORCH_CUDA_ARCH_LIST")
+class TestHankelForward(unittest.TestCase):
+    """The Hankel/Toeplitz forward (forward_hankel_sm100) in the kpacked plan, against the kpacked op."""
+
+    device = torch.device("cuda")
+
+    def _conv(self, hankel, in_channels, out_channels, in_shape, out_shape, kernel_shape=(3, 3), fused=False):
+        with mock.patch.dict(os.environ, {disco_backends.ENABLE_HANKEL_KERNEL: "1" if hankel else "0"}):
+            set_seed(333)
+            conv = DiscreteContinuousConvS2(
+                as_grid("equiangular", nlat=in_shape[0], nlon=in_shape[1]),
+                as_grid("equiangular", nlat=out_shape[0], nlon=out_shape[1]),
+                in_channels,
+                out_channels,
+                kernel_shape,
+                basis_type="harmonic",
+                bias=False,
+                theta_cutoff=2.5 * torch.pi / float(out_shape[0] - 1),
+                fused=fused,
+            ).to(self.device)
+        self.assertEqual(conv.backend.name, "regular-kpacked")
+        self.assertEqual(conv.backend.plan.hankel_forward, hankel)
+        return conv
+
+    def _pair(self, *args, **kwargs):
+        return self._conv(True, *args, **kwargs), self._conv(False, *args, **kwargs)
+
+    def _config(self, conv, bc, in_shape, out_shape):
+        """The configuration the kernel takes: [ok, DW, SB, CPS, RG, variant, co, plan bytes, scratch bytes]."""
+        op = disco_arch.hankel_forward_config_op(torch.cuda.current_device())
+        return op(bc, conv.kernel_size, conv.psi_kpacked_vals.shape[1], *in_shape, *out_shape, conv.psi_kpacked_idx.shape[0])
+
+    def _check(self, conv, conv_ref, batch, in_shape, dtype, exact=False):
+        x = torch.randn(batch, conv.groupsize * conv.groups, *in_shape, device=self.device, dtype=dtype)
+        x1, x2 = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+        out, out_ref = conv(x1), conv_ref(x2)
+        grad = torch.randn_like(out)
+        out.backward(grad)
+        out_ref.backward(grad)
+        if exact:
+            self.assertTrue(torch.equal(out, out_ref))
+            return
+        # fp32 accumulation in both, in another order, rounded once; bf16 keeps 8 mantissa bits to fp16's 11
+        tol = 1e-2 if dtype == torch.float16 else 5e-2
+        self.assertTrue(compare_tensors("output", out.float(), out_ref.float(), atol=tol, rtol=tol))
+        self.assertTrue(compare_tensors("input grad", x1.grad.float(), x2.grad.float(), atol=tol, rtol=tol))
+        self.assertTrue(compare_tensors("weight grad", conv.weight.grad.float(), conv_ref.weight.grad.float(), atol=tol, rtol=tol))
+        conv.weight.grad = conv_ref.weight.grad = None
+
+    @parameterized.expand(
+        [
+            [in_ch, out_ch, in_shape, out_shape, fused, dtype]
+            for in_ch, out_ch, in_shape, out_shape, fused in (
+                # pscale 1, 2 and 4, weight-first and fused
+                (4, 4, (32, 64), (32, 64), False),
+                (4, 4, (32, 64), (16, 32), False),
+                (4, 4, (32, 64), (16, 32), True),
+                (8, 2, (64, 128), (16, 32), False),
+                (2, 16, (64, 128), (32, 64), True),
+            )
+            for dtype in (torch.float16, torch.bfloat16)
+        ]
+    )
+    def test_matches_the_kpacked_forward(self, in_channels, out_channels, in_shape, out_shape, fused, dtype):
+        conv, conv_ref = self._pair(in_channels, out_channels, in_shape, out_shape, fused=fused)
+        # batch sizes across the kernel's channel-group thresholds (B * C up to 32 runs three CTAs per SM)
+        for batch in (1, 2, 9, 24):
+            with self.subTest(batch=batch):
+                self.assertTrue(self._config(conv, batch * in_channels, in_shape, out_shape)[0])
+                self._check(conv, conv_ref, batch, in_shape, dtype)
+
+    @parameterized.expand(
+        [
+            # name, in_shape, out_shape, kernel_shape: sizes the tensor cores do not take, which run the kpacked op
+            ["pscale 3", (48, 96), (16, 32), (3, 3)],
+            ["more than 9 basis functions", (32, 64), (16, 32), (4, 4)],
+        ]
+    )
+    def test_falls_back_to_the_kpacked_forward(self, name, in_shape, out_shape, kernel_shape):
+        conv, conv_ref = self._pair(4, 4, in_shape, out_shape, kernel_shape=kernel_shape)
+        if conv.kernel_size <= 9 and name != "pscale 3":
+            raise unittest.SkipTest(f"{name}: kernel_shape {kernel_shape} has only {conv.kernel_size} basis functions")
+        self.assertFalse(self._config(conv, 8, in_shape, out_shape)[0])
+        self._check(conv, conv_ref, 2, in_shape, torch.float16, exact=True)
+
+    def test_plans_are_built_once_per_shape(self):
+        """The forward's plan is the gather's call state: built once per number of planes and dtype, then reused."""
+        conv, conv_ref = self._pair(4, 4, (32, 64), (16, 32))
+        for batch, dtype in ((2, torch.float16), (2, torch.float16), (3, torch.float16), (2, torch.bfloat16)):
+            self._check(conv, conv_ref, batch, (32, 64), dtype)
+        keys = sorted((bc, str(dtype)) for op, bc, dtype, _ in conv.backend.plan._call_states if op == "gather")
+        self.assertEqual(keys, [(8, "torch.bfloat16"), (8, "torch.float16"), (12, "torch.float16")])
+        self.assertTrue(all(len(state) == 1 for (op, *_), state in conv.backend.plan._call_states.items() if op == "gather"))
+
+    def test_fft_backend_runs_it_too(self):
+        """regular-fft runs the kpacked plan's forward, so it takes the Hankel/Toeplitz forward as well."""
+        env = {disco_backends.ENABLE_HANKEL_KERNEL: "1", disco_backends.ENABLE_FFT_KERNEL: "1"}
+        if not fft_scatter_available(self.device):
+            raise unittest.SkipTest("no frequency-space scatter on this device")
+        with mock.patch.dict(os.environ, env):
+            conv = DiscreteContinuousConvS2(
+                as_grid("equiangular", nlat=32, nlon=64), as_grid("equiangular", nlat=16, nlon=32), 4, 4, (3, 3), basis_type="harmonic", theta_cutoff=2.5 * torch.pi / 15.0
+            ).to(self.device)
+        self.assertEqual(conv.backend.name, "regular-fft")
+        self.assertTrue(conv.backend.plan.hankel_forward)
+        conv_ref = self._conv(False, 4, 4, (32, 64), (16, 32))
+        with torch.no_grad():
+            conv.weight.copy_(conv_ref.weight)
+        x = torch.randn(2, 4, 32, 64, device=self.device, dtype=torch.bfloat16)
+        self.assertTrue(compare_tensors("output", conv(x).float(), conv_ref(x).float(), atol=5e-2, rtol=5e-2))
+
+    @parameterized.expand([[torch.float16], [torch.bfloat16]])
+    def test_unaligned_input(self, dtype):
+        """A contiguous input that starts inside its storage, off the 16-byte alignment the kernel reads in, runs as an aligned one."""
+        conv, conv_ref = self._pair(4, 4, (32, 64), (16, 32))
+        base = torch.randn(2 * 4 * 32 * 64 + 2, device=self.device, dtype=dtype)
+        x = base[2:].view(2, 4, 32, 64)
+        self.assertTrue(x.is_contiguous())
+        self.assertNotEqual(x.data_ptr() % 16, 0)
+        with torch.no_grad():
+            out, out_aligned, out_ref = conv(x), conv(x.clone()), conv_ref(x)
+        self.assertTrue(torch.equal(out, out_aligned))
+        tol = 1e-2 if dtype == torch.float16 else 5e-2
+        self.assertTrue(compare_tensors("output", out.float(), out_ref.float(), atol=tol, rtol=tol))
+
+    @parameterized.expand([[torch.float16], [torch.bfloat16]])
+    def test_cuda_graph_replay(self, dtype):
+        """After an eager warmup, the forward captures into a CUDA graph and replays correctly on new inputs, also after eager calls in between."""
+        conv, _ = self._pair(8, 2, (32, 64), (16, 32))
+        static_x = torch.randn(2, 8, 32, 64, device=self.device, dtype=dtype)
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side), torch.no_grad():
+            for _ in range(2):
+                conv(static_x)
+        torch.cuda.current_stream().wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph), torch.no_grad():
+            static_out = conv(static_x)
+        for _ in range(3):
+            x = torch.randn_like(static_x)
+            with torch.no_grad():
+                static_x.copy_(x)
+                conv(torch.randn_like(x))  # an eager call between replays
+            graph.replay()
+            with torch.no_grad():
+                self.assertTrue(torch.equal(static_out, conv(x)))
+
+
 class TestKpackedDeviceGate(unittest.TestCase):
     """
-    The kpacked cubins are arch-conditional, not forward compatible: each device needs its
-    own build target, and a 10.0a-only build must not select kpacked on a 10.3 device, where
-    the forward silently returns zeros (#337). The build flags and the device capability are
-    mocked, so this runs without the hardware, and on every CI runner.
+    The kpacked images are arch-specific, not forward compatible: each device needs its own
+    build target, and a 10.0a-only build must not select kpacked on a 10.3 device, which cannot
+    load an sm_100a image (#337). The targets the extensions report and the device capability
+    are mocked, so this runs without the hardware, and on every CI runner.
     """
 
     _TARGETS = {"9.0a": (9, 0), "10.0a": (10, 0), "10.3a": (10, 3)}
-    # the build flag behind each target, as the extension reports it
-    _FLAG_TARGET = {
-        disco_optimized.kpacked_sm90_kernels_is_available: "9.0a",
-        disco_optimized.kpacked_sm100_kernels_is_available: "10.0a",
-        disco_optimized.kpacked_sm103_kernels_is_available: "10.3a",
-    }
-
-    def _flags(self, built):
-        # mock the flags, not the table: each entry keeps the flag the library assigns it, so a
-        # device keyed on the wrong target (10.3 on the 10.0a flag, #337) is caught
-        table = disco_optimized._KPACKED_BUILT_FOR
-        return {capability: (lambda on=(self._FLAG_TARGET[flag] in built): on) for capability, flag in table.items()}
 
     def _supported(self, built, capability):
-        with mock.patch.dict(disco_optimized._KPACKED_BUILT_FOR, self._flags(built)), mock.patch("torch.cuda.get_device_capability", return_value=capability):
-            return _kpacked_supported_on_device(0)
+        with mock.patch.object(disco_arch, "built_targets", return_value=frozenset(built)), mock.patch("torch.cuda.get_device_capability", return_value=capability):
+            return disco_arch.kpacked_supported_on_device(0)
 
     @parameterized.expand(
         [
@@ -1260,15 +2207,54 @@ class TestKpackedDeviceGate(unittest.TestCase):
     def test_each_device_needs_its_own_target(self, built, capability, expected):
         self.assertEqual(self._supported(built, capability), expected)
 
+    @parameterized.expand(
+        [
+            # build targets, device capability, frequency-space scatter selected: on the devices it was validated on
+            # (9.0, 10.0) with their own image, not on GB300 (10.3) even with a 10.3a build
+            [("9.0a",), (9, 0), True],
+            [("10.0a",), (10, 0), True],
+            [("9.0a", "10.0a", "10.3a"), (10, 3), False],
+            [("10.0a",), (9, 0), False],
+            [("9.0a",), (10, 0), False],
+            [("9.0a", "10.0a", "10.3a"), (12, 0), False],
+        ]
+    )
+    def test_fft_scatter_device_gate(self, built, capability, expected):
+        with (
+            mock.patch.object(disco_arch, "built_targets", return_value=frozenset(built)),
+            mock.patch("torch.cuda.get_device_capability", return_value=capability),
+            mock.patch.object(disco_arch, "fft_scatter_registered", return_value=True),
+        ):
+            self.assertEqual(disco_arch.fft_scatter_supported_on_device(0), expected)
+
     def test_the_table_covers_every_kpacked_target(self):
-        self.assertEqual(set(disco_optimized._KPACKED_BUILT_FOR), set(self._TARGETS.values()))
+        self.assertEqual({target: capability for capability, (_, target) in disco_arch.DEVICE_TARGETS.items()}, self._TARGETS)
+        # every family a device maps to has a kpacked forward and an extension
+        self.assertTrue(all(family in disco_arch.KPACKED_OPS and family in disco_arch.EXTENSIONS for family, _ in disco_arch.DEVICE_TARGETS.values()))
 
     def test_any_target_builds_the_kpacked_buffers(self):
         # construction cannot know the device yet, so any built target is enough there
-        build_available = disco_optimized._kpacked_build_available.__wrapped__
         for built in ((), ("9.0a",), ("10.0a",), ("10.3a",), ("9.0a", "10.0a", "10.3a")):
-            with self.subTest(built=built), mock.patch.dict(disco_optimized._KPACKED_BUILT_FOR, self._flags(built)):
-                self.assertEqual(build_available(), bool(built))
+            with self.subTest(built=built), mock.patch.object(disco_arch, "built_targets", return_value=frozenset(built)):
+                self.assertEqual(disco_arch.kpacked_build_available(), bool(built))
+
+    def test_the_device_gets_its_own_op(self):
+        """Each device is handed the kpacked op of its own family, and a device the build has no image for none."""
+        # spelled out here rather than read from disco_arch's tables, so a wrong mapping there is caught
+        expected = {(9, 0): "forward_kpacked_sm90", (10, 0): "forward_kpacked_sm100", (10, 3): "forward_kpacked_sm100"}
+        ops = types.SimpleNamespace(**{name: types.SimpleNamespace(default=object()) for name in set(expected.values())})
+        built = frozenset(self._TARGETS)
+        for capability, name in expected.items():
+            with (
+                self.subTest(capability=capability),
+                mock.patch.object(torch.ops, "disco_kernels", ops, create=True),
+                mock.patch.object(disco_arch, "built_targets", return_value=built),
+                mock.patch("torch.cuda.get_device_capability", return_value=capability),
+            ):
+                self.assertIs(disco_arch.kpacked_op(0), getattr(ops, name).default)
+        with mock.patch.object(disco_arch, "built_targets", return_value=frozenset({"9.0a"})), mock.patch("torch.cuda.get_device_capability", return_value=(10, 0)):
+            with self.assertRaisesRegex(RuntimeError, "no kpacked kernel"):
+                disco_arch.kpacked_op(0)
 
 
 def _arc_state(conv):
@@ -1312,7 +2298,7 @@ class TestKpackedPath(unittest.TestCase):
 
     @unittest.skipUnless(_kpacked_built_for_sm90(), "kpacked forward requires SM_90a (Hopper) and an sm_90a build")
     def test_kpacked_forward_activates_on_sm90(self):
-        """forward_kpacked is chosen for bf16/fp16 on Hopper."""
+        """forward_kpacked_sm90 is chosen for bf16/fp16 on Hopper."""
         conv = self._make_conv(1, 8, (16, 32))
         self.assertEqual(conv.backend.name, "regular-kpacked", "the harmonic basis should select the kpacked backend")
         self.assertIn(conv.psi_kpacked_vals.shape[1], (8, 16), "K_pad must be 8 or 16 for the WGMMA kernel")
@@ -1359,17 +2345,17 @@ class TestKpackedPath(unittest.TestCase):
 
     @unittest.skipUnless(_is_kpacked_supported(), "kpacked forward requires SM_90a, SM_100a or SM_103a")
     def test_kpacked_contraction_double_backward(self):
-        """The kpacked contraction's backward is the transpose op, so it is differentiable: its derivative is the arc contraction."""
-        from torch_harmonics.disco.optimized.disco_optimized import _disco_s2_contraction_kpacked, _disco_s2_contraction_regular_optimized
+        """The kpacked contraction's backward is the transpose op under create_graph, so it is differentiable: its derivative is the arc contraction."""
+        from torch_harmonics.disco.optimized.disco_optimized import _disco_s2_contraction_regular_optimized
 
         set_seed(7)
         conv = self._make_conv(1, 8, (16, 32))
         self.assertEqual(conv.backend.name, "regular-kpacked")
         arcs = _arc_state(conv)
-        kpacked = (conv.psi_kpacked_idx, conv.psi_kpacked_vals, conv.psi_kpacked_offset)
 
         inp = torch.randn(1, 8, 16, 32, dtype=torch.bfloat16, device=self.device, requires_grad=True)
-        out = _disco_s2_contraction_kpacked(inp, kpacked, arcs, conv.kernel_size, conv.nlat_out, conv.nlon_out)
+        # the backend's contraction: the kpacked plan's gather through the planned node
+        out = conv.backend.contract(conv, inp)
         grad = torch.randn_like(out, requires_grad=True)
         grad_inp = torch.autograd.grad(out, inp, grad, create_graph=True)[0]
 
@@ -1381,10 +2367,18 @@ class TestKpackedPath(unittest.TestCase):
 
     @unittest.skipUnless(_is_kpacked_supported(), "kpacked forward requires SM_90a, SM_100a or SM_103a")
     def test_kpacked_fused_matches_unfused(self):
-        """fused=True kpacked path gives the same result as fused=False."""
+        """
+        fused=True kpacked path gives the same result as fused=False.
+
+        The weight gradient is the part that reads the recomputed intermediate. The recompute
+        runs the forward's own kpacked contraction on the saved input, so it reproduces the
+        intermediate the unfused layer saved bit for bit, and the weight gradients are equal,
+        not merely close. A recompute on another kernel (the arc gather) would differ.
+        """
         set_seed(42)
         conv_unfused = self._make_conv(1, 8, (16, 32), fused=False)
         conv_fused = self._make_conv(1, 8, (16, 32), fused=True)
+        self.assertEqual(conv_fused.backend.name, "regular-kpacked")
         # share weights so outputs are identical
         conv_fused.weight.data.copy_(conv_unfused.weight.data)
 
@@ -1399,6 +2393,7 @@ class TestKpackedPath(unittest.TestCase):
         out_u.backward(grad)
         out_f.backward(grad.clone())
         self.assertTrue(compare_tensors("inp grad", inp.grad, inp2.grad, atol=1e-2, rtol=1e-2))
+        self.assertTrue(torch.equal(conv_unfused.weight.grad, conv_fused.weight.grad), "the fused recompute must reproduce the saved intermediate exactly")
 
     @unittest.skipUnless(_is_kpacked_supported(), "kpacked forward requires SM_90a, SM_100a or SM_103a")
     def test_kpacked_bwd_bc_tile_boundaries(self):
@@ -1473,7 +2468,7 @@ class TestKpackedPath(unittest.TestCase):
 
     @unittest.skipUnless(_is_kpacked_supported(), "kpacked forward requires SM_90a, SM_100a or SM_103a")
     def test_kpacked_opcheck(self):
-        """forward_kpacked op satisfies the PT2 opcheck contract."""
+        """The kpacked op of this device's extension satisfies the PT2 opcheck contract."""
         conv = self._make_conv(1, 8, (16, 32))
         inp = torch.randn(1, 8, 16, 32, dtype=torch.bfloat16, device=self.device)
         test_inputs = (
@@ -1485,7 +2480,7 @@ class TestKpackedPath(unittest.TestCase):
             conv.nlat_out,
             conv.nlon_out,
         )
-        opcheck(torch.ops.disco_kernels.forward_kpacked, test_inputs)
+        opcheck(disco_arch.kpacked_op(torch.cuda.current_device()), test_inputs)
 
 
 # ---------------------------------------------------------------------------

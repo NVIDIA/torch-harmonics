@@ -32,8 +32,10 @@
 r"""
 DISCO backends: an implementation of the psi contraction together with the state it needs.
 
-The contraction of a DISCO layer on a regular grid can run three ways:
+The contraction of a DISCO layer on a regular grid can run four ways:
 
+* ``regular-fft`` -- the kpacked forward, and for fp16/bf16 gradients the arc scatter in
+  frequency space (sm_90a and sm_100a). Off unless ``TORCH_HARMONICS_DISCO_ENABLE_FFT_KERNEL=1``.
 * ``regular-kpacked`` -- the tensor-core forward (WGMMA on sm_90a, tcgen05 on sm_100a), for
   fp16/bf16 activations. psi in the blocked layout where every point carries all K filter
   values, plus the arcs its backward scatters with.
@@ -49,6 +51,24 @@ neighborhood attention:
   arc form keyed per output point, plus the ring tables of the grid its columns index.
 * ``ragged-reference`` -- the torch implementation, one sparse product per basis function.
 
+The arch-specific kernels can be switched on and off with environment variables, as Transformer Engine does
+for its attention backends. They are read whenever a layer selects its backend -- on construction and on every
+device or dtype change -- so they can be set at any time before then:
+
+``TORCH_HARMONICS_DISCO_ENABLE_FFT_KERNEL`` (default ``0``)
+    Allows ``regular-fft``. It runs the kpacked forward, so it also needs the kpacked kernel allowed.
+``TORCH_HARMONICS_DISCO_ENABLE_KPACKED_KERNEL`` (default ``1``)
+    Allows ``regular-kpacked`` (and with it ``regular-fft``).
+``TORCH_HARMONICS_DISCO_ENABLE_HANKEL_KERNEL`` (default ``0``)
+    Allows the Hankel/Toeplitz forward in ``regular-kpacked`` and ``regular-fft`` (see
+    :mod:`.optimized.disco_plan_hankel`). Not a backend of its own: where it is allowed, those backends take it
+    for their fp16/bf16 forward on an H100 or B200 / GB200 whose extension holds it, and run the kpacked forward for the
+    sizes it does not take. ``layer.backend.plan.hankel_forward`` tells whether a layer's plan has it.
+
+Of the allowed backends, a layer takes the first in ``BACKENDS`` that can serve it on its device: the
+frequency-space scatter where it is eligible, then the kpacked forward, then the arc kernels. ``1``, ``true``,
+``yes`` and ``on`` allow, ``0``, ``false``, ``no`` and ``off`` disallow, anything else is an error.
+
 The layouts are described, and built, in :mod:`torch_harmonics.disco._psi_layouts`. A
 backend registers the ones it reads and nothing else; see :mod:`torch_harmonics._backend`
 for how selection works.
@@ -61,19 +81,24 @@ layer describes its psi and leaves the kernels to the backend:
 ``ragged``
     Whether psi is keyed per point; the regular backends decline a ragged layer and the
     ragged ones a regular layer.
-``kernel_size``, ``nlon_out``, ``npoints_out``
+``kernel_size``, ``nlon_out``
     As usual; ``nlon_out`` on a regular layer only.
+``npoints_out_local``
+    Points of the ragged result: ``npoints_out`` on a serial layer, the rank's band of
+    output points on a distributed one. Ragged layers only.
 ``_psi_coo()``
     The psi entries ``(ker_idx, row_idx, col_idx, vals)``. A distributed layer returns its
     rank's block.
 ``_psi_nlon``
     Longitudes of the grid psi's columns index: the input grid of the forward, the output
     grid of the transpose. Regular layers only.
-``_psi_col_grid``
-    That grid itself, whose ring tables the ragged backends read. Ragged layers only.
+``_psi_col_rings()``
+    ``(ring_base, ring_size)`` of the rings psi's columns index, which the ragged arcs walk:
+    those of the whole grid on a serial layer, of the rank's band on a distributed one.
+    Ragged layers only.
 ``_contract_shape``
     ``(nlat, nlon)`` of the contraction's result. Regular layers only; a ragged result is
-    ``npoints_out`` long.
+    ``npoints_out_local`` long.
 ``_reference_psi(ker_idx, row_idx, col_idx, vals)``
     The sparse psi of the torch reference, whose extents are a property of the layer.
 ``_needs_split``
@@ -81,11 +106,18 @@ layer describes its psi and leaves the kernels to the backend:
     gradient in play, which is what the per-basis-function row ranges are for.
 
 The dtype is the one axis selection cannot settle, since fp16/bf16 -- under autocast in
-particular -- is only known in ``forward``. The kpacked backend therefore checks it per
-call and hands anything else to the arc kernels. That is a branch on a static dtype, so it
+particular -- is only known in ``forward``. The kpacked plan therefore checks it per call
+and hands anything else to the arc kernels. That is a branch on a static dtype, so it
 stays traceable.
+
+The compiled regular backends run their kernels through a plan
+(:mod:`torch_harmonics.disco.optimized.disco_plan`): the kernels together with the names of
+the state they read. The autograd nodes are written against the plan, so a backend with
+new kernels supplies a plan and its state and inherits the forward, the fused recompute
+and both orders of the input gradient.
 """
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -93,17 +125,56 @@ from disco_helpers import optimized_kernels_is_available
 
 from torch_harmonics._backend import BackendS2, _kernel_device_types, _reference_state_dtype
 
+from ._disco_utils import _weight_contraction
 from ._psi_layouts import build_arcs, build_kpacked, build_split
 from .kernels_torch.disco_ragged_torch import _disco_s2_contraction_ragged_torch, _disco_s2_transpose_contraction_ragged_torch
 from .kernels_torch.disco_regular_torch import _disco_s2_contraction_regular_torch, _disco_s2_transpose_contraction_regular_torch
+from .optimized import disco_arch
 from .optimized.disco_optimized import (
-    _disco_s2_contraction_kpacked,
+    _disco_s2_contraction_planned,
     _disco_s2_conv_optimized,
     _disco_s2_conv_ragged_optimized,
-    _kpacked_build_available,
     _kpacked_k_pad,
-    _kpacked_supported_on_device,
 )
+from .optimized.disco_plan import ARC_STATE, KPACKED_STATE, ArcPlanS2, KpackedPlanS2
+from .optimized.disco_plan_fft import FftPlanS2, build_fft_state, fft_scatter_available
+from .optimized.disco_plan_hankel import hankel_forward_available
+
+#: the environment variables that allow or disallow the arch-specific kernels, see the module docstring
+ENABLE_FFT_KERNEL = "TORCH_HARMONICS_DISCO_ENABLE_FFT_KERNEL"
+ENABLE_KPACKED_KERNEL = "TORCH_HARMONICS_DISCO_ENABLE_KPACKED_KERNEL"
+ENABLE_HANKEL_KERNEL = "TORCH_HARMONICS_DISCO_ENABLE_HANKEL_KERNEL"
+
+_TRUE = frozenset({"1", "true", "yes", "on"})
+_FALSE = frozenset({"0", "false", "no", "off"})
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    """The boolean environment variable ``name``, ``default`` when unset or empty."""
+    value = os.getenv(name, "").strip().lower()
+    if not value:
+        return default
+    if value in _TRUE:
+        return True
+    if value in _FALSE:
+        return False
+    raise ValueError(f"{name}={os.getenv(name)!r}: expected one of {sorted(_TRUE | _FALSE)}")
+
+
+def fft_kernel_enabled() -> bool:
+    """Whether ``TORCH_HARMONICS_DISCO_ENABLE_FFT_KERNEL`` allows the frequency-space scatter (default: no)."""
+    return _env_flag(ENABLE_FFT_KERNEL, False)
+
+
+def kpacked_kernel_enabled() -> bool:
+    """Whether ``TORCH_HARMONICS_DISCO_ENABLE_KPACKED_KERNEL`` allows the kpacked forward (default: yes)."""
+    return _env_flag(ENABLE_KPACKED_KERNEL, True)
+
+
+def hankel_kernel_enabled() -> bool:
+    """Whether ``TORCH_HARMONICS_DISCO_ENABLE_HANKEL_KERNEL`` allows the Hankel/Toeplitz forward (default: no)."""
+    return _env_flag(ENABLE_HANKEL_KERNEL, False)
+
 
 if optimized_kernels_is_available():
     from .optimized.disco_optimized import (
@@ -118,7 +189,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 
 #: the arc arrays, in the order the operators take them
-_ARC_STATE = ("psi_row_ker", "psi_row_lat", "psi_seg_off", "psi_seg", "psi_val_off", "psi_vals")
+_ARC_STATE = ARC_STATE
 
 #: the same on a ragged layer, where a row is a point, followed by the ring tables
 _RAGGED_ARC_STATE = ("psi_row_ker", "psi_row_pt", "psi_seg_off", "psi_seg", "psi_val_off", "psi_vals", "psi_ring_base", "psi_ring_size")
@@ -129,7 +200,10 @@ _RAGGED_ARC_STATE = ("psi_row_ker", "psi_row_pt", "psi_seg_off", "psi_seg", "psi
 _REGULAR_DEVICES = _kernel_device_types("disco_kernels::forward_regular")
 _RAGGED_DEVICES = _kernel_device_types("disco_kernels::forward_ragged")
 
-_HALF_DTYPES = (torch.float16, torch.bfloat16)
+
+def _device_index(device: torch.device) -> int:
+    """The index of a CUDA device, the current one for a bare ``cuda``."""
+    return device.index if device.index is not None else torch.cuda.current_device()
 
 
 def _amp_dtype(x: torch.Tensor) -> torch.dtype:
@@ -138,15 +212,6 @@ def _amp_dtype(x: torch.Tensor) -> torch.dtype:
     if torch.is_autocast_enabled(device_type):
         return torch.get_autocast_dtype(device_type)
     return x.dtype
-
-
-def _weight_contraction(x: torch.Tensor, weight: torch.Tensor, groups: int, groupsize: int) -> torch.Tensor:
-    """(B, G*Cg, K, *spatial) x (G, Og, Cg, K) -> (B, G*Og, *spatial); spatial is (H, W), or (npoints,) on a ragged grid."""
-    B, _, K = x.shape[:3]
-    spatial = x.shape[3:]
-    x = x.reshape(B, groups, groupsize, K, *spatial)
-    out = torch.einsum("bgck...,gock->bgo...", x, weight).contiguous()
-    return out.reshape(B, groups * weight.shape[1], *spatial)
 
 
 class DiscoBackendS2(BackendS2):
@@ -173,7 +238,7 @@ class DiscoBackendS2(BackendS2):
         raise NotImplementedError
 
     def conv(self, layer: "DiscreteContinuousConv", x: torch.Tensor, weight: torch.Tensor, groups: int, groupsize: int, recompute: bool = False) -> torch.Tensor:
-        return _weight_contraction(self.contract(layer, x), weight, groups, groupsize)
+        return _weight_contraction(self.contract(layer, x), weight)
 
     def transpose(self, layer: "DiscreteContinuousConv", x: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError
@@ -212,16 +277,31 @@ class RegularOptimizedBackend(DiscoBackendS2):
     and this one backend serves either. The device test is only whether this build has a
     kernel for the device at all: MPS, XPU, or CUDA under a CPU-only build fall through
     to the reference.
+
+    The contraction and the convolution run through a plan (see
+    :mod:`torch_harmonics.disco.optimized.disco_plan`), the kernels together with the names
+    of the state they read. This backend's is the arc plan; a backend with other kernels
+    builds its own state in ``prepare`` and returns its own plan from :meth:`_make_plan`,
+    and inherits ``contract`` and ``conv``. ``transpose`` stays on the arc contraction ops.
     """
 
     name = "regular-optimized"
+
+    #: the plan class, constructed by :meth:`_make_plan`
+    plan_class = ArcPlanS2
 
     @classmethod
     def available(cls, layer, device):
         return not layer.ragged and layer.optimized_kernel and device.type in _REGULAR_DEVICES
 
     def prepare(self, layer, device):
-        return self._arc_state(layer, device)
+        state = self._arc_state(layer, device)
+        self.plan = self._make_plan(layer, state)
+        return state
+
+    def _make_plan(self, layer, state):
+        """The plan over ``state``, the tensors ``prepare`` built, in the order they were built."""
+        return self.plan_class(tuple(state), layer.kernel_size, layer._contract_shape, self.split_row_offsets)
 
     def _arc_state(self, layer, device):
         """The arc arrays, and the per-basis-function row ranges if the layer wants them."""
@@ -238,19 +318,18 @@ class RegularOptimizedBackend(DiscoBackendS2):
     def _arcs(self, layer):
         return tuple(getattr(layer, name) for name in _ARC_STATE)
 
-    def _split(self, layer):
-        if self.split_row_offsets is None:
-            return None
-        return (layer.psi_split_ker, self.split_row_offsets)
-
     def contract(self, layer, x):
-        return _disco_s2_contraction_regular_optimized(x, *self._arcs(layer), layer.kernel_size, *layer._contract_shape)
+        dtype = _amp_dtype(x)
+        if not (self.plan.has_gather(dtype) or self.plan.has_scatter(dtype)):
+            # no kernels of the plan's own: the arc contraction op, which follows autocast by itself
+            return _disco_s2_contraction_regular_optimized(x, *self._arcs(layer), layer.kernel_size, *layer._contract_shape)
+        return _disco_s2_contraction_planned(x.to(dtype), self.plan, self.plan.state(layer))
 
     def conv(self, layer, x, weight, groups, groupsize, recompute=False):
         # the contraction op follows autocast by itself; this path calls the kernels
         # directly, so it applies the cast the same way
         x = x.to(_amp_dtype(x))
-        return _disco_s2_conv_optimized(x, weight, self._arcs(layer), None, self._split(layer), layer.kernel_size, *layer._contract_shape, groups, groupsize, recompute)
+        return _disco_s2_conv_optimized(x, weight, self.plan, self.plan.state(layer), groups, groupsize, recompute)
 
     def transpose(self, layer, x):
         return _disco_s2_transpose_contraction_regular_optimized(x, *self._arcs(layer), layer.kernel_size, *layer._contract_shape)
@@ -261,56 +340,105 @@ class RegularKpackedBackend(RegularOptimizedBackend):
     The tensor-core forward (WGMMA on sm_90a, tcgen05 on sm_100a), with the arc scatter as backward.
 
     Serves fp16/bf16 activations and hands anything else to the arc kernels, which it
-    also needs for the backward. The layout is built only on a device that can run it: it
-    is padded per point to K_pad values, a sizeable buffer to hold for a kernel that could
-    never launch.
+    also needs for the backward (see ``KpackedPlanS2``). The layout is built only on a
+    device that can run it: it is padded per point to K_pad values, a sizeable buffer to
+    hold for a kernel that could never launch.
 
-    Available only for the forward direction, on a device and build the kernels were
-    compiled for (see ``_kpacked_supported_on_device``), for K <= 16 and ``nlon_out`` a
+    Available only when ``TORCH_HARMONICS_DISCO_ENABLE_KPACKED_KERNEL`` allows it (the
+    default), for the forward direction, on a device and build the kernels were
+    compiled for (see ``disco_arch``), for K <= 16 and ``nlon_out`` a
     multiple of 8. Declines in ``prepare`` when the basis functions do not share one
     support, which the layout requires and which is only known once it is built.
     """
 
     name = "regular-kpacked"
 
+    plan_class = KpackedPlanS2
+
     @classmethod
     def available(cls, layer, device):
         return (
-            super().available(layer, device)
+            kpacked_kernel_enabled()
+            and super().available(layer, device)
             and not layer.transpose
             and device.type == "cuda"
-            and _kpacked_build_available()
-            and _kpacked_supported_on_device(device.index if device.index is not None else torch.cuda.current_device())
+            and disco_arch.kpacked_build_available()
+            and disco_arch.kpacked_supported_on_device(_device_index(device))
             and _kpacked_k_pad(layer.kernel_size) is not None
             and layer.nlon_out % 8 == 0
         )
 
     def prepare(self, layer, device):
+        state = self._kpacked_state(layer, device)
+        if state is None:
+            return None
+        self.plan = self._kpacked_plan(layer, state, device)
+        return state
+
+    @classmethod
+    def variant(cls, device):
+        # prepare reads the Hankel/Toeplitz switch: layers built on either side of it must not share a plan
+        return ("hankel", cls._hankel_forward(device))
+
+    @staticmethod
+    def _hankel_forward(device):
+        return hankel_kernel_enabled() and hankel_forward_available(device)
+
+    def _kpacked_plan(self, layer, state, device):
+        """
+        The plan over ``state``, with the kpacked forward of the arch-specific extension for ``device``.
+
+        And the Hankel/Toeplitz forward where ``TORCH_HARMONICS_DISCO_ENABLE_HANKEL_KERNEL`` allows it and ``device``
+        can run it.
+        """
+        plan = self._make_plan(layer, state)
+        plan.kpacked_op = disco_arch.kpacked_op(_device_index(device))
+        if self._hankel_forward(device):
+            plan.hankel_plan_op, plan.hankel_run_op = disco_arch.hankel_forward_ops(_device_index(device))
+        return plan
+
+    def _kpacked_state(self, layer, device):
+        """The arc arrays and the kpacked layout, or None if the basis functions do not share one support."""
         kpacked = build_kpacked(*layer._psi_coo(), layer.kernel_size, _kpacked_k_pad(layer.kernel_size), layer._contract_shape[0], layer._psi_nlon)
         if kpacked is None:
             return None
 
         state = self._arc_state(layer, device)
-        for name, t in zip(("psi_kpacked_idx", "psi_kpacked_vals", "psi_kpacked_offset"), kpacked):
+        for name, t in zip(KPACKED_STATE, kpacked):
             state[name] = t.to(device)
         return state
 
-    def _kpacked(self, layer):
-        return (layer.psi_kpacked_idx, layer.psi_kpacked_vals, layer.psi_kpacked_offset)
 
-    def contract(self, layer, x):
-        dtype = _amp_dtype(x)
-        if dtype not in _HALF_DTYPES:
-            return super().contract(layer, x)
-        return _disco_s2_contraction_kpacked(x.to(dtype), self._kpacked(layer), self._arcs(layer), layer.kernel_size, *layer._contract_shape)
+class RegularFftBackend(RegularKpackedBackend):
+    """
+    The kpacked forward with the frequency-space arc scatter, on H100 and B200 / GB200.
 
-    def conv(self, layer, x, weight, groups, groupsize, recompute=False):
-        dtype = _amp_dtype(x)
-        if dtype not in _HALF_DTYPES:
-            return super().conv(layer, x, weight, groups, groupsize, recompute)
-        return _disco_s2_conv_optimized(
-            x.to(dtype), weight, self._arcs(layer), self._kpacked(layer), self._split(layer), layer.kernel_size, *layer._contract_shape, groups, groupsize, recompute
-        )
+    The scatter is a Kernel Factory candidate (``kernels_cuda/regular/disco_cuda_bwd_fft.cu``), built
+    into both arch-specific extensions, and runs for fp16 and bf16 gradients; see ``FftPlanS2``.
+    Available when ``TORCH_HARMONICS_DISCO_ENABLE_FFT_KERNEL=1`` (off by default; the scatter keeps
+    scratch of the size of the input gradient's spectra) and wherever the kpacked backend is, which
+    needs the kpacked kernel allowed as well, on a compute capability 9.0 or 10.0 device whose
+    extension (``torch_harmonics.disco._C_sm90`` / ``_C_sm100``, 9.0a / 10.0a in
+    ``TORCH_CUDA_ARCH_LIST``) was built, and when the input longitudes are a multiple of the output
+    longitudes, which the scatter requires.
+    """
+
+    name = "regular-fft"
+
+    plan_class = FftPlanS2
+
+    @classmethod
+    def available(cls, layer, device):
+        return fft_kernel_enabled() and super().available(layer, device) and fft_scatter_available(device) and layer._psi_nlon % layer.nlon_out == 0
+
+    def prepare(self, layer, device):
+        state = self._kpacked_state(layer, device)
+        if state is None:
+            return None
+        state.update(build_fft_state(state, self.split_row_offsets))
+        self.plan = self._kpacked_plan(layer, state, device)
+        self.plan.fft_plan_op, self.plan.fft_run_op = disco_arch.fft_scatter_ops(_device_index(device))
+        return state
 
 
 class RaggedOptimizedBackend(DiscoBackendS2):
@@ -334,9 +462,7 @@ class RaggedOptimizedBackend(DiscoBackendS2):
         return layer.ragged and layer.optimized_kernel and device.type in _RAGGED_DEVICES
 
     def prepare(self, layer, device):
-        grid = layer._psi_col_grid
-        ring_base = grid.lon_offsets[:-1].to(torch.int64).contiguous()
-        ring_size = grid.nlon_per_lat.to(torch.int64).contiguous()
+        ring_base, ring_size = layer._psi_col_rings()
         arcs = build_arcs(*layer._psi_coo(), ring_base=ring_base, ring_size=ring_size)
         state = {name: t.to(device) for name, t in zip(_RAGGED_ARC_STATE, (*arcs, ring_base, ring_size))}
 
@@ -356,16 +482,16 @@ class RaggedOptimizedBackend(DiscoBackendS2):
         return (layer.psi_split_ker, self.split_row_offsets)
 
     def contract(self, layer, x):
-        return _disco_s2_contraction_ragged_optimized(x, *self._arcs(layer), layer.kernel_size, layer.npoints_out)
+        return _disco_s2_contraction_ragged_optimized(x, *self._arcs(layer), layer.kernel_size, layer.npoints_out_local)
 
     def conv(self, layer, x, weight, groups, groupsize, recompute=False):
         # the node calls the kernels directly, so it applies autocast's cast itself, as
         # RegularOptimizedBackend.conv does
         x = x.to(_amp_dtype(x))
-        return _disco_s2_conv_ragged_optimized(x, weight, self._arcs(layer), self._split(layer), layer.kernel_size, layer.npoints_out, groups, groupsize, recompute)
+        return _disco_s2_conv_ragged_optimized(x, weight, self._arcs(layer), self._split(layer), layer.kernel_size, layer.npoints_out_local, groups, groupsize, recompute)
 
     def transpose(self, layer, x):
-        return _disco_s2_transpose_contraction_ragged_optimized(x, *self._arcs(layer), layer.kernel_size, layer.npoints_out)
+        return _disco_s2_transpose_contraction_ragged_optimized(x, *self._arcs(layer), layer.kernel_size, layer.npoints_out_local)
 
 
 class RaggedReferenceBackend(DiscoBackendS2):
@@ -397,10 +523,12 @@ class RaggedReferenceBackend(DiscoBackendS2):
 #: Every backend, most specific first; see :mod:`torch_harmonics._backend`. A regular
 #: and a ragged backend never both accept a layer, so the two families are ordered only
 #: among themselves, as in :data:`torch_harmonics.attention.backends.BACKENDS`. The
-#: transpose layers use the same list: the kpacked backend declines them itself.
+#: transpose layers use the same list: the kpacked and fft backends decline them themselves.
+#: Whether the arch-specific ones are allowed at all is up to the environment, see the module docstring.
 BACKENDS = (
     RaggedOptimizedBackend,
     RaggedReferenceBackend,
+    RegularFftBackend,
     RegularKpackedBackend,
     RegularOptimizedBackend,
     RegularReferenceBackend,

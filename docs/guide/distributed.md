@@ -186,8 +186,8 @@ x_local = x_global[
 A {class}`~torch_harmonics.healpix.HealpixGrid` decomposes along **latitude
 only**. Its rings differ in length and carry different phases, so there is no
 global `nlon` to split, and `grid.shard` raises `NotImplementedError` for an
-azimuth group of more than one rank. Every distributed layer that accepts
-HEALPix inherits this, so it refuses such a process grid at construction; run it
+azimuth group of more than one rank. Every distributed layer accepts HEALPix
+and inherits this, so it refuses such a process grid at construction; run it
 on a `num_polar × 1` layout.
 
 Each polar rank holds a contiguous band of whole rings. The bands are cut so
@@ -208,11 +208,49 @@ npix_local, = shard.shape
 x_local = torch.split(x_global, pixel_shapes, dim=-1)[polar_rank]
 ```
 
-The distributed SHTs (`DistributedRealSHT`, `DistributedInverseRealSHT` and
-their vector variants) and `DistributedQuadratureS2` accept HEALPix; the other
-distributed layers still require a latitude-longitude grid. The spectral layout
-of the SHTs is the same as on a latitude-longitude grid with one azimuth rank:
-degrees `l` split across the polar ranks, all orders `m` local.
+The spectral layout of the SHTs is the same as on a latitude-longitude grid
+with one azimuth rank: degrees `l` split across the polar ranks, all orders `m`
+local. So `DistributedSpectralConvS2` can map between HEALPix and a
+latitude-longitude grid as well as within either, and its weights are split
+along `l` exactly as on a regular grid.
+
+`DistributedResampleS2` interpolates a pair with a HEALPix side point by point,
+as the serial layer does. One polar transpose makes the whole flat input field
+local, with the channels split, the serial interpolation runs on it, and a
+second transpose cuts the output into the bands of the polar ranks. The
+transposes split the leading axis, so, as in the SHTs, all leading dimensions are
+flattened into one and zero-padded when it is shorter than the process group:
+any batch and channel count works, on HEALPix and regular grids alike.
+
+`DistributedNeighborhoodAttentionS2` with a HEALPix side computes this rank's
+output points from a halo-padded band of input rings, as the serial layer's
+ragged path does on the whole grid. There is no azimuth ring: the layer reads
+off the neighbourhood which input rings the output points of every rank reach,
+and builds a {class}`~torch_harmonics.distributed.PolarHaloPlan` with
+`PolarHaloPlan.from_needs`, so each rank borrows whole rings of keys and values
+from its polar neighbours, unevenly where the bands differ. The serial ragged
+backends then run on the band: the compiled kernels on CPU or CUDA, or the torch
+reference with `optimized_kernel=False` or in float64, which the regular grids'
+ring kernels do not offer. The reach of the neighbourhood has to stay within the
+immediate neighbours' bands, which bounds the number of polar ranks for a given
+`theta_cutoff`; too many raise a `ValueError` at construction.
+
+`DistributedDiscreteContinuousConvS2` and
+`DistributedDiscreteContinuousConvTransposeS2` with a HEALPix side work the same
+way: each rank keeps the block of the serial psi it computes, and the serial
+ragged backends run on it. With `polar_mode="halo-exchange"` (the default) the
+convolution keeps the psi rows of its own output points and borrows the whole
+input rings they reach, so the per-basis-function intermediate shrinks with the
+polar group; with `polar_mode="reduce-scatter"` it keeps the columns of its own
+input points over every output point, and a reduce-scatter completes the sums,
+which serves any cutoff. The transpose convolution takes the same two modes:
+under `"halo-exchange"` it keeps the columns of its own output points and
+borrows the input rings that scatter onto them; under `"reduce-scatter"` it
+scatters its own input points onto every output point and reduce-scatters the
+result. On the regular grids it does the same per latitude. The halo is
+exchanged before the weight contraction, so that it moves `in_channels` rather
+than `out_channels * K` values per pixel. As for attention, a band reaching past
+the neighbouring ranks raises a `ValueError` that names `"reduce-scatter"`.
 
 ## 5. Calling distributed modules
 
@@ -245,9 +283,10 @@ Along the azimuth the distributed SHT uses **all-to-all transposes** that trade
 the longitudes for slices of the flattened leading axis `N = B * C`. This is why
 `N` must be at least as large as the azimuth group (if it is smaller, the
 module zero-pads it automatically and strips the padding on output). Along the
-polar axis there is no transpose: the Legendre sum is a distributed matrix
-product, which each rank evaluates partially over the latitudes it holds and a
-single reduce-scatter completes.
+polar axis there is, by default, no transpose: the Legendre sum is a distributed
+matrix product, which each rank evaluates partially over the latitudes it holds
+and a single reduce-scatter completes. Transposes are available there as well,
+see [Choosing the polar exchange](#choosing-the-polar-exchange).
 
 For the **forward** SHT (`DistributedRealSHT`), the sequence is:
 
@@ -272,6 +311,63 @@ size-2 component dimension is preserved throughout.
 On a **HEALPix** grid steps 1-3 collapse into one local step: every rank holds
 whole rings, so it runs the per-ring FFT on its band without any azimuth
 transpose. Steps 4 and 5 are unchanged. The inverse runs the same path backwards.
+
+### Choosing the polar exchange
+
+Steps 4 and 5 can also run as transposes, like the azimuth steps. Every
+distributed SHT takes `polar_exchange`:
+
+```python
+sht  = thd.DistributedRealSHT(grid, polar_exchange="transpose")
+isht = thd.DistributedInverseRealSHT(grid, polar_exchange="transpose")
+```
+
+With `"transpose"` the forward trades a slice of `N` for the remaining
+latitudes in a polar all-to-all, contracts over all of them, and trades the
+degrees `l` back for `N` in a second all-to-all. The inverse does the same with
+the degrees and then the latitudes. The output layout and the orders each rank
+holds are the same as with `"reduce-scatter"`, the default, so the two can be
+mixed freely, and results agree up to rounding.
+
+The two exchanges trade table memory against communication. Per rank, with `p`
+polar ranks and `m` the local orders:
+
+|                           | `"reduce-scatter"`          | `"transpose"`                     |
+| ------------------------- | --------------------------- | --------------------------------- |
+| Legendre tables           | split over the polar group  | replicated over the polar group   |
+| table size                | about `nlat * lmax * m / p` | about `nlat * lmax * m`           |
+| values exchanged, forward | about `lmax * m * N`        | about `(nlat + lmax) * m * N / p` |
+| values exchanged, inverse | about `nlat * m * N`        | about `(nlat + lmax) * m * N / p` |
+| collectives per call      | 1 reduce-scatter            | 2 all-to-alls                     |
+| `N` padded to at least    | the azimuth group size      | the larger of the two group sizes |
+
+With `"reduce-scatter"`, each rank holds partial sums of every output row
+(every `l` in the forward, every latitude in the inverse), so the volume it
+sends does not shrink as the polar group grows. With `"transpose"`, each rank
+only sends its own rows, so the volume falls as `1/p`, but each rank keeps the
+tables of its orders over the whole contraction axis. The transpose moves less
+data in the forward once `p > 1 + nlat / lmax`, and in the inverse once
+`p > 1 + lmax / nlat`. On a Gauss grid with `lmax = nlat` that is from 3 polar
+ranks on in both directions; on an equiangular grid with `lmax = nlat / 2` it is
+from 4 in the forward but already from 2 in the inverse. A forward and inverse
+pair, as in a spectral convolution, moves less data with the transpose from 3
+polar ranks on, whatever the grid; at 2 the two move the same. The gap grows with `p`.
+
+As a rule of thumb:
+
+- Use `"reduce-scatter"` when the tables are what limits you: high resolutions
+  on GPUs, where the tables replicated over the polar group would not fit, and
+  small polar groups, where it moves about as much data as the transpose.
+- Use `"transpose"` when communication dominates and the tables fit: CPU runs
+  over gloo, polar groups spanning several nodes, and polar groups of more than
+  a few ranks. On 4 gloo ranks with one thread each, a T170 forward and inverse
+  (`nlat = 256`, `lmax = mmax = 171`, 240 channels, float64) took 1.8 s with
+  `"reduce-scatter"` and 0.55 s with `"transpose"`, while the tables of rank 0
+  grew from 12 to 67 MiB.
+
+The choice only affects the polar group. With a single polar rank both are the
+same local contraction, and the azimuth transposes are the same either way.
+`DistributedSpectralConvS2` builds its transforms with the default.
 
 ## 7. Clean-up
 

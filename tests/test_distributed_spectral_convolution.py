@@ -36,8 +36,9 @@ from unittest import mock
 import torch
 from parameterized import parameterized
 from testutils import (
+    ShardedFieldMixin,
     compare_tensors,
-    gather_tensor_hw,
+    make_grid,
     reduce_success,
     set_seed,
     setup_class_from_context,
@@ -62,32 +63,12 @@ def tearDownModule():
     teardown_module(_DIST_CTX)
 
 
-class TestDistributedSpectralConvolution(unittest.TestCase):
+class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
     """Compare SpectralConvS2 with DistributedSpectralConvS2 (CPU/CUDA if available)."""
 
     @classmethod
     def setUpClass(cls):
         setup_class_from_context(cls, _DIST_CTX)
-
-    def _split_helper(self, tensor):
-        return split_tensor_hw(tensor, hdim=-2, wdim=-1, hsize=self.grid_size_h, wsize=self.grid_size_w, hrank=self.hrank, wrank=self.wrank)
-
-    def _gather_helper(self, tensor, lat_shapes, lon_shapes):
-        tensor_gather = gather_tensor_hw(
-            tensor,
-            hdim=-2,
-            wdim=-1,
-            hshapes=lat_shapes,
-            wshapes=lon_shapes,
-            hsize=self.grid_size_h,
-            wsize=self.grid_size_w,
-            hrank=self.hrank,
-            wrank=self.wrank,
-            hgroup=self.h_group,
-            wgroup=self.w_group,
-        )
-
-        return tensor_gather
 
     def test_weight_initialization_matches_serial(self):
         """Degree 0 is initialized differently from the others, and only the first polar rank holds it."""
@@ -130,6 +111,12 @@ class TestDistributedSpectralConvolution(unittest.TestCase):
             # fewer channels than the polar group size (gh #207), with bias
             [(64, 128), (64, 128), 1, 1, 1, "equiangular", "equiangular", True, 1e-5, 1e-5],
             [(64, 128), (64, 128), 1, 2, 1, "equiangular", "equiangular", True, 1e-5, 1e-5],
+            # HEALPix, on one side or both; shapes are (nside,)
+            [(16,), (16,), 4, 8, 1, "healpix", "healpix", False, 1e-6, 1e-6],
+            [(16,), (8,), 4, 8, 2, "healpix", "healpix", True, 1e-6, 1e-6],
+            [(16,), (33, 64), 4, 8, 1, "healpix", "equiangular", True, 1e-6, 1e-6],
+            [(32, 64), (16,), 4, 8, 1, "legendre-gauss", "healpix", False, 1e-6, 1e-6],
+            [(16,), (16,), 1, 1, 1, "healpix", "healpix", True, 1e-5, 1e-5],
         ],
         skip_on_empty=True,
     )
@@ -138,24 +125,11 @@ class TestDistributedSpectralConvolution(unittest.TestCase):
         set_seed(333)
 
         B, C = batch_size, num_chan
+        gin, gout = make_grid(grid_in, in_shape), make_grid(grid_out, out_shape)
+        self.skip_unless_decomposable(gin, gout)
 
-        conv_local = th.SpectralConvS2(
-            th.as_grid(grid_in, nlat=in_shape[0], nlon=in_shape[1]),
-            th.as_grid(grid_out, nlat=out_shape[0], nlon=out_shape[1]),
-            in_channels=C,
-            out_channels=C,
-            num_groups=num_groups,
-            bias=bias,
-        ).to(self.device)
-
-        conv_dist = thd.DistributedSpectralConvS2(
-            th.as_grid(grid_in, nlat=in_shape[0], nlon=in_shape[1]),
-            th.as_grid(grid_out, nlat=out_shape[0], nlon=out_shape[1]),
-            in_channels=C,
-            out_channels=C,
-            num_groups=num_groups,
-            bias=bias,
-        ).to(self.device)
+        conv_local = th.SpectralConvS2(gin, gout, in_channels=C, out_channels=C, num_groups=num_groups, bias=bias).to(self.device)
+        conv_dist = thd.DistributedSpectralConvS2(gin, gout, in_channels=C, out_channels=C, num_groups=num_groups, bias=bias).to(self.device)
 
         # copy weights: split local weight along l dimension
         with torch.no_grad():
@@ -169,7 +143,7 @@ class TestDistributedSpectralConvolution(unittest.TestCase):
         # slice, so with an uneven l split every rank drew a different number of random
         # numbers above, and the ranks would otherwise each generate a different input
         set_seed(333)
-        inp_full = torch.randn((B, C, in_shape[0], in_shape[1]), dtype=torch.float32, device=self.device)
+        inp_full = torch.randn((B, C, *gin.shape), dtype=torch.float32, device=self.device)
 
         # local forward/backward
         inp_full.requires_grad = True
@@ -179,10 +153,10 @@ class TestDistributedSpectralConvolution(unittest.TestCase):
         igrad_full = inp_full.grad.clone()
 
         # distributed forward/backward
-        inp_local = self._split_helper(inp_full.detach().clone())
+        inp_local = self.split_field(inp_full.detach().clone(), conv_dist.sht.shard)
         inp_local.requires_grad = True
         out_local = conv_dist(inp_local)
-        ograd_local = self._split_helper(ograd_full)
+        ograd_local = self.split_field(ograd_full, conv_dist.isht.shard)
         out_local.backward(ograd_local)
         igrad_local = inp_local.grad.clone()
 
@@ -190,19 +164,11 @@ class TestDistributedSpectralConvolution(unittest.TestCase):
         # rank so a failure on any rank fails the test consistently (see reduce_success).
         verbose = verbose and self.world_rank == 0
 
-        out_gather_full = self._gather_helper(
-            out_local,
-            conv_dist.isht.lat_shapes,
-            conv_dist.isht.lon_shapes,
-        )
+        out_gather_full = self.gather_field(out_local, conv_dist.isht.shard)
         ok = compare_tensors("output", out_gather_full, out_full, atol=atol, rtol=rtol, verbose=verbose, ulps=8)
         self.assertTrue(reduce_success(ok, self.device), "output")
 
-        igrad_gather_full = self._gather_helper(
-            igrad_local,
-            conv_dist.sht.lat_shapes,
-            conv_dist.sht.lon_shapes,
-        )
+        igrad_gather_full = self.gather_field(igrad_local, conv_dist.sht.shard)
         ok = compare_tensors("gradients", igrad_gather_full, igrad_full, atol=atol, rtol=rtol, verbose=verbose, ulps=8)
         self.assertTrue(reduce_success(ok, self.device), "gradients")
 
@@ -214,6 +180,8 @@ class TestDistributedSpectralConvolution(unittest.TestCase):
             [(64, 128), (64, 128), "legendre-gauss", "legendre-gauss", 48, 20, 20, True],  # rhomboidal
             [(65, 128), (33, 64), "equiangular", "equiangular", 17, 9, 5, True],  # downsampling, odd bounds
             [(33, 64), (64, 128), "equiangular", "legendre-gauss", None, None, 7, False],  # default bounds + lmmax
+            [(16,), (16,), "healpix", "healpix", 40, 20, None, True],  # HEALPix, rectangular up to 3 * nside
+            [(16,), (32, 64), "healpix", "legendre-gauss", None, None, 9, True],  # HEALPix to regular, default bounds + lmmax
         ],
         skip_on_empty=True,
     )
@@ -223,8 +191,8 @@ class TestDistributedSpectralConvolution(unittest.TestCase):
         set_seed(333)
 
         B, C, num_groups = 2, 4, 2
-        gin = th.as_grid(grid_in, nlat=in_shape[0], nlon=in_shape[1])
-        gout = th.as_grid(grid_out, nlat=out_shape[0], nlon=out_shape[1])
+        gin, gout = make_grid(grid_in, in_shape), make_grid(grid_out, out_shape)
+        self.skip_unless_decomposable(gin, gout)
         trunc = dict(lmax=lmax, mmax=mmax, lmmax=lmmax)
 
         conv_local = th.SpectralConvS2(gin, gout, in_channels=C, out_channels=C, num_groups=num_groups, bias=bias, **trunc).to(self.device)
@@ -249,7 +217,7 @@ class TestDistributedSpectralConvolution(unittest.TestCase):
 
         # reseed: the ranks drew different amounts of random numbers above, see test_distributed_spectral_conv
         set_seed(333)
-        inp_full = torch.randn((B, C, in_shape[0], in_shape[1]), dtype=torch.float32, device=self.device)
+        inp_full = torch.randn((B, C, *gin.shape), dtype=torch.float32, device=self.device)
 
         inp_full.requires_grad = True
         out_full = conv_local(inp_full)
@@ -257,18 +225,34 @@ class TestDistributedSpectralConvolution(unittest.TestCase):
         out_full.backward(ograd_full)
         igrad_full = inp_full.grad.clone()
 
-        inp_local = self._split_helper(inp_full.detach().clone())
+        inp_local = self.split_field(inp_full.detach().clone(), conv_dist.sht.shard)
         inp_local.requires_grad = True
         out_local = conv_dist(inp_local)
-        out_local.backward(self._split_helper(ograd_full))
+        out_local.backward(self.split_field(ograd_full, conv_dist.isht.shard))
         igrad_local = inp_local.grad.clone()
 
         verbose = verbose and self.world_rank == 0
 
-        out_gather_full = self._gather_helper(out_local, conv_dist.isht.lat_shapes, conv_dist.isht.lon_shapes)
+        out_gather_full = self.gather_field(out_local, conv_dist.isht.shard)
         ok = compare_tensors("output", out_gather_full, out_full, atol=1e-6, rtol=1e-6, verbose=verbose, ulps=8)
         self.assertTrue(reduce_success(ok, self.device), "output")
 
-        igrad_gather_full = self._gather_helper(igrad_local, conv_dist.sht.lat_shapes, conv_dist.sht.lon_shapes)
+        igrad_gather_full = self.gather_field(igrad_local, conv_dist.sht.shard)
         ok = compare_tensors("input gradients", igrad_gather_full, igrad_full, atol=1e-6, rtol=1e-6, verbose=verbose, ulps=8)
         self.assertTrue(reduce_success(ok, self.device), "input gradients")
+
+    @parameterized.expand(
+        [
+            ["healpix", "healpix"],
+            ["healpix", "equiangular"],
+            ["equiangular", "healpix"],
+        ]
+    )
+    def test_healpix_refuses_an_azimuthal_decomposition(self, grid_in, grid_out):
+        """A HEALPix grid on either side cannot be cut along the azimuth; the layer says so at construction."""
+        if self.grid_size_w == 1:
+            self.skipTest("needs an azimuth group of more than one rank")
+        gin = make_grid(grid_in, (8,) if grid_in == "healpix" else (17, 32))
+        gout = make_grid(grid_out, (8,) if grid_out == "healpix" else (17, 32))
+        with self.assertRaises(NotImplementedError):
+            thd.DistributedSpectralConvS2(gin, gout, in_channels=4, out_channels=4)

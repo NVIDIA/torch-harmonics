@@ -31,13 +31,20 @@
 
 # we need this in order to enable distributed
 import os
+from typing import List
 
+import torch
 import torch.distributed as dist
+
+from torch_harmonics.grid import RegularGridS2
 
 # those need to be global
 _POLAR_PARALLEL_GROUP = None
 _AZIMUTH_PARALLEL_GROUP = None
 _IS_INITIALIZED = False
+
+# whether the polar group has run a collective that every member joined, see _start_polar_group
+_POLAR_GROUP_STARTED = False
 
 
 class _DistributedConfig:
@@ -135,9 +142,11 @@ def init(polar_process_group, azimuth_process_group):
     global _POLAR_PARALLEL_GROUP
     global _AZIMUTH_PARALLEL_GROUP
     global _IS_INITIALIZED
+    global _POLAR_GROUP_STARTED
     _POLAR_PARALLEL_GROUP = polar_process_group
     _AZIMUTH_PARALLEL_GROUP = azimuth_process_group
     _IS_INITIALIZED = True
+    _POLAR_GROUP_STARTED = False
 
 
 def finalize():
@@ -152,6 +161,8 @@ def finalize():
     global _POLAR_PARALLEL_GROUP
     global _AZIMUTH_PARALLEL_GROUP
     global _IS_INITIALIZED
+    global _POLAR_GROUP_STARTED
+    _POLAR_GROUP_STARTED = False
     if is_initialized():
         if is_distributed_polar():
             dist.destroy_process_group(_POLAR_PARALLEL_GROUP)
@@ -160,6 +171,29 @@ def finalize():
             dist.destroy_process_group(_AZIMUTH_PARALLEL_GROUP)
             _AZIMUTH_PARALLEL_GROUP = None
     _IS_INITIALIZED = False
+
+
+def _start_polar_group(device: torch.device) -> None:
+    """
+    Run one collective on the polar group that every member joins, once per :func:`init`.
+
+    With NCCL, the first ``batch_isend_irecv`` on a group has to involve every member of
+    it; only later calls may involve a subset. A halo exchange whose plan leaves a rank
+    nothing to move posts nothing on that rank, so it must not be the group's first call.
+    Every member calls this at the start of every halo exchange, which the layers do in
+    lockstep, and the first call is a one-element all-reduce they all join. Later calls
+    return at once.
+
+    Parameters
+    ----------
+    device : torch.device
+        Where the exchanged tensors live, which for NCCL is this rank's GPU.
+    """
+    global _POLAR_GROUP_STARTED
+    if _POLAR_GROUP_STARTED or not is_distributed_polar():
+        return
+    dist.all_reduce(torch.zeros(1, device=device), group=_POLAR_PARALLEL_GROUP)
+    _POLAR_GROUP_STARTED = True
 
 
 def is_initialized() -> bool:
@@ -207,3 +241,50 @@ def azimuth_group_rank() -> int:
         return 0
     else:
         return dist.get_rank(group=_AZIMUTH_PARALLEL_GROUP)
+
+
+def _point_shapes(shard) -> List[int]:
+    """
+    The flat point count every polar rank holds: whole rows of a regular band, whole rings of a HEALPix one.
+
+    Meaningful without an azimuth split only, which a field that is flat across the
+    polar group, as on HEALPix, has anyway.
+    """
+    if isinstance(shard.grid, RegularGridS2):
+        shapes = [nlat * shard.grid.nlon for nlat in shard.lat_shapes]
+    else:
+        shapes = list(shard.pixel_shapes)
+    return shapes
+
+
+def _ring_shapes(shard) -> List[int]:
+    """The rings every polar rank holds: the latitudes of a regular band, the rings of a HEALPix one."""
+    if isinstance(shard.grid, RegularGridS2):
+        shapes = list(shard.lat_shapes)
+    else:
+        shapes = list(shard.ring_shapes)
+    return shapes
+
+
+def _shard_grid_pair(layer) -> None:
+    """
+    Set the process grid of a layer mapping ``layer.grid_in`` to ``layer.grid_out``, and this rank's shards of both.
+
+    The communicator ranks and sizes, then ``shard_in`` and ``shard_out``: each global grid
+    decomposes itself over the process grid, and the shards carry this rank's extent along
+    with the shapes every other rank holds. A HEALPix shard refuses an azimuth split, which
+    is how a layer with a HEALPix side refuses one.
+    """
+    layer.comm_size_polar = polar_group_size()
+    layer.comm_rank_polar = polar_group_rank()
+    layer.comm_size_azimuth = azimuth_group_size()
+    layer.comm_rank_azimuth = azimuth_group_rank()
+
+    layer.shard_in = layer.grid_in.shard(
+        polar=(layer.comm_rank_polar, layer.comm_size_polar),
+        azimuth=(layer.comm_rank_azimuth, layer.comm_size_azimuth),
+    )
+    layer.shard_out = layer.grid_out.shard(
+        polar=(layer.comm_rank_polar, layer.comm_size_polar),
+        azimuth=(layer.comm_rank_azimuth, layer.comm_size_azimuth),
+    )

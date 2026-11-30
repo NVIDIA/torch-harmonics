@@ -31,35 +31,46 @@
 
 import os
 import unittest
+from itertools import accumulate
+from unittest import mock
 
 import torch
 import torch.distributed as dist
 from parameterized import parameterized
 from testutils import (
+    ShardedFieldMixin,
     amp_ulps,
     compare_tensors,
-    gather_tensor_hw,
+    make_grid,
     maybe_autocast,
     param_grad_ulps,
     reduce_success,
     set_seed,
     setup_class_from_context,
     setup_module,
-    split_tensor_hw,
     teardown_module,
 )
 
 import torch_harmonics as th
 import torch_harmonics.distributed as thd
-from torch_harmonics.disco.backends import RegularOptimizedBackend, RegularReferenceBackend
-from torch_harmonics.distributed import compute_polar_halo_radius, compute_split_shapes
-from torch_harmonics.quadrature import compute_theta_cutoff, effective_theta_cutoff, precompute_latitudes
+from torch_harmonics.disco.backends import (
+    ENABLE_FFT_KERNEL,
+    ENABLE_HANKEL_KERNEL,
+    RegularFftBackend,
+    RegularKpackedBackend,
+    RegularOptimizedBackend,
+    RegularReferenceBackend,
+)
+from torch_harmonics.disco.optimized.disco_plan_fft import fft_scatter_available
+from torch_harmonics.disco.optimized.disco_plan_hankel import hankel_forward_available
+from torch_harmonics.distributed import compute_split_shapes
+from torch_harmonics.quadrature import compute_theta_cutoff
 
 # Opt-in gate for slow / large-grid parameterized cases (e.g. 721x1440 ERA5-like
 # shapes), as in tests/test_distributed_attention.py.
 _run_slow_tests = os.getenv("TORCH_HARMONICS_RUN_SLOW_TESTS", "0") == "1"
 
-# (nlat_in, nlon_in, nlat_out, nlon_out) shapes whose parameterized cases are
+# (*in_shape, *out_shape) of the parameterized cases that are
 # gated behind TORCH_HARMONICS_RUN_SLOW_TESTS=1.
 _SLOW_DISCO_SHAPES = frozenset(
     {
@@ -72,15 +83,21 @@ _SLOW_DISCO_SHAPES = frozenset(
 _DIST_CTX = {}
 
 _DOUBLE_BACKWARD_SHAPES = [
-    # nlat_in, nlon_in, nlat_out, nlon_out, kernel_shape, basis_type, transpose, fused, polar_mode
-    [33, 64, 33, 64, (3), "piecewise linear", False, False, "halo-exchange"],
-    [33, 64, 33, 64, (3), "piecewise linear", False, True, "halo-exchange"],
-    [33, 64, 17, 32, (3, 4), "harmonic", False, False, "halo-exchange"],
-    [33, 64, 17, 32, (3, 4), "harmonic", False, True, "halo-exchange"],
-    [33, 64, 33, 64, (3), "piecewise linear", False, False, "reduce-scatter"],
-    [33, 64, 33, 64, (3), "piecewise linear", False, True, "reduce-scatter"],
-    [17, 32, 33, 64, (3), "piecewise linear", True, False, None],
-    [33, 64, 33, 64, (3, 4), "harmonic", True, False, None],
+    # grid_in, in_shape, grid_out, out_shape, kernel_shape, basis_type, transpose, fused, polar_mode
+    ["equiangular", (33, 64), "equiangular", (33, 64), (3), "piecewise linear", False, False, "halo-exchange"],
+    ["equiangular", (33, 64), "equiangular", (33, 64), (3), "piecewise linear", False, True, "halo-exchange"],
+    ["equiangular", (33, 64), "equiangular", (17, 32), (3, 4), "harmonic", False, False, "halo-exchange"],
+    ["equiangular", (33, 64), "equiangular", (17, 32), (3, 4), "harmonic", False, True, "halo-exchange"],
+    ["equiangular", (33, 64), "equiangular", (33, 64), (3), "piecewise linear", False, False, "reduce-scatter"],
+    ["equiangular", (33, 64), "equiangular", (33, 64), (3), "piecewise linear", False, True, "reduce-scatter"],
+    ["equiangular", (17, 32), "equiangular", (33, 64), (3), "piecewise linear", True, False, "halo-exchange"],
+    ["equiangular", (33, 64), "equiangular", (33, 64), (3, 4), "harmonic", True, False, "halo-exchange"],
+    ["equiangular", (33, 64), "equiangular", (33, 64), (3), "piecewise linear", True, False, "reduce-scatter"],
+    ["healpix", (8,), "healpix", (8,), (3), "piecewise linear", False, False, "halo-exchange"],
+    ["healpix", (8,), "healpix", (4,), (3, 3), "morlet", False, True, "halo-exchange"],
+    ["healpix", (8,), "healpix", (8,), (3), "piecewise linear", False, False, "reduce-scatter"],
+    ["healpix", (4,), "healpix", (8,), (3), "piecewise linear", True, False, "halo-exchange"],
+    ["healpix", (4,), "healpix", (8,), (3), "piecewise linear", True, False, "reduce-scatter"],
 ]
 
 # float64, and fp16/bf16 under autocast of an fp32 layer
@@ -104,7 +121,7 @@ def tearDownModule():
     teardown_module(_DIST_CTX)
 
 
-class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
+class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.TestCase):
     """Test the distributed discrete-continuous convolution module."""
 
     @classmethod
@@ -145,27 +162,6 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
         if torch.cuda.is_available():
             torch.cuda.synchronize()
 
-    def _split_helper(self, tensor):
-        return split_tensor_hw(tensor, hdim=-2, wdim=-1, hsize=self.grid_size_h, wsize=self.grid_size_w, hrank=self.hrank, wrank=self.wrank)
-
-    def _gather_helper_fwd(self, tensor, convolution_dist):
-
-        tensor_gather = gather_tensor_hw(
-            tensor,
-            hdim=-2,
-            wdim=-1,
-            hshapes=convolution_dist.lat_out_shapes,
-            wshapes=convolution_dist.lon_out_shapes,
-            hsize=self.grid_size_h,
-            wsize=self.grid_size_w,
-            hrank=self.hrank,
-            wrank=self.wrank,
-            hgroup=self.h_group,
-            wgroup=self.w_group,
-        )
-
-        return tensor_gather
-
     def _allreduce_param_grad(self, tensor):
         """Sum a per-rank parameter gradient across the polar (h) and
         azimuth (w) groups to recover the global gradient.
@@ -191,112 +187,97 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
             dist.all_reduce(out, group=self.w_group)
         return out
 
-    def _gather_helper_bwd(self, tensor, convolution_dist):
-
-        tensor_gather = gather_tensor_hw(
-            tensor,
-            hdim=-2,
-            wdim=-1,
-            hshapes=convolution_dist.lat_in_shapes,
-            wshapes=convolution_dist.lon_in_shapes,
-            hsize=self.grid_size_h,
-            wsize=self.grid_size_w,
-            hrank=self.hrank,
-            wrank=self.wrank,
-            hgroup=self.h_group,
-            wgroup=self.w_group,
-        )
-
-        return tensor_gather
-
     @parameterized.expand(
         [
             # ---- fused=False : standard a2a (K-expanded saved for backward) ----
             # fp32
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, False, False, "halo-exchange"],
-            [64, 128, 64, 128, 32, 8, (3, 2), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, False, False, "halo-exchange"],
-            [64, 128, 32, 64, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, False, False, "halo-exchange"],
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 2, "equiangular", "equiangular", torch.float32, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3, 2), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (32, 64), 32, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 2, torch.float32, False, False, "halo-exchange"],
             # a channel count that is not a multiple of the azimuth split, so the a2a has to
             # cope with unequal per-rank shares. 10 rather than a smaller odd number because
             # the split has to stay non-empty on every rank: 6 over 8 azimuth ranks leaves the
             # last two with nothing and the split itself raises.
-            [64, 128, 64, 128, 32, 10, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, False, False, "halo-exchange"],
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, True, False, "halo-exchange"],
-            [65, 128, 65, 128, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, True, False, "halo-exchange"],
-            [64, 128, 64, 128, 32, 8, (3, 2), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, True, False, "halo-exchange"],
-            [64, 128, 128, 256, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, True, False, "halo-exchange"],
-            [65, 128, 65, 128, 32, 8, (3, 4), "harmonic", "mean", 1, "equiangular", "equiangular", torch.float32, False, False, "halo-exchange"],
-            [65, 128, 65, 128, 32, 8, (3, 4), "harmonic", "mean", 1, "equiangular", "equiangular", torch.float32, True, False, "halo-exchange"],
-            [65, 128, 33, 64, 32, 8, (3, 4), "harmonic", "mean", 1, "equiangular", "equiangular", torch.float32, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 10, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 1, torch.float32, True, False, "halo-exchange"],
+            ["equiangular", (65, 128), "equiangular", (65, 128), 32, 8, (3), "piecewise linear", "mean", 1, torch.float32, True, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3, 2), "piecewise linear", "mean", 1, torch.float32, True, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (128, 256), 32, 8, (3), "piecewise linear", "mean", 1, torch.float32, True, False, "halo-exchange"],
+            ["equiangular", (65, 128), "equiangular", (65, 128), 32, 8, (3, 4), "harmonic", "mean", 1, torch.float32, False, False, "halo-exchange"],
+            ["equiangular", (65, 128), "equiangular", (65, 128), 32, 8, (3, 4), "harmonic", "mean", 1, torch.float32, True, False, "halo-exchange"],
+            ["equiangular", (65, 128), "equiangular", (33, 64), 32, 8, (3, 4), "harmonic", "mean", 1, torch.float32, False, False, "halo-exchange"],
             # group coverage: depthwise (groups == n_channels) and a groupsize>1
             # split (C=12, groups=3 -> groupsize=4).
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 8, "equiangular", "equiangular", torch.float32, False, False, "halo-exchange"],
-            [64, 128, 64, 128, 32, 12, (3), "piecewise linear", "mean", 3, "equiangular", "equiangular", torch.float32, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 8, torch.float32, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 12, (3), "piecewise linear", "mean", 3, torch.float32, False, False, "halo-exchange"],
             # fp64
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float64, False, False, "halo-exchange"],
-            [64, 128, 32, 64, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float64, False, False, "halo-exchange"],
-            [64, 128, 64, 128, 32, 8, (3, 2), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float64, True, False, "halo-exchange"],
-            [65, 128, 65, 128, 32, 8, (3, 4), "harmonic", "mean", 1, "equiangular", "equiangular", torch.float64, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 1, torch.float64, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (32, 64), 32, 8, (3), "piecewise linear", "mean", 1, torch.float64, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3, 2), "piecewise linear", "mean", 1, torch.float64, True, False, "halo-exchange"],
+            ["equiangular", (65, 128), "equiangular", (65, 128), 32, 8, (3, 4), "harmonic", "mean", 1, torch.float64, False, False, "halo-exchange"],
             # non-equiangular grids at regular resolution. These are the rows where the
             # default theta_cutoff is derived from a node distribution that is not uniform
             # in theta, so the polar halo differs from the pi/(nlat-1) assumption. The only
             # other non-equiangular case in this file is ERA5-sized and slow-gated, which
             # left the distributed halo/split bookkeeping untested on these grids.
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 1, "lobatto", "lobatto", torch.float32, False, False, "halo-exchange"],
-            [64, 128, 32, 64, 32, 8, (3), "piecewise linear", "mean", 1, "lobatto", "lobatto", torch.float32, False, False, "halo-exchange"],
-            [64, 128, 32, 64, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "legendre-gauss", torch.float32, False, False, "halo-exchange"],
-            [64, 128, 128, 256, 32, 8, (3), "piecewise linear", "mean", 1, "lobatto", "lobatto", torch.float32, True, False, "halo-exchange"],
+            ["lobatto", (64, 128), "lobatto", (64, 128), 32, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
+            ["lobatto", (64, 128), "lobatto", (32, 64), 32, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "legendre-gauss", (32, 64), 32, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
+            ["lobatto", (64, 128), "lobatto", (128, 256), 32, 8, (3), "piecewise linear", "mean", 1, torch.float32, True, False, "halo-exchange"],
             # trapezoidal is equispaced in cos(theta), so its default cutoff is
             # ~5x wider than the other grids at the same nlat and psi is correspondingly
             # denser. batch_size/num_chan dialed down to keep the working set bounded.
-            [64, 128, 64, 128, 2, 8, (3), "piecewise linear", "mean", 1, "trapezoidal", "trapezoidal", torch.float32, False, False, "halo-exchange"],
+            ["trapezoidal", (64, 128), "trapezoidal", (64, 128), 2, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
             # ERA5-like grids, gated behind TORCH_HARMONICS_RUN_SLOW_TESTS=1.
             # batch_size and num_chan dialed down (2, 8) vs the rest of the suite (32, 8)
             # to keep the working set under a few GB at these resolutions.
-            [721, 1440, 721, 1440, 2, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, False, False, "halo-exchange"],
-            [721, 1440, 360, 720, 2, 8, (3), "piecewise linear", "mean", 1, "equiangular", "legendre-gauss", torch.float32, False, False, "halo-exchange"],
+            ["equiangular", (721, 1440), "equiangular", (721, 1440), 2, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
+            ["equiangular", (721, 1440), "legendre-gauss", (360, 720), 2, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
             # ---- fused=True : reordered a2a (CUDA + optimized kernels) ----
             # non-transpose only; downsample + harmonic.
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, False, True, "halo-exchange"],
-            [64, 128, 64, 128, 32, 8, (3, 2), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, False, True, "halo-exchange"],
-            [64, 128, 32, 64, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, False, True, "halo-exchange"],
-            [65, 128, 65, 128, 32, 8, (3, 4), "harmonic", "mean", 1, "equiangular", "equiangular", torch.float32, False, True, "halo-exchange"],
-            [65, 128, 33, 64, 32, 8, (3, 4), "harmonic", "mean", 1, "equiangular", "equiangular", torch.float32, False, True, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, True, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3, 2), "piecewise linear", "mean", 1, torch.float32, False, True, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (32, 64), 32, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, True, "halo-exchange"],
+            ["equiangular", (65, 128), "equiangular", (65, 128), 32, 8, (3, 4), "harmonic", "mean", 1, torch.float32, False, True, "halo-exchange"],
+            ["equiangular", (65, 128), "equiangular", (33, 64), 32, 8, (3, 4), "harmonic", "mean", 1, torch.float32, False, True, "halo-exchange"],
             # group coverage for the padded grouped path:
             #  groups=1            -> within-group channel split (no padding)
             #  groups=2 (gs=4)     -> split cuts a group at az>=4 (padding)
             #  groups=3,C=12 (gs=4)-> split cuts a group at az=2 and az=4 (padding)
             #  groups=C (gs=1)     -> depthwise; every channel a group (no-pad fast path)
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 2, "equiangular", "equiangular", torch.float32, False, True, "halo-exchange"],
-            [64, 128, 64, 128, 32, 12, (3), "piecewise linear", "mean", 3, "equiangular", "equiangular", torch.float32, False, True, "halo-exchange"],
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 8, "equiangular", "equiangular", torch.float32, False, True, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 2, torch.float32, False, True, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 12, (3), "piecewise linear", "mean", 3, torch.float32, False, True, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 8, torch.float32, False, True, "halo-exchange"],
             # ---- AMP (fp16/bf16) ----
             # Each dtype runs fused off AND on (non-transpose). The transpose
             # class has no ``fused`` argument, so it runs fused=False only
             # (fused=True there would be an identical duplicate).
             # fp16
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float16, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 1, torch.float16, False, False, "halo-exchange"],
             # Harmonic AMP rows exercise distributed kpacked tensor-core paths:
             # (2,2) -> K=4 -> K_PAD=8; (3,3) -> K=9 -> K_PAD=16.
-            [64, 128, 64, 128, 8, 8, (2, 2), "harmonic", "mean", 1, "equiangular", "equiangular", torch.float16, False, False, "halo-exchange"],
-            [64, 128, 64, 128, 8, 8, (3, 3), "harmonic", "mean", 1, "equiangular", "equiangular", torch.float16, False, False, "halo-exchange"],
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float16, False, True, "halo-exchange"],
-            [64, 128, 64, 128, 8, 8, (2, 2), "harmonic", "mean", 1, "equiangular", "equiangular", torch.float16, False, True, "halo-exchange"],
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float16, True, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 8, 8, (2, 2), "harmonic", "mean", 1, torch.float16, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 8, 8, (3, 3), "harmonic", "mean", 1, torch.float16, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 1, torch.float16, False, True, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 8, 8, (2, 2), "harmonic", "mean", 1, torch.float16, False, True, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 1, torch.float16, True, False, "halo-exchange"],
             # bf16
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.bfloat16, False, False, "halo-exchange"],
-            [64, 128, 64, 128, 8, 8, (2, 2), "harmonic", "mean", 1, "equiangular", "equiangular", torch.bfloat16, False, False, "halo-exchange"],
-            [64, 128, 64, 128, 8, 8, (3, 3), "harmonic", "mean", 1, "equiangular", "equiangular", torch.bfloat16, False, False, "halo-exchange"],
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.bfloat16, False, True, "halo-exchange"],
-            [64, 128, 64, 128, 8, 8, (2, 2), "harmonic", "mean", 1, "equiangular", "equiangular", torch.bfloat16, False, True, "halo-exchange"],
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.bfloat16, True, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 1, torch.bfloat16, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 8, 8, (2, 2), "harmonic", "mean", 1, torch.bfloat16, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 8, 8, (3, 3), "harmonic", "mean", 1, torch.bfloat16, False, False, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 1, torch.bfloat16, False, True, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 8, 8, (2, 2), "harmonic", "mean", 1, torch.bfloat16, False, True, "halo-exchange"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 1, torch.bfloat16, True, False, "halo-exchange"],
             # The reduce-scatter fallback needs forward/backward coverage of its own: it is the
             # mode a wide cutoff forces, and before the halo became the default these rows were
             # the only thing exercising it end to end.
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, False, False, "reduce-scatter"],
-            [64, 128, 32, 64, 32, 8, (3, 3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, False, False, "reduce-scatter"],
-            [64, 128, 64, 128, 32, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, False, True, "reduce-scatter"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "reduce-scatter"],
+            ["equiangular", (64, 128), "equiangular", (32, 64), 32, 8, (3, 3), "piecewise linear", "mean", 1, torch.float32, False, False, "reduce-scatter"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, True, "reduce-scatter"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 1, torch.float32, True, False, "reduce-scatter"],
+            ["equiangular", (32, 64), "equiangular", (64, 128), 32, 8, (3, 3), "piecewise linear", "mean", 2, torch.float32, True, False, "reduce-scatter"],
+            ["equiangular", (64, 128), "equiangular", (64, 128), 32, 8, (3), "piecewise linear", "mean", 1, torch.bfloat16, True, False, "reduce-scatter"],
             # ---- optimized_kernel=False : the pure-PyTorch fallback ----
             # Every row above runs with the extension built, so the fallback is untested in CI
             # even though the base class selects it automatically on any install without the
@@ -304,7 +285,7 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
             # therefore has to declare psi's column extent, which the halo mode re-keys onto a
             # padded input band -- a mismatch the arc and kpacked kernels cannot see because they
             # just index into whatever x they are handed. One row per polar mode: halo-exchange
-            # for the padded extent, reduce-scatter to pin that r_lat=0 still yields the
+            # for the halo-padded extent, reduce-scatter to pin that no halo still yields the
             # unpadded one.
             #
             # Resolution and batch_size/num_chan are dialed down relative to the rest of the
@@ -312,33 +293,62 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
             # and is orders of magnitude slower. What these rows check is index bookkeeping,
             # which is resolution-independent, so the smallest grid that still splits across
             # polar ranks is enough.
-            [32, 64, 16, 32, 2, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, False, False, "halo-exchange", False],
-            [32, 64, 32, 64, 2, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, False, False, "reduce-scatter", False],
+            ["equiangular", (32, 64), "equiangular", (16, 32), 2, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange", False],
+            ["equiangular", (32, 64), "equiangular", (32, 64), 2, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "reduce-scatter", False],
             # fused=True on the reference: the reordered all-to-all is kept, and the intermediate
             # is saved rather than recomputed, which only the compiled kernels can do
-            [32, 64, 16, 32, 2, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, False, True, "halo-exchange", False],
-            # The transpose convolution's fallback is a separate code path (it gathers the
-            # polar split and contracts a COO psi over the output grid), and the rows above
-            # never reach it. Upsampling and same-shape; it has no polar_mode.
-            [16, 32, 32, 64, 2, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, True, False, "halo-exchange", False],
-            [32, 64, 32, 64, 2, 8, (3), "piecewise linear", "mean", 1, "equiangular", "equiangular", torch.float32, True, False, "halo-exchange", False],
+            ["equiangular", (32, 64), "equiangular", (16, 32), 2, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, True, "halo-exchange", False],
+            # The transpose convolution's fallback is a separate code path (it contracts a
+            # semi-transposed COO psi over the output grid, whose rows the halo cuts to the
+            # input band), and the rows above never reach it. Upsampling and same-shape, and
+            # one row per polar mode.
+            ["equiangular", (16, 32), "equiangular", (32, 64), 2, 8, (3), "piecewise linear", "mean", 1, torch.float32, True, False, "halo-exchange", False],
+            ["equiangular", (32, 64), "equiangular", (32, 64), 2, 8, (3), "piecewise linear", "mean", 1, torch.float32, True, False, "halo-exchange", False],
+            ["equiangular", (16, 32), "equiangular", (32, 64), 2, 8, (3), "piecewise linear", "mean", 1, torch.float32, True, False, "reduce-scatter", False],
+            # ---- HEALPix: the serial ragged backends on each polar rank's band of rings ----
+            # Polar ranks only; the azimuth configurations skip these. The forward borrows a
+            # halo of whole input rings, or reduce-scatters; the transpose borrows the input
+            # rings that scatter onto its own output points.
+            ["healpix", (8,), "healpix", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
+            ["healpix", (8,), "healpix", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, True, "halo-exchange"],
+            ["healpix", (8,), "healpix", (4,), 4, 8, (3, 3), "morlet", "mean", 1, torch.float32, False, False, "halo-exchange"],
+            ["healpix", (8,), "healpix", (8,), 4, 12, (3), "piecewise linear", "mean", 3, torch.float32, False, True, "halo-exchange"],
+            ["healpix", (8,), "healpix", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "reduce-scatter"],
+            ["healpix", (8,), "healpix", (4,), 4, 8, (3, 3), "morlet", "mean", 1, torch.float32, False, True, "reduce-scatter"],
+            ["healpix", (4,), "healpix", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, True, False, "halo-exchange"],
+            ["healpix", (8,), "healpix", (8,), 4, 8, (3, 3), "morlet", "mean", 1, torch.float32, True, False, "halo-exchange"],
+            ["healpix", (4,), "healpix", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, True, False, "reduce-scatter"],
+            # a regular grid paired with HEALPix keeps its (nlat, nlon) layout at the interface
+            ["healpix", (8,), "equiangular", (17, 32), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
+            ["equiangular", (17, 32), "healpix", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
+            ["equiangular", (9, 16), "healpix", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, True, False, "halo-exchange"],
+            ["equiangular", (9, 16), "healpix", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, True, False, "reduce-scatter"],
+            # a product grid convolves every shell alike
+            ["healpix+radial", (8,), "healpix+radial", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
+            ["healpix+radial", (4,), "healpix+radial", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, True, False, "halo-exchange"],
+            # float64 and the torch reference
+            ["healpix", (8,), "healpix", (8,), 4, 8, (3, 3), "morlet", "mean", 1, torch.float64, False, False, "halo-exchange"],
+            ["healpix", (8,), "healpix", (8,), 2, 8, (3), "piecewise linear", "mean", 1, torch.float64, False, False, "halo-exchange", False],
+            ["healpix", (8,), "healpix", (8,), 2, 8, (3), "piecewise linear", "mean", 1, torch.float64, False, False, "reduce-scatter", False],
+            ["healpix", (4,), "healpix", (8,), 2, 8, (3), "piecewise linear", "mean", 1, torch.float64, True, False, "halo-exchange", False],
+            # AMP
+            ["healpix", (8,), "healpix", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.bfloat16, False, True, "halo-exchange"],
+            ["healpix", (8,), "healpix", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float16, True, False, "halo-exchange"],
         ],
         skip_on_empty=True,
     )
     def test_distributed_disco_conv(
         self,
-        nlat_in,
-        nlon_in,
-        nlat_out,
-        nlon_out,
+        grid_in,
+        in_shape,
+        grid_out,
+        out_shape,
         batch_size,
         num_chan,
         kernel_shape,
         basis_type,
         basis_norm_mode,
         groups,
-        grid_in,
-        grid_out,
         dtype,
         transpose,
         fused,
@@ -346,8 +356,10 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
         optimized_kernel=True,
         verbose=True,
     ):
-        if (nlat_in, nlon_in, nlat_out, nlon_out) in _SLOW_DISCO_SHAPES and not _run_slow_tests:
+        if (*in_shape, *out_shape) in _SLOW_DISCO_SHAPES and not _run_slow_tests:
             self.skipTest("slow test; set TORCH_HARMONICS_RUN_SLOW_TESTS=1 to run")
+        grid_in, grid_out = make_grid(grid_in, in_shape), make_grid(grid_out, out_shape)
+        self.skip_unless_decomposable(grid_in, grid_out)
 
         # ``fused`` mirrors the serial conv: False -> standard a2a (K-expanded
         # saved), True -> reordered a2a (einsum-first, K-expanded recomputed in
@@ -362,7 +374,7 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
 
         set_seed(333)
 
-        B, C, H, W = batch_size, num_chan, nlat_in, nlon_in
+        B, C = batch_size, num_chan
 
         disco_args = dict(
             in_channels=C,
@@ -371,8 +383,8 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
             basis_norm_mode=basis_norm_mode,
             kernel_shape=kernel_shape,
             groups=groups,
-            grid_in=th.as_grid(grid_in, nlat=nlat_in, nlon=nlon_in),
-            grid_out=th.as_grid(grid_out, nlat=nlat_out, nlon=nlon_out),
+            grid_in=grid_in,
+            grid_out=grid_out,
             bias=True,
             # applied to the reference too, so the comparison stays between the same two
             # algorithms and a fallback row is not silently checking the arc kernel
@@ -383,7 +395,7 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
         if transpose:
             # Transpose class has no ``fused`` argument; it is ignored here.
             conv_local = th.DiscreteContinuousConvTransposeS2(**disco_args).to(dtype=module_dtype, device=self.device)
-            conv_dist = thd.DistributedDiscreteContinuousConvTransposeS2(**disco_args).to(dtype=module_dtype, device=self.device)
+            conv_dist = thd.DistributedDiscreteContinuousConvTransposeS2(**disco_args, polar_mode=polar_mode).to(dtype=module_dtype, device=self.device)
         else:
             conv_local = th.DiscreteContinuousConvS2(**disco_args).to(dtype=module_dtype, device=self.device)
             conv_dist = thd.DistributedDiscreteContinuousConvS2(
@@ -406,7 +418,7 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
                 conv_dist.bias.copy_(conv_local.bias)
 
         # create tensors
-        inp_full = torch.randn((B, C, H, W), dtype=module_dtype, device=self.device)
+        inp_full = torch.randn((B, C, *grid_in.shape), dtype=module_dtype, device=self.device)
 
         # local conv
         # FWD pass
@@ -425,13 +437,13 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
 
         # distributed conv.
         # FWD pass
-        inp_local = self._split_helper(inp_full.detach().clone())
+        inp_local = self.split_field(inp_full.detach().clone(), conv_dist.shard_in)
         inp_local.requires_grad = True
         with maybe_autocast(self.device.type, dtype):
             out_local = conv_dist(inp_local)
 
         # BWD pass
-        ograd_local = self._split_helper(ograd_full)
+        ograd_local = self.split_field(ograd_full, conv_dist.shard_out)
         out_local.backward(ograd_local)
         igrad_local = inp_local.grad.clone()
 
@@ -440,12 +452,12 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
         verbose = verbose and self.world_rank == 0
 
         # evaluate FWD pass
-        out_gather_full = self._gather_helper_fwd(out_local, conv_dist)
+        out_gather_full = self.gather_field(out_local, conv_dist.shard_out)
         ok = compare_tensors("output", out_gather_full, out_full, atol=0.0, rtol=0.0, ulps=_ulps(dtype), eps_dtype=dtype, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "output")
 
         # evaluate BWD pass
-        igrad_gather_full = self._gather_helper_bwd(igrad_local, conv_dist)
+        igrad_gather_full = self.gather_field(igrad_local, conv_dist.shard_in)
         ok = compare_tensors("gradients", igrad_gather_full, igrad_full, atol=0.0, rtol=0.0, ulps=_ulps(dtype), eps_dtype=dtype, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "gradients")
 
@@ -456,7 +468,7 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
         # largest entries rather than the entry it lands on: entries that
         # cancel to ~0 carry the same error as their neighbours. The atol is
         # therefore floored at ULPs of max|ref|, see param_grad_ulps.
-        pg_ulps = param_grad_ulps(B * max(nlat_in * nlon_in, nlat_out * nlon_out), dtype)
+        pg_ulps = param_grad_ulps(B * max(grid_in.npoints, grid_out.npoints), dtype)
         if conv_dist.weight.grad is not None:
             wgrad = self._allreduce_param_grad(conv_dist.weight.grad)
             ok = compare_tensors("weight grad", wgrad, conv_local.weight.grad, atol=0.0, rtol=0.0, verbose=verbose, ulps=pg_ulps, eps_dtype=dtype)
@@ -511,20 +523,20 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
         out_full.backward(ograd_full)
         igrad_full = inp_full.grad.clone()
 
-        inp_local = self._split_helper(inp_full.detach().clone())
+        inp_local = self.split_field(inp_full.detach().clone(), conv_dist.shard_in)
         inp_local.requires_grad = True
         with maybe_autocast(self.device.type, dtype):
             out_local = conv_dist(inp_local)
-        ograd_local = self._split_helper(ograd_full)
+        ograd_local = self.split_field(ograd_full, conv_dist.shard_out)
         out_local.backward(ograd_local)
         igrad_local = inp_local.grad.clone()
 
         verbose = self.world_rank == 0
-        out_gather = self._gather_helper_fwd(out_local, conv_dist)
+        out_gather = self.gather_field(out_local, conv_dist.shard_out)
         ok = compare_tensors("output", out_gather, out_full, atol=0.0, rtol=0.0, ulps=_ulps(dtype), eps_dtype=dtype, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "output")
 
-        igrad_gather = self._gather_helper_bwd(igrad_local, conv_dist)
+        igrad_gather = self.gather_field(igrad_local, conv_dist.shard_in)
         ok = compare_tensors("gradients", igrad_gather, igrad_full, atol=0.0, rtol=0.0, ulps=_ulps(dtype), eps_dtype=dtype, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "gradients")
 
@@ -539,6 +551,211 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
     def test_kpacked_fallback_fp16_unfused(self):
         """fp16 + kpacked ruled out → arc kernels, fused=False."""
         self._run_kpacked_fallback(fused=False, dtype=torch.float16)
+
+    @parameterized.expand(
+        [
+            # in_shape, out_shape, in_channels, out_channels, fused, polar_mode, dtype: pscale 1 and 2, the standard
+            # and the reordered a2a, halo exchange and reduce-scatter, and with the reordered a2a and fewer output than
+            # input channels the spatial-first input gradient (one scatter per basis function)
+            [in_shape, out_shape, cin, cout, fused, polar_mode, dtype]
+            for in_shape, out_shape, cin, cout, fused, polar_mode in (
+                ((64, 128), (64, 128), 8, 8, False, "halo-exchange"),
+                ((64, 128), (64, 128), 8, 8, True, "halo-exchange"),
+                ((64, 128), (32, 64), 8, 8, False, "halo-exchange"),
+                ((64, 128), (32, 64), 8, 8, True, "halo-exchange"),
+                ((64, 128), (64, 128), 8, 2, True, "halo-exchange"),
+                ((64, 128), (32, 64), 8, 2, True, "halo-exchange"),
+                ((64, 128), (64, 128), 8, 8, False, "reduce-scatter"),
+                ((64, 128), (32, 64), 8, 2, True, "reduce-scatter"),
+                # odd latitudes: ranks hold bands of different heights, so their plans differ
+                ((65, 128), (33, 64), 8, 8, False, "halo-exchange"),
+            )
+            for dtype in (torch.float16, torch.bfloat16)
+        ]
+    )
+    def test_regular_fft_backend(self, in_shape, out_shape, in_channels, out_channels, fused, polar_mode, dtype):
+        """
+        The distributed conv on the regular-fft backend (the kpacked forward, the frequency-space
+        scatter) against the serial conv on the kpacked one (the same forward, the arc scatter).
+
+        Each rank runs the scatter on its own block, so each builds plans of its own shapes. The
+        backend is off by default; the test allows it through the environment and selects it explicitly.
+        """
+        if not fft_scatter_available(self.device):
+            # the same verdict on every rank: they run on the same kind of device and build
+            self.skipTest("the frequency-space scatter needs a 9.0 or 10.0 GPU and a build with 9.0a / 10.0a")
+        env = mock.patch.dict(os.environ, {ENABLE_FFT_KERNEL: "1"})
+        env.start()
+        self.addCleanup(env.stop)
+
+        set_seed(333)
+        B = 2
+        grid_in = th.as_grid("equiangular", nlat=in_shape[0], nlon=in_shape[1])
+        grid_out = th.as_grid("equiangular", nlat=out_shape[0], nlon=out_shape[1])
+        args = dict(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            basis_type="harmonic",
+            basis_norm_mode="mean",
+            kernel_shape=(3, 3),
+            groups=1,
+            grid_in=grid_in,
+            grid_out=grid_out,
+            bias=True,
+            theta_cutoff=2.5 * torch.pi / float(out_shape[0] - 1),
+        )
+
+        conv_local = th.DiscreteContinuousConvS2(**args).to(dtype=torch.float32, device=self.device)
+        conv_dist = thd.DistributedDiscreteContinuousConvS2(**args, fused=fused, polar_mode=polar_mode).to(dtype=torch.float32, device=self.device)
+        with torch.no_grad():
+            conv_dist.weight.copy_(conv_local.weight)
+            conv_dist.bias.copy_(conv_local.bias)
+
+        conv_local._backends = (RegularKpackedBackend, RegularOptimizedBackend, RegularReferenceBackend)
+        conv_local._select_backend()
+        conv_dist._backends = (RegularFftBackend, RegularOptimizedBackend, RegularReferenceBackend)
+        conv_dist._select_backend()
+        self.assertEqual(conv_local.backend.name, "regular-kpacked")
+        self.assertEqual(conv_dist.backend.name, "regular-fft")
+        self.assertEqual(conv_dist.backend.plan.has_split, fused and 2 * out_channels <= in_channels)
+
+        inp_full = torch.randn((B, in_channels, *in_shape), dtype=torch.float32, device=self.device)
+        inp_full.requires_grad = True
+        with maybe_autocast(self.device.type, dtype):
+            out_full = conv_local(inp_full)
+        ograd_full = torch.randn_like(out_full)
+        out_full.backward(ograd_full)
+        igrad_full = inp_full.grad.clone()
+
+        inp_local = self.split_field(inp_full.detach().clone(), conv_dist.shard_in)
+        inp_local.requires_grad = True
+        with maybe_autocast(self.device.type, dtype):
+            out_local = conv_dist(inp_local)
+        ograd_local = self.split_field(ograd_full, conv_dist.shard_out)
+        out_local.backward(ograd_local)
+        igrad_local = inp_local.grad.clone()
+
+        # the input gradient went through the frequency-space scatter: it built a plan for this dtype
+        scatter_states = [state for (op, _, state_dtype, _), state in conv_dist.backend.plan._call_states.items() if op.startswith("scatter") and state_dtype == dtype]
+        self.assertTrue(scatter_states and all(len(state) > 0 for state in scatter_states), "no frequency-space scatter plan was built")
+
+        verbose = self.world_rank == 0
+        out_gather = self.gather_field(out_local, conv_dist.shard_out)
+        ok = compare_tensors("output", out_gather, out_full, atol=0.0, rtol=0.0, ulps=_ulps(dtype), eps_dtype=dtype, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "output")
+
+        # frequency space (fp32 FFTs, rounded once to the dtype) against the arc scatter: each within about half an
+        # ULP of the exact result, so within the budget of two implementations of the same contraction
+        igrad_gather = self.gather_field(igrad_local, conv_dist.shard_in)
+        ok = compare_tensors("gradients", igrad_gather, igrad_full, atol=0.0, rtol=0.0, ulps=_ulps(dtype), eps_dtype=dtype, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "gradients")
+
+        # the weight gradient does not go through the scatter
+        pg_ulps = param_grad_ulps(B * max(grid_in.npoints, grid_out.npoints), dtype)
+        wgrad = self._allreduce_param_grad(conv_dist.weight.grad)
+        ok = compare_tensors("weight grad", wgrad, conv_local.weight.grad, atol=0.0, rtol=0.0, ulps=pg_ulps, eps_dtype=dtype, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "weight grad")
+
+    @parameterized.expand(
+        [
+            # in_shape, out_shape, in_channels, out_channels, fused, polar_mode, dtype: pscale 1 and 2, halo exchange
+            # and reduce-scatter, weight-first and fused, and odd latitudes (ranks with bands of different heights)
+            [in_shape, out_shape, cin, cout, fused, polar_mode, dtype]
+            for in_shape, out_shape, cin, cout, fused, polar_mode in (
+                ((64, 128), (64, 128), 8, 8, False, "halo-exchange"),
+                ((64, 128), (64, 128), 8, 8, True, "halo-exchange"),
+                ((64, 128), (32, 64), 8, 8, False, "halo-exchange"),
+                ((64, 128), (32, 64), 8, 2, True, "halo-exchange"),
+                ((64, 128), (64, 128), 8, 8, False, "reduce-scatter"),
+                ((64, 128), (32, 64), 8, 2, True, "reduce-scatter"),
+                ((65, 128), (33, 64), 8, 8, False, "halo-exchange"),
+            )
+            for dtype in (torch.float16, torch.bfloat16)
+        ]
+    )
+    def test_regular_kpacked_hankel_forward(self, in_shape, out_shape, in_channels, out_channels, fused, polar_mode, dtype):
+        """
+        The distributed conv on the regular-kpacked backend with the Hankel/Toeplitz forward against the serial conv
+        on the kpacked forward.
+
+        Each rank runs the forward on its own block (its latitude band, halo included), so each builds a plan of its
+        own shapes; every rank has to take the tensor-core path, not the kpacked op the run falls back to. The
+        forward is off by default; the test allows it through the environment for the distributed layer only.
+        """
+        if not hankel_forward_available(self.device):
+            # the same verdict on every rank: they run on the same kind of device and build
+            self.skipTest("the Hankel/Toeplitz forward needs a 9.0 or 10.0 GPU and a build with 9.0a / 10.0a")
+
+        set_seed(333)
+        B = 2
+        grid_in = th.as_grid("equiangular", nlat=in_shape[0], nlon=in_shape[1])
+        grid_out = th.as_grid("equiangular", nlat=out_shape[0], nlon=out_shape[1])
+        args = dict(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            basis_type="harmonic",
+            basis_norm_mode="mean",
+            kernel_shape=(3, 3),
+            groups=1,
+            grid_in=grid_in,
+            grid_out=grid_out,
+            bias=True,
+            theta_cutoff=2.5 * torch.pi / float(out_shape[0] - 1),
+        )
+
+        backends = (RegularKpackedBackend, RegularOptimizedBackend, RegularReferenceBackend)
+        with mock.patch.dict(os.environ, {ENABLE_HANKEL_KERNEL: "0"}):
+            conv_local = th.DiscreteContinuousConvS2(**args).to(dtype=torch.float32, device=self.device)
+            conv_local._backends = backends
+            conv_local._select_backend()
+        with mock.patch.dict(os.environ, {ENABLE_HANKEL_KERNEL: "1"}):
+            conv_dist = thd.DistributedDiscreteContinuousConvS2(**args, fused=fused, polar_mode=polar_mode).to(dtype=torch.float32, device=self.device)
+            conv_dist._backends = backends
+            conv_dist._select_backend()
+        with torch.no_grad():
+            conv_dist.weight.copy_(conv_local.weight)
+            conv_dist.bias.copy_(conv_local.bias)
+        self.assertEqual(conv_local.backend.name, "regular-kpacked")
+        self.assertEqual(conv_dist.backend.name, "regular-kpacked")
+        self.assertFalse(conv_local.backend.plan.hankel_forward)
+        self.assertTrue(conv_dist.backend.plan.hankel_forward)
+
+        inp_full = torch.randn((B, in_channels, *in_shape), dtype=torch.float32, device=self.device)
+        inp_full.requires_grad = True
+        with maybe_autocast(self.device.type, dtype):
+            out_full = conv_local(inp_full)
+        ograd_full = torch.randn_like(out_full)
+        out_full.backward(ograd_full)
+        igrad_full = inp_full.grad.clone()
+
+        inp_local = self.split_field(inp_full.detach().clone(), conv_dist.shard_in)
+        inp_local.requires_grad = True
+        with maybe_autocast(self.device.type, dtype):
+            out_local = conv_dist(inp_local)
+        ograd_local = self.split_field(ograd_full, conv_dist.shard_out)
+        out_local.backward(ograd_local)
+        igrad_local = inp_local.grad.clone()
+
+        # the forward built a plan for this dtype, and a non-empty one: an empty plan runs the kpacked op instead
+        gather_states = [state for (op, _, state_dtype, _), state in conv_dist.backend.plan._call_states.items() if op == "gather" and state_dtype == dtype]
+        tensor_cores = bool(gather_states) and all(len(state) == 1 and state[0].numel() > 0 for state in gather_states)
+        self.assertTrue(reduce_success(tensor_cores, self.device), "a rank ran the kpacked op instead of the Hankel/Toeplitz forward")
+
+        # two implementations of the same contraction, each accumulating in fp32 and rounding once
+        verbose = self.world_rank == 0
+        out_gather = self.gather_field(out_local, conv_dist.shard_out)
+        ok = compare_tensors("output", out_gather, out_full, atol=0.0, rtol=0.0, ulps=_ulps(dtype), eps_dtype=dtype, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "output")
+
+        # the backward is the kpacked backend's in both; it sees the same output gradient
+        igrad_gather = self.gather_field(igrad_local, conv_dist.shard_in)
+        ok = compare_tensors("gradients", igrad_gather, igrad_full, atol=0.0, rtol=0.0, ulps=_ulps(dtype), eps_dtype=dtype, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "gradients")
+
+        pg_ulps = param_grad_ulps(B * max(grid_in.npoints, grid_out.npoints), dtype)
+        wgrad = self._allreduce_param_grad(conv_dist.weight.grad)
+        ok = compare_tensors("weight grad", wgrad, conv_local.weight.grad, atol=0.0, rtol=0.0, ulps=pg_ulps, eps_dtype=dtype, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "weight grad")
 
     @parameterized.expand(
         [
@@ -574,14 +791,23 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
             # test derives the expectation from the geometry rather than asserting it here.
             [32, 64, 32, 64, (3, 3), "equiangular", "equiangular", False, "halo-exchange", 12.0],
             [32, 64, 32, 64, (3, 3), "equiangular", "equiangular", False, "reduce-scatter", 12.0],
+            # the transpose plans its halo from psi, in both directions of resampling, and
+            # falls back to the same reduce-scatter
+            [33, 64, 17, 64, (3, 3), "equiangular", "equiangular", True, "halo-exchange", 1.0],
+            [32, 64, 32, 64, (3, 3), "legendre-gauss", "legendre-gauss", True, "halo-exchange", 1.0],
+            [32, 64, 32, 64, (3, 3), "equiangular", "equiangular", True, "reduce-scatter", 1.0],
+            [17, 64, 33, 64, (3, 3), "equiangular", "equiangular", True, "reduce-scatter", 1.0],
+            [32, 64, 32, 64, (3, 3), "equiangular", "equiangular", True, "halo-exchange", 12.0],
+            [32, 64, 32, 64, (3, 3), "equiangular", "equiangular", True, "reduce-scatter", 12.0],
         ],
         skip_on_empty=True,
     )
     def test_psi_blocks(self, nlat_in, nlon_in, nlat_out, nlon_out, kernel_shape, grid_in, grid_out, transpose, polar_mode, theta_cutoff_scale, verbose=False):
-        """Each rank's local psi equals the serial psi restricted to its input latitudes.
+        """Each rank's local psi equals the serial psi restricted to the latitudes it owns.
 
         The sparsity pattern is built from the latitude band that can fall inside the angular
-        cutoff, and the distributed module keeps only the entries whose input latitude it owns.
+        cutoff, and the distributed module keeps only the entries whose latitude it owns: on the
+        output side under halo-exchange, on the input side under reduce-scatter.
         This checks the two agree entry for entry, which isolates the pattern from the
         convolution: an off-by-one in the band or in the index remapping shows up here rather
         than as a diffuse accuracy failure in the forward.
@@ -598,135 +824,84 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
         # all-to-all needs at least one channel per azimuth rank
         C = self.grid_size_w
 
-        # the transpose convolution still reduces via all-gather and has no polar_mode, so only
-        # the halo rows are meaningful for it
-        if transpose and polar_mode != "halo-exchange":
-            self.skipTest("the transpose convolution has no polar_mode")
-
+        g_in, g_out = th.as_grid(grid_in, nlat=nlat_in, nlon=nlon_in), th.as_grid(grid_out, nlat=nlat_out, nlon=nlon_out)
         theta_cutoff = theta_cutoff_scale * compute_theta_cutoff(nlat_out if not transpose else nlat_in, grid=grid_out if not transpose else grid_in)
+        args = dict(kernel_shape=kernel_shape, theta_cutoff=theta_cutoff)
+        if transpose:
+            conv_local = th.DiscreteContinuousConvTransposeS2(g_in, g_out, C, C, **args).to(self.device)
+
+            def build():
+                return thd.DistributedDiscreteContinuousConvTransposeS2(g_in, g_out, C, C, polar_mode=polar_mode, **args).to(self.device)
+
+        else:
+            conv_local = th.DiscreteContinuousConvS2(g_in, g_out, C, C, **args).to(self.device)
+
+            def build():
+                return thd.DistributedDiscreteContinuousConvS2(g_in, g_out, C, C, polar_mode=polar_mode, **args).to(self.device)
+
+        ser_ker, ser_row, ser_col, ser_vals = conv_local._psi_coo()
+
+        # psi's rows are latitudes of the grid it is keyed by, its columns flat points of the
+        # other one: output rows over input columns in the forward, input rows over output
+        # columns in the transpose
+        nlon_col = nlon_out if transpose else nlon_in
+        row_shapes = compute_split_shapes(nlat_in if transpose else nlat_out, self.grid_size_h)
+        col_shapes = compute_split_shapes(nlat_out if transpose else nlat_in, self.grid_size_h)
+        row_starts, col_starts = [0, *accumulate(row_shapes)], [0, *accumulate(col_shapes)]
+        ser_col_lat = ser_col // nlon_col
 
         # Whether a halo can serve this configuration is a property of the geometry and the
         # decomposition, so derive it rather than hard-coding it per row: the same cutoff is
-        # servable on a coarse polar split and not on a fine one. The assertion is then that the
-        # constructor agrees -- refusing exactly when the support outruns a neighbour, and saying
-        # which mode to use instead.
-        colats_in, _ = precompute_latitudes(nlat_in, grid=grid_in)
-        colats_out, _ = precompute_latitudes(nlat_out, grid=grid_out)
-        try:
-            compute_polar_halo_radius(
-                colats_in,
-                colats_out,
-                effective_theta_cutoff(theta_cutoff),
-                compute_split_shapes(nlat_in, self.grid_size_h),
-                compute_split_shapes(nlat_out, self.grid_size_h),
-            )
+        # servable on a coarse polar split and not on a fine one. The assertion is then that
+        # the constructor agrees -- refusing exactly when the support outruns a neighbour, and
+        # saying which mode to use instead.
+        if polar_mode == "halo-exchange":
+            # the halo is planned from psi: a rank keeps its output latitudes -- psi's rows in
+            # the forward, its columns in the transpose -- and reads the input latitudes their
+            # entries reach, which have to lie within its immediate polar neighbours
+            owned_lat, reached_lat = (ser_col_lat, ser_row) if transpose else (ser_row, ser_col_lat)
+            owned_starts, reached_starts = (col_starts, row_starts) if transpose else (row_starts, col_starts)
             halo_servable = True
-        except ValueError:
-            halo_servable = False
+            for r in range(self.grid_size_h):
+                sel = (owned_lat >= owned_starts[r]) & (owned_lat < owned_starts[r + 1])
+                if sel.any():
+                    lo, hi = int(reached_lat[sel].min()), int(reached_lat[sel].max()) + 1
+                    halo_servable &= lo >= reached_starts[max(r - 1, 0)] and hi <= reached_starts[min(r + 2, self.grid_size_h)]
+            if not halo_servable:
+                with self.assertRaises(ValueError) as ctx:
+                    build()
+                self.assertIn("reduce-scatter", str(ctx.exception), "the refusal must name the mode that does work")
+                return
 
-        if not transpose and polar_mode == "halo-exchange" and not halo_servable:
-            with self.assertRaises(ValueError) as ctx:
-                thd.DistributedDiscreteContinuousConvS2(
-                    th.as_grid(grid_in, nlat=nlat_in, nlon=nlon_in),
-                    th.as_grid(grid_out, nlat=nlat_out, nlon=nlon_out),
-                    C,
-                    C,
-                    kernel_shape=kernel_shape,
-                    theta_cutoff=theta_cutoff,
-                    polar_mode=polar_mode,
-                )
-            self.assertIn("reduce-scatter", str(ctx.exception), "the refusal must name the mode that does work")
-            return
+        conv_dist = build()
 
-        if transpose:
-            conv_local = th.DiscreteContinuousConvTransposeS2(
-                th.as_grid(grid_in, nlat=nlat_in, nlon=nlon_in),
-                th.as_grid(grid_out, nlat=nlat_out, nlon=nlon_out),
-                C,
-                C,
-                kernel_shape=kernel_shape,
-                theta_cutoff=theta_cutoff,
-            ).to(self.device)
-            conv_dist = thd.DistributedDiscreteContinuousConvTransposeS2(
-                th.as_grid(grid_in, nlat=nlat_in, nlon=nlon_in),
-                th.as_grid(grid_out, nlat=nlat_out, nlon=nlon_out),
-                C,
-                C,
-                kernel_shape=kernel_shape,
-                theta_cutoff=theta_cutoff,
-            ).to(self.device)
-            # the transpose module's psi indexes the output grid along the split axis
-            nlon_split = nlon_out
-            shapes = conv_dist.lat_out_shapes
-        else:
-            conv_local = th.DiscreteContinuousConvS2(
-                th.as_grid(grid_in, nlat=nlat_in, nlon=nlon_in),
-                th.as_grid(grid_out, nlat=nlat_out, nlon=nlon_out),
-                C,
-                C,
-                kernel_shape=kernel_shape,
-                theta_cutoff=theta_cutoff,
-            ).to(self.device)
-            conv_dist = thd.DistributedDiscreteContinuousConvS2(
-                th.as_grid(grid_in, nlat=nlat_in, nlon=nlon_in),
-                th.as_grid(grid_out, nlat=nlat_out, nlon=nlon_out),
-                C,
-                C,
-                kernel_shape=kernel_shape,
-                theta_cutoff=theta_cutoff,
-                polar_mode=polar_mode,
-            ).to(self.device)
-            nlon_split = nlon_in
-            shapes = conv_dist.lat_in_shapes
+        # Assert the mode rather than only reading it back: a silent fall back to the other
+        # keying would satisfy the comparison while leaving this mode untested.
+        self.assertEqual(conv_dist.use_halo, polar_mode == "halo-exchange", f"constructor did not honour polar_mode={polar_mode!r}")
+
+        # The entries this rank owns, read off the decomposition rather than the layer's own
+        # band: the output latitudes it computes under halo-exchange, the input latitudes it
+        # holds under reduce-scatter. The output is psi's row in the forward and its column
+        # in the transpose.
+        owned_is_row = conv_dist.use_halo != transpose
+        owned_lat = ser_row if owned_is_row else ser_col_lat
+        starts = row_starts if owned_is_row else col_starts
+        keep = (owned_lat >= starts[self.hrank]) & (owned_lat < starts[self.hrank + 1])
+
+        # the layer's block, lifted back to global coordinates
+        dist_ker, dist_row, dist_col, dist_vals = conv_dist._psi_coo()
+        row_global = dist_row + conv_dist._psi_rows[0]
+        col_global = dist_col + conv_dist._psi_cols[0]
 
         def sorted_entries(ker, row, col, vals):
             """Canonical ordering so the two builds are comparable regardless of layout."""
-            key = (ker.to(torch.int64) * (nlat_out + nlat_in) + row.to(torch.int64)) * (nlat_in * nlat_out * nlon_split) + col.to(torch.int64)
+            key = (ker.to(torch.int64) * (nlat_out + nlat_in) + row.to(torch.int64)) * (nlat_in * nlat_out * max(nlon_in, nlon_out)) + col.to(torch.int64)
             order = torch.argsort(key)
             return ker[order], row[order], col[order], vals[order]
 
-        # psi as each layer describes it, whichever backend holds it
-        dist_ker, dist_row, dist_col, dist_vals = conv_dist._psi_coo()
-        ser_ker, ser_row, ser_col, ser_vals = conv_local._psi_coo()
-
-        # The two polar strategies key psi differently, so both the un-keying and the predicate
-        # for "which serial entries should this rank hold" differ. Lift the local tensor back to
-        # global coordinates and select the matching serial entries, then compare entry for entry.
-        use_halo = getattr(conv_dist, "use_halo", False)
-
-        # Assert the mode rather than only reading it back: everything below adapts to whichever
-        # keying the constructor chose, so a silent fall back to reduce-scatter would satisfy the
-        # comparison while leaving the halo path untested. The transpose class has no polar_mode.
-        if not transpose:
-            self.assertEqual(use_halo, polar_mode == "halo-exchange", f"constructor did not honour polar_mode={polar_mode!r}")
-
-        if use_halo:
-            # rows are this rank's own output latitudes, columns index a halo-padded input band
-            r_lat = conv_dist.r_lat
-            out_start = sum(conv_dist.lat_out_shapes[: self.hrank])
-            halo_start = sum(conv_dist.lat_in_shapes[: self.hrank]) - r_lat
-
-            lat_loc = dist_col // nlon_split
-            lon_loc = dist_col % nlon_split
-            col_global = (lat_loc + halo_start) * nlon_split + lon_loc
-            row_global = dist_row + out_start
-
-            keep = (ser_row >= out_start) & (ser_row < out_start + conv_dist.nlat_out_local)
-        else:
-            # rows stay global, columns index the local input slice
-            lat_start = sum(shapes[: self.hrank])
-            lat_local = shapes[self.hrank]
-
-            lat_loc = dist_col // nlon_split
-            lon_loc = dist_col % nlon_split
-            col_global = (lat_loc + lat_start) * nlon_split + lon_loc
-            row_global = dist_row
-
-            lat_ser = ser_col // nlon_split
-            keep = (lat_ser >= lat_start) & (lat_ser < lat_start + lat_local)
-
         got = sorted_entries(dist_ker, row_global, col_global, dist_vals)
         ref = sorted_entries(ser_ker[keep], ser_row[keep], ser_col[keep], ser_vals[keep])
+        use_halo = conv_dist.use_halo
 
         if verbose:
             print(f"psi block on rank ({self.hrank},{self.wrank}), use_halo={use_halo}: {got[0].numel()} vs {ref[0].numel()} entries")
@@ -746,17 +921,28 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
             dist.all_reduce(local_nnz, group=self.h_group)
         self.assertEqual(int(local_nnz.item()), int(ser_vals.numel()), "polar ranks together must hold every serial psi entry exactly once")
 
-    @parameterized.expand([["forward", "reduce-scatter"], ["forward", "halo-exchange"], ["transpose", None]])
-    def test_identical_layers_share_their_block(self, direction, polar_mode):
+    @parameterized.expand(
+        [
+            ["forward", "reduce-scatter", "equiangular", (32, 64), (16, 32)],
+            ["forward", "halo-exchange", "equiangular", (32, 64), (16, 32)],
+            ["transpose", "halo-exchange", "equiangular", (32, 64), (16, 32)],
+            ["transpose", "reduce-scatter", "equiangular", (32, 64), (16, 32)],
+            ["forward", "reduce-scatter", "healpix", (8,), (4,)],
+            ["forward", "halo-exchange", "healpix", (8,), (4,)],
+            ["transpose", "halo-exchange", "healpix", (8,), (4,)],
+        ]
+    )
+    def test_identical_layers_share_their_block(self, direction, polar_mode, grid, fine_shape, coarse_shape):
         """
         Two identical distributed DISCO layers share this rank's backend state, the backend
         included; one with a different support does not. See BackendSelectionMixin.
         """
-        g_in, g_out = th.as_grid("equiangular", nlat=32, nlon=64), th.as_grid("equiangular", nlat=16, nlon=32)
+        g_in, g_out = make_grid(grid, fine_shape), make_grid(grid, coarse_shape)
+        self.skip_unless_decomposable(g_in)
         if direction == "transpose":
 
             def build(**kwargs):
-                return thd.DistributedDiscreteContinuousConvTransposeS2(g_out, g_in, 4, 4, kernel_shape=3, **kwargs).to(self.device)
+                return thd.DistributedDiscreteContinuousConvTransposeS2(g_out, g_in, 4, 4, kernel_shape=3, polar_mode=polar_mode, **kwargs).to(self.device)
 
         else:
 
@@ -782,16 +968,104 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
         self.assertTrue(conv.fused)
         self.assertEqual(conv.backend.name, "regular-reference")
 
-    def test_polar_mode_rejects_unknown_value(self):
+    @parameterized.expand([["forward"], ["transpose"]])
+    def test_polar_mode_rejects_unknown_value(self, direction):
         """An unrecognised mode is a typo, not a request for a default."""
+        layer = thd.DistributedDiscreteContinuousConvTransposeS2 if direction == "transpose" else thd.DistributedDiscreteContinuousConvS2
+        grid = th.as_grid("equiangular", nlat=32, nlon=64)
         with self.assertRaises(ValueError) as ctx:
-            thd.DistributedDiscreteContinuousConvS2(
-                th.as_grid("equiangular", nlat=32, nlon=64), th.as_grid("equiangular", nlat=32, nlon=64), 1, 1, kernel_shape=(3, 3), polar_mode="halo"
-            )
+            layer(grid, grid, 1, 1, kernel_shape=(3, 3), polar_mode="halo")
         self.assertIn("halo-exchange", str(ctx.exception))
 
+    @parameterized.expand([["forward", "halo-exchange"], ["forward", "reduce-scatter"], ["transpose", "halo-exchange"], ["transpose", "reduce-scatter"]])
+    def test_healpix_psi_blocks(self, direction, polar_mode, verbose=False):
+        """
+        Each rank holds exactly the serial psi entries it owns, and the polar ranks together hold each once.
+
+        The counterpart of test_psi_blocks on HEALPix, where psi is keyed per point. Which
+        entries a rank owns is read off the shards, independently of the band the layer
+        plans: its own output points under halo-exchange, its own input points under
+        reduce-scatter; for the transpose the output points it scatters onto under
+        halo-exchange, and its own input points under reduce-scatter.
+        """
+        transpose = direction == "transpose"
+        fine, coarse = th.HealpixGrid(nside=8), th.HealpixGrid(nside=4)
+        self.skip_unless_decomposable(fine)
+        g_in, g_out = (coarse, fine) if transpose else (fine, coarse)
+        if transpose:
+            conv_local = th.DiscreteContinuousConvTransposeS2(g_in, g_out, 1, 1, kernel_shape=(3, 3), basis_type="morlet")
+            conv_dist = thd.DistributedDiscreteContinuousConvTransposeS2(g_in, g_out, 1, 1, kernel_shape=(3, 3), basis_type="morlet", polar_mode=polar_mode)
+        else:
+            conv_local = th.DiscreteContinuousConvS2(g_in, g_out, 1, 1, kernel_shape=(3, 3), basis_type="morlet")
+            conv_dist = thd.DistributedDiscreteContinuousConvS2(g_in, g_out, 1, 1, kernel_shape=(3, 3), basis_type="morlet", polar_mode=polar_mode)
+
+        ser_ker, ser_row, ser_col, ser_vals = conv_local._psi_coo()
+        dist_ker, dist_row, dist_col, dist_vals = conv_dist._psi_coo()
+        row_global = dist_row + conv_dist._psi_rows[0]
+        col_global = dist_col + conv_dist._psi_cols[0]
+
+        # the serial rows are output points of the forward, input points of the transpose,
+        # and its columns the other grid's
+        if polar_mode == "halo-exchange":
+            shard, owned = conv_dist.shard_out, (ser_col if transpose else ser_row)
+        else:
+            shard, owned = conv_dist.shard_in, (ser_row if transpose else ser_col)
+        lo = sum(shard.pixel_shapes[: self.hrank])
+        keep = (owned >= lo) & (owned < lo + shard.pixel_shapes[self.hrank])
+
+        def sorted_entries(ker, row, col, vals):
+            key = (ker.to(torch.int64) * fine.npoints + row.to(torch.int64)) * fine.npoints + col.to(torch.int64)
+            order = torch.argsort(key)
+            return ker[order], row[order], col[order], vals[order]
+
+        got = sorted_entries(dist_ker, row_global, col_global, dist_vals)
+        ref = sorted_entries(ser_ker[keep], ser_row[keep], ser_col[keep], ser_vals[keep])
+        self.assertEqual(got[0].numel(), ref[0].numel(), "number of local psi entries")
+        for name, g, r in zip(("kernel index", "row index", "column index", "values"), got, ref):
+            ok = compare_tensors(f"psi {name}", g, r, atol=0.0, rtol=0.0, verbose=verbose and self.world_rank == 0)
+            self.assertTrue(reduce_success(ok, self.device), f"psi {name}")
+
+        local_nnz = torch.tensor([dist_vals.numel()], device=self.device, dtype=torch.int64)
+        if self.grid_size_h > 1:
+            dist.all_reduce(local_nnz, group=self.h_group)
+        self.assertEqual(int(local_nnz.item()), int(ser_vals.numel()), "polar ranks together must hold every serial psi entry exactly once")
+
+    @parameterized.expand([["forward"], ["transpose"]])
+    def test_healpix_cutoff_too_wide_for_the_decomposition(self, direction):
+        """
+        A support reaching past the neighbouring bands is refused on every rank, at construction,
+        naming reduce-scatter, which serves it.
+        """
+        if self.grid_size_h < 3:
+            self.skipTest("with fewer than three polar ranks every band is a neighbour")
+        grid = th.HealpixGrid(nside=4)
+        self.skip_unless_decomposable(grid)
+        layer = thd.DistributedDiscreteContinuousConvTransposeS2 if direction == "transpose" else thd.DistributedDiscreteContinuousConvS2
+        with self.assertRaisesRegex(ValueError, "too wide for this polar decomposition(.|\n)*reduce-scatter"):
+            layer(grid, grid, 1, 1, kernel_shape=3, theta_cutoff=1.5)
+        conv = layer(grid, grid, 1, 1, kernel_shape=3, theta_cutoff=1.5, polar_mode="reduce-scatter")
+        self.assertEqual(conv.npoints_out_local, grid.npoints)
+
+    @parameterized.expand(
+        [
+            ["forward", "healpix", "healpix"],
+            ["forward", "healpix", "equiangular"],
+            ["forward", "equiangular", "healpix"],
+            ["transpose", "healpix", "healpix"],
+        ]
+    )
+    def test_healpix_refuses_an_azimuthal_decomposition(self, direction, grid_in, grid_out):
+        """A HEALPix grid on either side cannot be cut along the azimuth; the layer says so at construction."""
+        if self.grid_size_w == 1:
+            self.skipTest("needs an azimuth group of more than one rank")
+        gin = make_grid(grid_in, (8,) if grid_in == "healpix" else (17, 32))
+        gout = make_grid(grid_out, (8,) if grid_out == "healpix" else (17, 32))
+        layer = thd.DistributedDiscreteContinuousConvTransposeS2 if direction == "transpose" else thd.DistributedDiscreteContinuousConvS2
+        with self.assertRaises(NotImplementedError):
+            layer(gin, gout, 4, 4, kernel_shape=3)
+
     @parameterized.expand(_DOUBLE_BACKWARD_CASES, skip_on_empty=True)
-    def test_distributed_disco_conv_double_backward(self, nlat_in, nlon_in, nlat_out, nlon_out, kernel_shape, basis_type, transpose, fused, polar_mode, dtype, verbose=False):
+    def test_distributed_disco_conv_double_backward(self, grid_in, in_shape, grid_out, out_shape, kernel_shape, basis_type, transpose, fused, polar_mode, dtype, verbose=False):
         """Gradient of the penalty |dL/dx|^2 through the distributed convolution, against the serial one.
 
         L is a sum of tanh of the output, so its Hessian couples output points through the
@@ -803,6 +1077,8 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
         gradients outside it, and the gradients must come back in the dtype of the input
         and of the weight.
         """
+        grid_in, grid_out = make_grid(grid_in, in_shape), make_grid(grid_out, out_shape)
+        self.skip_unless_decomposable(grid_in, grid_out)
         set_seed(333)
         B, C = 2, 4
         # the layer and the input stay fp32 for the autocast cases; only maybe_autocast lowers the precision
@@ -812,13 +1088,13 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
             out_channels=C,
             basis_type=basis_type,
             kernel_shape=kernel_shape,
-            grid_in=th.as_grid("equiangular", nlat=nlat_in, nlon=nlon_in),
-            grid_out=th.as_grid("equiangular", nlat=nlat_out, nlon=nlon_out),
+            grid_in=grid_in,
+            grid_out=grid_out,
             bias=False,
         )
         if transpose:
             conv_local = th.DiscreteContinuousConvTransposeS2(**disco_args).to(dtype=module_dtype, device=self.device)
-            conv_dist = thd.DistributedDiscreteContinuousConvTransposeS2(**disco_args).to(dtype=module_dtype, device=self.device)
+            conv_dist = thd.DistributedDiscreteContinuousConvTransposeS2(**disco_args, polar_mode=polar_mode).to(dtype=module_dtype, device=self.device)
         else:
             conv_local = th.DiscreteContinuousConvS2(**disco_args).to(dtype=module_dtype, device=self.device)
             conv_dist = thd.DistributedDiscreteContinuousConvS2(**disco_args, fused=fused, polar_mode=polar_mode).to(dtype=module_dtype, device=self.device)
@@ -835,9 +1111,9 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
         def reduce_hw(t):
             return thd.reduce_from_azimuth_region(thd.reduce_from_polar_region(t))
 
-        inp_full = torch.randn((B, C, nlat_in, nlon_in), dtype=module_dtype, device=self.device)
+        inp_full = torch.randn((B, C, *grid_in.shape), dtype=module_dtype, device=self.device)
         g_full, hx_full, hw_full = penalty_grads(conv_local, inp_full.clone().requires_grad_(True), lambda t: t)
-        g_local, hx_local, hw_local = penalty_grads(conv_dist, self._split_helper(inp_full).clone().requires_grad_(True), reduce_hw)
+        g_local, hx_local, hw_local = penalty_grads(conv_dist, self.split_field(inp_full, conv_dist.shard_in).clone().requires_grad_(True), reduce_hw)
 
         # the gradients come back in the dtype of what they are taken with respect to
         for name, t in (("gradients", g_local), ("penalty input grad", hx_local)):
@@ -846,10 +1122,10 @@ class TestDistributedDiscreteContinuousConvolution(unittest.TestCase):
 
         verbose = verbose and self.world_rank == 0
         ulps = _ulps(dtype)
-        ok = compare_tensors("gradients", self._gather_helper_bwd(g_local, conv_dist), g_full, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, verbose=verbose)
+        ok = compare_tensors("gradients", self.gather_field(g_local, conv_dist.shard_in), g_full, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "gradients")
-        ok = compare_tensors("penalty input grad", self._gather_helper_bwd(hx_local, conv_dist), hx_full, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, verbose=verbose)
+        ok = compare_tensors("penalty input grad", self.gather_field(hx_local, conv_dist.shard_in), hx_full, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "penalty input grad")
-        pg_ulps = param_grad_ulps(B * max(nlat_in * nlon_in, nlat_out * nlon_out), dtype)
+        pg_ulps = param_grad_ulps(B * max(grid_in.npoints, grid_out.npoints), dtype)
         ok = compare_tensors("penalty weight grad", self._allreduce_param_grad(hw_local), hw_full, atol=0.0, rtol=0.0, ulps=pg_ulps, eps_dtype=dtype, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "penalty weight grad")

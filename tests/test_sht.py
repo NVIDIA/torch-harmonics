@@ -205,6 +205,11 @@ _COMPILE_CASES = [
 ]
 
 
+def _torch_release():
+    """(major, minor) of the installed PyTorch; pre-release and local tags such as 2.13.0a0+nv26.06 count as their release."""
+    return tuple(int(part) for part in torch.__version__.split("+")[0].split(".")[:2])
+
+
 def _check_compile(test, nlat, nlon, grid, lmax, dtype, vector, verbose=False, **kwargs):
     """Compile the round trip as one graph, forward and backward, and compare it to eager."""
     set_seed(333)
@@ -371,6 +376,34 @@ class TestSphericalHarmonicTransform(unittest.TestCase):
         equiangular and Fejer-1 grids beyond their native band.
         """
         _check_coefficient_recovery(self, nlat, grid, extended, mmax, lmmax, norm, dtype, vector=False, verbose=verbose)
+
+    @parameterized.expand([(False,), (True,)])
+    def test_nyquist_order_on_shared_longitudes(self, vector):
+        coarse = th.LegendreGaussGrid(8, 8)
+        fine = th.LegendreGaussGrid(8, 16)
+        inverse_cls = th.InverseRealVectorSHT if vector else th.InverseRealSHT
+        coeffs = torch.zeros((2, 5, 5) if vector else (5, 5), dtype=torch.complex128, device=self.device)
+        if vector:
+            coeffs[0, 4, 4] = 1.0 + 0.5j
+        else:
+            coeffs[4, 4] = 1.0
+
+        expected = inverse_cls(fine, lmax=5, mmax=5).to(self.device)(coeffs)[..., ::2]
+        with self.subTest(direction="synthesis"):
+            actual = inverse_cls(coarse, lmax=5, mmax=5).to(self.device)(coeffs)
+            self.assertTrue(compare_tensors("Nyquist synthesis", actual, expected, atol=1e-13, rtol=1e-13))
+
+        with self.subTest(direction="analysis"):
+            analysis_cls = th.RealVectorSHT if vector else th.RealSHT
+            expected_coeffs = coeffs
+            if vector:
+                # Compare to the fine-grid analysis of the cosine wave in each component.
+                # The coarse samples contain no information about the sine wave.
+                cosine = torch.cos(4 * fine.lons()).to(self.device)
+                fine_field = expected[..., :1] * cosine
+                expected_coeffs = analysis_cls(fine, lmax=5, mmax=5).to(self.device)(fine_field)
+            actual = analysis_cls(coarse, lmax=5, mmax=5).to(self.device)(expected.contiguous())
+            self.assertTrue(compare_tensors("Nyquist analysis", actual, expected_coeffs, atol=1e-13, rtol=1e-13))
 
     @parameterized.expand([[shape, vector] for shape in _TRUNCATION_SHAPES for vector in (False, True)], skip_on_empty=True)
     def test_truncation_is_a_mask(self, shape, vector, verbose=False):
@@ -653,7 +686,12 @@ class TestVectorSphericalHarmonicTransform(unittest.TestCase):
         ``TestSphericalHarmonicTransform.test_compile``.  The vector transforms assemble
         their spheroidal and toroidal components separately, so they exercise a code path
         the scalar test does not reach.
+
+        Skipped on CUDA before PyTorch 2.13: there inductor miscompiles the float32 inverse
+        (wrong by ~1e7 ULPs and nondeterministic on H100 with 2.12, exact with 2.13).
         """
+        if self.device.type == "cuda" and _torch_release() < (2, 13):
+            self.skipTest("torch.compile of the vector SHTs needs PyTorch >= 2.13 on CUDA")
         _check_compile(self, nlat, nlon, grid, lmax, dtype, vector=True, verbose=verbose)
 
 
@@ -815,6 +853,8 @@ class TestSharedFoldedSHTAnalysis(unittest.TestCase):
         self.assertTrue(compare_tensors("oversized native weights", weights.to(device=self.device, dtype=dtype), analysis.weights, atol=0, rtol=0, verbose=verbose))
         x = torch.randn((2,) + grid.shape if vector else grid.shape, device=self.device, dtype=dtype, requires_grad=True)
         modes = torch.fft.rfft(x, dim=-1, norm="forward")
+        if nlon % 2 == 0 and nlon // 2 < analysis.mmax:
+            modes[..., nlon // 2] *= 0.5
         if analysis.mmax > modes.shape[-1]:
             modes = torch.nn.functional.pad(modes, (0, analysis.mmax - modes.shape[-1]))
         modes = modes[..., : analysis.mmax].transpose(-1, -2)
