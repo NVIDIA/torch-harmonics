@@ -138,6 +138,14 @@ def _scale_bins(x: torch.Tensor, n: int, dim: int, single: Tuple[float, float], 
     return torch.view_as_complex((xr * weights).contiguous())
 
 
+def _rfft_truncated(x: torch.Tensor, nmodes: int, dim: int, norm: Optional[str]) -> torch.Tensor:
+    y = fft.rfft(x, dim=dim, norm=norm)
+    if nmodes < y.shape[dim]:
+        y = y.narrow(dim, 0, nmodes)
+    # contiguous through the real view, which inductor can generate code for
+    return _contiguous(y)
+
+
 class _RealFFT(torch.autograd.Function):
     r"""
     :func:`torch.fft.rfft` along ``dim``, truncated to the first ``nmodes`` bins, with a backward that keeps only the
@@ -156,11 +164,7 @@ class _RealFFT(torch.autograd.Function):
     # forward without ctx, and setup_context, as torch.func transforms require
     @staticmethod
     def forward(x: torch.Tensor, nmodes: int, dim: int, norm: Optional[str]) -> torch.Tensor:
-        y = fft.rfft(x, dim=dim, norm=norm)
-        if nmodes < y.shape[dim]:
-            y = y.narrow(dim, 0, nmodes)
-        # contiguous through the real view, which inductor can generate code for
-        return _contiguous(y)
+        return _rfft_truncated(x, nmodes, dim, norm)
 
     @staticmethod
     def setup_context(ctx, inputs, output):
@@ -193,7 +197,7 @@ def rfft(x: torch.Tensor, nmodes: Optional[int] = None, dim: int = -1, **kwargs)
     The same as ``torch.fft.rfft(x, dim=dim, norm=norm)`` cut to ``nmodes`` bins along ``dim``, or zero-padded to
     them where ``nmodes`` exceeds ``x.size(dim) // 2 + 1``, and contiguous. The backward keeps nothing of the input
     but its length, does not rebuild the truncated spectrum, and returns a contiguous gradient; see
-    :class:`_RealFFT`.
+    :class:`_RealFFT`. The native FFT propagates any forward-mode tangent carried by the input.
 
     Parameters
     ----------
@@ -209,7 +213,13 @@ def rfft(x: torch.Tensor, nmodes: Optional[int] = None, dim: int = -1, **kwargs)
     norm = _norm_kwarg(dict(kwargs))
     nbins = x.shape[dim] // 2 + 1
     nmodes = nbins if nmodes is None else nmodes
-    y = _RealFFT.apply(x, min(nmodes, nbins), dim, norm)
+    # The native operations propagate the tangent of a dual input. A custom
+    # jvp on _RealFFT would prevent Dynamo from tracing its backward.
+    kept = min(nmodes, nbins)
+    if torch.autograd.forward_ad.unpack_dual(x).tangent is not None:
+        y = _rfft_truncated(x, kept, dim, norm)
+    else:
+        y = _RealFFT.apply(x, kept, dim, norm)
     if nmodes > nbins:
         y = _pad_dim_right(y, dim, nmodes, value=0.0)
     return y
