@@ -497,12 +497,12 @@ def _real_and_imaginary(x: torch.Tensor) -> torch.Tensor:
 def _scale_nyquist(x: torch.Tensor, nlon: int, factor: float) -> torch.Tensor:
     """Convert between a regular-grid FFT bin and the two harmonic orders that coincide there."""
     nyquist = nlon // 2
-    if nlon % 2 or x.shape[-1] <= nyquist:
+    if nlon % 2 == 0 and nyquist < x.shape[-1]:
+        bins = torch.arange(x.shape[-1], device=x.device)
+        scale = torch.where(bins == nyquist, factor, 1.0).to(x.real.dtype)
+        return torch.view_as_complex((torch.view_as_real(x) * scale[:, None]).contiguous())
+    else:
         return x
-
-    bins = torch.arange(x.shape[-1], device=x.device)
-    scale = torch.where(bins == nyquist, factor, 1.0).to(x.real.dtype)
-    return torch.view_as_complex((torch.view_as_real(x) * scale[:, None]).contiguous())
 
 
 class RealSHT(SharedBufferMixin, nn.Module):
