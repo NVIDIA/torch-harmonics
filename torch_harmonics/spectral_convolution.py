@@ -240,6 +240,8 @@ class SpectralConvS2(nn.Module):
         """
         Apply the spectral convolution.
 
+        The layer computes in at least float32 precision and returns the input dtype.
+
         Parameters
         ----------
         x : torch.Tensor
@@ -259,7 +261,7 @@ class SpectralConvS2(nn.Module):
         dtype = x.dtype
 
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            x = x.to(torch.float32)
+            x = x.to(torch.promote_types(dtype, torch.float32))
 
             # compute integral in case if bias is used
             if hasattr(self, "spectral_bias"):
@@ -288,7 +290,7 @@ class SpectralConvS2(nn.Module):
 
         # perform contraction
         x = x.reshape(B, self.num_groups, C // self.num_groups, *rest)
-        xp = self._contract_lwise(x, self.weight)
+        xp = self._contract_lwise(x, self.weight.to(x.dtype))
         # merge the group axes on the real view: the einsum output can be non-contiguous, in
         # which case this reshape copies, and that copy must not be over a complex buffer
         x = torch.view_as_complex(torch.view_as_real(xp).reshape(B, self.out_channels, *rest, 2).contiguous())

@@ -29,6 +29,7 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+import math
 import subprocess
 import sys
 import tempfile
@@ -277,8 +278,8 @@ class TestSpectralConvS2(unittest.TestCase):
     # -----------------------------------------------------------------------
     # Test 6: Dtype preservation
     #
-    # The module casts inputs to float32 internally for the SHT, but must
-    # restore the original dtype on output via the final .to(dtype=dtype) call.
+    # The module promotes low-precision inputs to float32 for the SHT and
+    # restores the original dtype on output.
     # -----------------------------------------------------------------------
     @parameterized.expand(
         [
@@ -289,7 +290,7 @@ class TestSpectralConvS2(unittest.TestCase):
         skip_on_empty=True,
     )
     def test_dtype_preservation(self, nlat, nlon, in_channels, out_channels, dtype, verbose=False):
-        """Output dtype must match input dtype after the internal float32 cast."""
+        """Output dtype must match input dtype after promoting the computation to float32."""
 
         # set seed
         set_seed(333)
@@ -311,6 +312,41 @@ class TestSpectralConvS2(unittest.TestCase):
             dtype,
             msg=f"Expected output dtype {dtype}, got {y.dtype}",
         )
+
+    @parameterized.expand([[False], [True]], skip_on_empty=True)
+    def test_float64_precision(self, bias, verbose=False):
+        """A perturbation below float32 resolution survives spectral convolution."""
+        grid = as_grid("legendre-gauss", nlat=8, nlon=16)
+        conv = SpectralConvS2(grid, grid, in_channels=2, out_channels=2, bias=bias).to(self.device)
+
+        with torch.no_grad():
+            identity = torch.eye(2, device=self.device, dtype=conv.weight.dtype).reshape(1, 2, 2, 1)
+            conv.weight.copy_(identity.expand_as(conv.weight))
+            if bias:
+                conv.spectral_bias[..., 0, 0] = 0.125
+
+        value = 1.0 + 1e-9
+        x = torch.full((1, 2, *grid.shape), value, device=self.device, dtype=torch.float64, requires_grad=True)
+        quad = grid.point_weights(torch.float64).reshape(grid.shape).to(self.device) / (4.0 * math.pi)
+        y = conv(x)
+        (y * quad).sum().backward()
+
+        # The weighted loss integrates only Y_00, whose value is 1 / sqrt(4 pi).
+        scale = 1.0
+        if bias:
+            scale += 0.125 * math.sqrt(4.0 * math.pi)
+        expected = torch.full_like(y, value * scale)
+        expected_input_grad = scale * quad.expand_as(x)
+        expected_weight_grad = torch.zeros_like(conv.weight)
+        expected_weight_grad[..., 0] = value * scale
+
+        self.assertTrue(compare_tensors("float64 input gradient", x.grad, expected_input_grad, atol=1e-13, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("float64 output", y, expected, atol=1e-13, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("weight gradient", conv.weight.grad, expected_weight_grad, atol=1e-13, rtol=0.0, verbose=verbose))
+        if bias:
+            expected_bias_grad = torch.zeros_like(conv.spectral_bias)
+            expected_bias_grad[..., 0, 0] = value * math.sqrt(4.0 * math.pi)
+            self.assertTrue(compare_tensors("spectral bias gradient", conv.spectral_bias.grad, expected_bias_grad, atol=1e-13, rtol=0.0, verbose=verbose))
 
     # -----------------------------------------------------------------------
     # Test 7: Batch independence
@@ -684,21 +720,23 @@ class TestSpectralConvS2(unittest.TestCase):
     # cannot generate a kernel that reads or writes a complex buffer: triton has
     # no complex type, so the kernel signature fails with KeyError: 'complex64'.
     # Every pointwise step here (bias, contiguity, reshape) therefore has to run
-    # on the real view.  The bias path is parameterized separately because it is
-    # the only complex arithmetic in the layer.
+    # on the real view. FP64 inputs also exercise the cast of the spectral
+    # mixing weights and its backward.
     # -----------------------------------------------------------------------
     @parameterized.expand(
         [
-            # nlat, nlon, in_channels, out_channels, num_groups, bias
-            [16, 32, 4, 4, 1, False],
-            [16, 32, 4, 8, 2, False],
-            [16, 32, 4, 4, 1, True],
-            [16, 32, 4, 8, 2, True],
+            # nlat, nlon, in_channels, out_channels, num_groups, bias, dtype
+            [16, 32, 4, 4, 1, False, torch.float32],
+            [16, 32, 4, 8, 2, False, torch.float32],
+            [16, 32, 4, 4, 1, True, torch.float32],
+            [16, 32, 4, 8, 2, True, torch.float32],
+            [16, 32, 4, 4, 1, False, torch.float64],
+            [16, 32, 4, 4, 1, True, torch.float64],
         ],
         skip_on_empty=True,
     )
     @requires_torch_compile
-    def test_compile(self, nlat, nlon, in_channels, out_channels, num_groups, bias, verbose=False):
+    def test_compile(self, nlat, nlon, in_channels, out_channels, num_groups, bias, dtype, verbose=False):
         """The layer compiles and matches eager, forward and backward."""
 
         set_seed(333)
@@ -717,21 +755,25 @@ class TestSpectralConvS2(unittest.TestCase):
             with torch.no_grad():
                 conv.spectral_bias.data.fill_(0.1)
 
-        x = torch.randn(2, in_channels, nlat, nlon, device=self.device, requires_grad=True)
-        gradient = torch.randn(2, out_channels, nlat, nlon, device=self.device)
+        x = torch.randn(2, in_channels, nlat, nlon, device=self.device, dtype=dtype, requires_grad=True)
+        gradient = torch.randn(2, out_channels, nlat, nlon, device=self.device, dtype=dtype)
+        named_inputs = {"input": x, **dict(conv.named_parameters())}
+        inputs = tuple(named_inputs.values())
 
         expected = conv(x)
-        (expected_grad,) = torch.autograd.grad(expected, x, grad_outputs=gradient)
+        expected_grads = torch.autograd.grad(expected, inputs, grad_outputs=gradient)
 
         # fullgraph is deliberately not requested: _contract_lwise carries its own
         # @torch.compile, and the point here is that inductor can generate code for
         # every complex-valued step, not that the layer traces into a single graph.
         compiled = torch.compile(conv, dynamic=False)
         actual = compiled(x)
-        (actual_grad,) = torch.autograd.grad(actual, x, grad_outputs=gradient)
+        actual_grads = torch.autograd.grad(actual, inputs, grad_outputs=gradient)
 
         self.assertTrue(compare_tensors("compiled forward", actual, expected, atol=0.0, rtol=0.0, ulps=_CONTRACTION_ULPS, verbose=verbose))
-        self.assertTrue(compare_tensors("compiled backward", actual_grad, expected_grad, atol=0.0, rtol=0.0, ulps=_CONTRACTION_ULPS, verbose=verbose))
+        for name, actual_grad, expected_grad in zip(named_inputs, actual_grads, expected_grads):
+            msg = f"compiled {name} gradient"
+            self.assertTrue(compare_tensors(msg, actual_grad, expected_grad, atol=0.0, rtol=0.0, ulps=_CONTRACTION_ULPS, verbose=verbose), msg)
 
 
 class TestCompileIfSupported(unittest.TestCase):
