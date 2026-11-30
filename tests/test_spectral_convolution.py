@@ -720,21 +720,23 @@ class TestSpectralConvS2(unittest.TestCase):
     # cannot generate a kernel that reads or writes a complex buffer: triton has
     # no complex type, so the kernel signature fails with KeyError: 'complex64'.
     # Every pointwise step here (bias, contiguity, reshape) therefore has to run
-    # on the real view.  The bias path is parameterized separately because it is
-    # the only complex arithmetic in the layer.
+    # on the real view. FP64 inputs also exercise the cast of the spectral
+    # mixing weights and its backward.
     # -----------------------------------------------------------------------
     @parameterized.expand(
         [
-            # nlat, nlon, in_channels, out_channels, num_groups, bias
-            [16, 32, 4, 4, 1, False],
-            [16, 32, 4, 8, 2, False],
-            [16, 32, 4, 4, 1, True],
-            [16, 32, 4, 8, 2, True],
+            # nlat, nlon, in_channels, out_channels, num_groups, bias, dtype
+            [16, 32, 4, 4, 1, False, torch.float32],
+            [16, 32, 4, 8, 2, False, torch.float32],
+            [16, 32, 4, 4, 1, True, torch.float32],
+            [16, 32, 4, 8, 2, True, torch.float32],
+            [16, 32, 4, 4, 1, False, torch.float64],
+            [16, 32, 4, 4, 1, True, torch.float64],
         ],
         skip_on_empty=True,
     )
     @requires_torch_compile
-    def test_compile(self, nlat, nlon, in_channels, out_channels, num_groups, bias, verbose=False):
+    def test_compile(self, nlat, nlon, in_channels, out_channels, num_groups, bias, dtype, verbose=False):
         """The layer compiles and matches eager, forward and backward."""
 
         set_seed(333)
@@ -753,21 +755,25 @@ class TestSpectralConvS2(unittest.TestCase):
             with torch.no_grad():
                 conv.spectral_bias.data.fill_(0.1)
 
-        x = torch.randn(2, in_channels, nlat, nlon, device=self.device, requires_grad=True)
-        gradient = torch.randn(2, out_channels, nlat, nlon, device=self.device)
+        x = torch.randn(2, in_channels, nlat, nlon, device=self.device, dtype=dtype, requires_grad=True)
+        gradient = torch.randn(2, out_channels, nlat, nlon, device=self.device, dtype=dtype)
+        named_inputs = {"input": x, **dict(conv.named_parameters())}
+        inputs = tuple(named_inputs.values())
 
         expected = conv(x)
-        (expected_grad,) = torch.autograd.grad(expected, x, grad_outputs=gradient)
+        expected_grads = torch.autograd.grad(expected, inputs, grad_outputs=gradient)
 
         # fullgraph is deliberately not requested: _contract_lwise carries its own
         # @torch.compile, and the point here is that inductor can generate code for
         # every complex-valued step, not that the layer traces into a single graph.
         compiled = torch.compile(conv, dynamic=False)
         actual = compiled(x)
-        (actual_grad,) = torch.autograd.grad(actual, x, grad_outputs=gradient)
+        actual_grads = torch.autograd.grad(actual, inputs, grad_outputs=gradient)
 
         self.assertTrue(compare_tensors("compiled forward", actual, expected, atol=0.0, rtol=0.0, ulps=_CONTRACTION_ULPS, verbose=verbose))
-        self.assertTrue(compare_tensors("compiled backward", actual_grad, expected_grad, atol=0.0, rtol=0.0, ulps=_CONTRACTION_ULPS, verbose=verbose))
+        for name, actual_grad, expected_grad in zip(named_inputs, actual_grads, expected_grads):
+            msg = f"compiled {name} gradient"
+            self.assertTrue(compare_tensors(msg, actual_grad, expected_grad, atol=0.0, rtol=0.0, ulps=_CONTRACTION_ULPS, verbose=verbose), msg)
 
 
 class TestCompileIfSupported(unittest.TestCase):
