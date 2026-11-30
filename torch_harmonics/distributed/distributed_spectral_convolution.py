@@ -53,6 +53,7 @@ class DistributedSpectralConvS2(nn.Module):
     Distributed spectral convolution layer on :math:`S^2` implemented with
     distributed real SHT (Driscoll-Healy formulation, see https://api.semanticscholar.org/CorpusID:122817218).
     Computation is split across polar and azimuth communicator groups.
+    The layer computes in at least float32 precision and returns the input dtype.
 
     **Distribution scheme.**
     The forward and inverse SHTs are performed by
@@ -238,7 +239,7 @@ class DistributedSpectralConvS2(nn.Module):
                 integral = copy_to_azimuth_region(integral)
 
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            x = x.to(torch.float32)
+            x = x.to(torch.promote_types(dtype, torch.float32))
             # the SHT result is contiguous by construction, so no .contiguous() here: a copy
             # over a complex buffer cannot be codegen'd by inductor, as triton has no complex
             # type and the kernel signature then fails with KeyError: 'complex64'
@@ -260,7 +261,7 @@ class DistributedSpectralConvS2(nn.Module):
 
         # perform contraction
         x = x.reshape(B, self.num_groups, C // self.num_groups, *rest)
-        xp = self._contract_lwise(x, self.weight)
+        xp = self._contract_lwise(x, self.weight.to(x.dtype))
         # merge the group axes on the real view: the einsum output can be non-contiguous, in
         # which case this reshape copies, and that copy must not be over a complex buffer
         x = torch.view_as_complex(torch.view_as_real(xp).reshape(B, self.out_channels, *rest, 2).contiguous())

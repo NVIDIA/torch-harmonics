@@ -70,6 +70,29 @@ class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
     def setUpClass(cls):
         setup_class_from_context(cls, _DIST_CTX)
 
+    @parameterized.expand([[False], [True]], skip_on_empty=True)
+    def test_float64_precision(self, bias, verbose=False):
+        """Preserve float64 precision with two input channels and optional spectral bias."""
+        grid = th.as_grid("legendre-gauss", nlat=8, nlon=16)
+        conv = thd.DistributedSpectralConvS2(grid, grid, in_channels=2, out_channels=2, bias=bias).to(self.device)
+
+        with torch.no_grad():
+            identity = torch.eye(2, device=self.device, dtype=conv.weight.dtype).reshape(1, 2, 2, 1)
+            conv.weight.copy_(identity.expand_as(conv.weight))
+            if bias and self.hrank == 0 and self.wrank == 0:
+                conv.spectral_bias[..., 0, 0] = 0.125
+
+            x = torch.full((1, 2, *conv.sht.shard.shape), 1.0 + 1e-9, device=self.device, dtype=torch.float64)
+            y = conv(x)
+
+        expected = x
+        if bias:
+            # Only Y_00 is nonzero, so the bias adds a constant to the output.
+            expected = x * (1.0 + 0.125 * math.sqrt(4.0 * math.pi))
+        verbose = verbose and self.world_rank == 0
+        ok = compare_tensors("float64 output", y, expected, atol=1e-13, rtol=0.0, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "float64 output")
+
     def test_weight_initialization_matches_serial(self):
         """Degree 0 is initialized differently from the others, and only the first polar rank holds it."""
         grid = th.as_grid("legendre-gauss", nlat=32, nlon=64)

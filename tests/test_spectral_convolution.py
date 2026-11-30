@@ -29,6 +29,7 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+import math
 import subprocess
 import sys
 import tempfile
@@ -277,8 +278,8 @@ class TestSpectralConvS2(unittest.TestCase):
     # -----------------------------------------------------------------------
     # Test 6: Dtype preservation
     #
-    # The module casts inputs to float32 internally for the SHT, but must
-    # restore the original dtype on output via the final .to(dtype=dtype) call.
+    # The module promotes low-precision inputs to float32 for the SHT and
+    # restores the original dtype on output.
     # -----------------------------------------------------------------------
     @parameterized.expand(
         [
@@ -289,7 +290,7 @@ class TestSpectralConvS2(unittest.TestCase):
         skip_on_empty=True,
     )
     def test_dtype_preservation(self, nlat, nlon, in_channels, out_channels, dtype, verbose=False):
-        """Output dtype must match input dtype after the internal float32 cast."""
+        """Output dtype must match input dtype after promoting the computation to float32."""
 
         # set seed
         set_seed(333)
@@ -311,6 +312,27 @@ class TestSpectralConvS2(unittest.TestCase):
             dtype,
             msg=f"Expected output dtype {dtype}, got {y.dtype}",
         )
+
+    @parameterized.expand([[False], [True]], skip_on_empty=True)
+    def test_float64_precision(self, bias, verbose=False):
+        """A perturbation below float32 resolution survives spectral convolution."""
+        grid = as_grid("legendre-gauss", nlat=8, nlon=16)
+        conv = SpectralConvS2(grid, grid, in_channels=2, out_channels=2, bias=bias).to(self.device)
+
+        with torch.no_grad():
+            identity = torch.eye(2, device=self.device, dtype=conv.weight.dtype).reshape(1, 2, 2, 1)
+            conv.weight.copy_(identity.expand_as(conv.weight))
+            if bias:
+                conv.spectral_bias[..., 0, 0] = 0.125
+
+            x = torch.full((1, 2, *grid.shape), 1.0 + 1e-9, device=self.device, dtype=torch.float64)
+            y = conv(x)
+
+        expected = x
+        if bias:
+            # The input integral is 4 pi times the constant and Y_00 is 1 / sqrt(4 pi).
+            expected = x * (1.0 + 0.125 * math.sqrt(4.0 * math.pi))
+        self.assertTrue(compare_tensors("float64 output", y, expected, atol=1e-13, rtol=0.0, verbose=verbose))
 
     # -----------------------------------------------------------------------
     # Test 7: Batch independence
