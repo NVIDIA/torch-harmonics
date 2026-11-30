@@ -52,6 +52,7 @@ from torch_harmonics.sht import (
     _register_blocks,
     _require_sht_grid,
     _resolve_block_size,
+    _scale_nyquist,
     _sht_blocks,
     _synthesis_contraction,
     _synthesis_table,
@@ -451,9 +452,9 @@ class DistributedRealSHT(SharedBufferMixin, nn.Module):
             if self.comm_size_azimuth > 1:
                 x = distributed_transpose_azimuth(x, (-3, -1), self.lon_shapes)
 
-            # apply real fft in the longitudinal direction: make sure to truncate to nlon. The 2*pi
-            # scale factor is folded into the quadrature weights, so no scaling is needed here.
+            # The 2*pi factor is in the quadrature weights. Adjust the Nyquist bin before sharding orders.
             x = rfft(x, nmodes=self.mmax, dim=-1, norm="forward")
+            x = _scale_nyquist(x, self.nlon, 0.5)
 
             # transpose: after this, m is split and c is local
             if self.comm_size_azimuth > 1:
@@ -709,6 +710,7 @@ class DistributedInverseRealSHT(SharedBufferMixin, nn.Module):
                 x = distributed_transpose_azimuth(x, (-3, -1), self.m_shapes)
 
             # apply the inverse (real) FFT
+            x = _scale_nyquist(x, self.nlon, 2.0)
             x = irfft(x, n=self.nlon, dim=-1, norm="forward")
 
             # transpose: after this, m is split and channels are local
@@ -912,9 +914,9 @@ class DistributedRealVectorSHT(SharedBufferMixin, nn.Module):
             if self.comm_size_azimuth > 1:
                 x = distributed_transpose_azimuth(x, (-4, -1), self.lon_shapes)
 
-            # apply real fft in the longitudinal direction: make sure to truncate to nlon. The 2*pi
-            # scale factor is folded into the quadrature weights, so no scaling is needed here.
+            # The 2*pi factor is in the quadrature weights. Adjust the Nyquist bin before sharding orders.
             x = rfft(x, nmodes=self.mmax, dim=-1, norm="forward")
+            x = _scale_nyquist(x, self.nlon, 0.5)
 
             # transpose: after this, m is split and c is local
             if self.comm_size_azimuth > 1:
@@ -1164,6 +1166,7 @@ class DistributedInverseRealVectorSHT(SharedBufferMixin, nn.Module):
                 x = distributed_transpose_azimuth(x, (-4, -1), self.m_shapes)
 
             # apply the inverse (real) FFT
+            x = _scale_nyquist(x, self.nlon, 2.0)
             x = irfft(x, n=self.nlon, dim=-1, norm="forward")
 
             # transpose: after this, m is split and channels are local
