@@ -325,14 +325,28 @@ class TestSpectralConvS2(unittest.TestCase):
             if bias:
                 conv.spectral_bias[..., 0, 0] = 0.125
 
-            x = torch.full((1, 2, *grid.shape), 1.0 + 1e-9, device=self.device, dtype=torch.float64)
-            y = conv(x)
+        value = 1.0 + 1e-9
+        x = torch.full((1, 2, *grid.shape), value, device=self.device, dtype=torch.float64, requires_grad=True)
+        quad = grid.point_weights(torch.float64).reshape(grid.shape).to(self.device) / (4.0 * math.pi)
+        y = conv(x)
+        (y * quad).sum().backward()
 
-        expected = x
+        # The weighted loss integrates only Y_00, whose value is 1 / sqrt(4 pi).
+        scale = 1.0
         if bias:
-            # The input integral is 4 pi times the constant and Y_00 is 1 / sqrt(4 pi).
-            expected = x * (1.0 + 0.125 * math.sqrt(4.0 * math.pi))
+            scale += 0.125 * math.sqrt(4.0 * math.pi)
+        expected = torch.full_like(y, value * scale)
+        expected_input_grad = scale * quad.expand_as(x)
+        expected_weight_grad = torch.zeros_like(conv.weight)
+        expected_weight_grad[..., 0] = value * scale
+
+        self.assertTrue(compare_tensors("float64 input gradient", x.grad, expected_input_grad, atol=1e-13, rtol=0.0, verbose=verbose))
         self.assertTrue(compare_tensors("float64 output", y, expected, atol=1e-13, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("weight gradient", conv.weight.grad, expected_weight_grad, atol=1e-13, rtol=0.0, verbose=verbose))
+        if bias:
+            expected_bias_grad = torch.zeros_like(conv.spectral_bias)
+            expected_bias_grad[..., 0, 0] = value * math.sqrt(4.0 * math.pi)
+            self.assertTrue(compare_tensors("spectral bias gradient", conv.spectral_bias.grad, expected_bias_grad, atol=1e-13, rtol=0.0, verbose=verbose))
 
     # -----------------------------------------------------------------------
     # Test 7: Batch independence

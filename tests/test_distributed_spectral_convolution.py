@@ -76,22 +76,43 @@ class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
         grid = th.as_grid("legendre-gauss", nlat=8, nlon=16)
         conv = thd.DistributedSpectralConvS2(grid, grid, in_channels=2, out_channels=2, bias=bias).to(self.device)
 
+        owns_constant_mode = self.hrank == 0 and self.wrank == 0
         with torch.no_grad():
             identity = torch.eye(2, device=self.device, dtype=conv.weight.dtype).reshape(1, 2, 2, 1)
             conv.weight.copy_(identity.expand_as(conv.weight))
-            if bias and self.hrank == 0 and self.wrank == 0:
+            if bias and owns_constant_mode:
                 conv.spectral_bias[..., 0, 0] = 0.125
 
-            x = torch.full((1, 2, *conv.sht.shard.shape), 1.0 + 1e-9, device=self.device, dtype=torch.float64)
-            y = conv(x)
+        value = 1.0 + 1e-9
+        x = torch.full((1, 2, *conv.sht.shard.shape), value, device=self.device, dtype=torch.float64, requires_grad=True)
+        quad = grid.point_weights(torch.float64).reshape(grid.shape).to(self.device) / (4.0 * math.pi)
+        quad = self.split_field(quad, conv.isht.shard)
+        y = conv(x)
+        (y * quad).sum().backward()
 
-        expected = x
+        # Only the rank that holds Y_00 contributes to the parameter gradients.
+        scale = 1.0
         if bias:
-            # Only Y_00 is nonzero, so the bias adds a constant to the output.
-            expected = x * (1.0 + 0.125 * math.sqrt(4.0 * math.pi))
+            scale += 0.125 * math.sqrt(4.0 * math.pi)
+        expected = torch.full_like(y, value * scale)
+        expected_input_grad = scale * quad.expand_as(x)
+        expected_weight_grad = torch.zeros_like(conv.weight)
+        if owns_constant_mode:
+            expected_weight_grad[..., 0] = value * scale
+
         verbose = verbose and self.world_rank == 0
+        ok = compare_tensors("float64 input gradient", x.grad, expected_input_grad, atol=1e-13, rtol=0.0, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "float64 input gradient")
         ok = compare_tensors("float64 output", y, expected, atol=1e-13, rtol=0.0, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "float64 output")
+        ok = compare_tensors("weight gradient", conv.weight.grad, expected_weight_grad, atol=1e-13, rtol=0.0, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "weight gradient")
+        if bias:
+            expected_bias_grad = torch.zeros_like(conv.spectral_bias)
+            if owns_constant_mode:
+                expected_bias_grad[..., 0, 0] = value * math.sqrt(4.0 * math.pi)
+            ok = compare_tensors("spectral bias gradient", conv.spectral_bias.grad, expected_bias_grad, atol=1e-13, rtol=0.0, verbose=verbose)
+            self.assertTrue(reduce_success(ok, self.device), "spectral bias gradient")
 
     def test_weight_initialization_matches_serial(self):
         """Degree 0 is initialized differently from the others, and only the first polar rank holds it."""
