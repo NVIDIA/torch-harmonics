@@ -41,7 +41,7 @@ import numpy as np
 import torch
 from parameterized import parameterized, parameterized_class
 from scipy.special import gammaln, lpmv
-from testutils import compare_tensors, float64_buffers, move_as_to_mps, range_atol, requires_torch_compile, set_seed
+from testutils import compare_tensors, float64_buffers, make_grid, move_as_to_mps, range_atol, requires_torch_compile, set_seed
 from torch.autograd import gradcheck
 
 import torch_harmonics as th
@@ -338,6 +338,33 @@ def _check_gram(test, nlat, grid, norm, vector, verbose=False):
 @parameterized_class(("device"), _devices)
 class TestSphericalHarmonicTransform(unittest.TestCase):
     """Test the spherical harmonic transform (CPU/CUDA if available)."""
+
+    @parameterized.expand(
+        [
+            ["legendre-gauss", (8, 16), False],
+            ["legendre-gauss", (8, 16), True],
+            ["healpix", (4,), False],
+            ["healpix", (4,), True],
+        ],
+        skip_on_empty=True,
+    )
+    def test_sht_jvp(self, grid_type, shape, vector, verbose=False):
+        """The analysis of a perturbation equals the JVP of the SHT."""
+        set_seed(333)
+        grid = make_grid(grid_type, shape)
+        if vector:
+            transform = th.RealVectorSHT(grid).to(self.device)
+            field_shape = (2, 2, *grid.shape)
+        else:
+            transform = th.RealSHT(grid).to(self.device)
+            field_shape = (2, *grid.shape)
+        x = torch.randn(field_shape, device=self.device, dtype=torch.float64)
+        direction = torch.randn_like(x)
+
+        primal, tangent = torch.func.jvp(transform, (x,), (direction,))
+
+        self.assertTrue(compare_tensors("SHT primal", primal, transform(x), atol=1e-13, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("SHT tangent", tangent, transform(direction), atol=1e-13, rtol=0.0, verbose=verbose))
 
     @parameterized.expand(_SCIPY_CASES, skip_on_empty=True)
     def test_scipy_harmonics(self, grid, extended, nlat, vector, l, m, component, norm, csphase, verbose=False):
