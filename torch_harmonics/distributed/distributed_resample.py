@@ -231,8 +231,10 @@ class DistributedResampleS2(nn.Module):
         # does), but here it would leave a phi-dependent -- i.e. multivalued -- value
         # *at* the pole: odd m cancels, but even m reinforces.
         if self.mode == "bilinear":
-            north = [x[..., 0, :].sum(dim=-1, keepdims=True)]
-            south = [x[..., -1, :].sum(dim=-1, keepdims=True)]
+            # Keep the local and global ring sums wide until after division.
+            sum_dtype = torch.promote_types(x.dtype, torch.float32)
+            north = [x[..., 0, :].sum(dim=-1, keepdims=True, dtype=sum_dtype)]
+            south = [x[..., -1, :].sum(dim=-1, keepdims=True, dtype=sum_dtype)]
         else:
             # angle-valued field: reduce as directions (sum the unit vectors), not as
             # numbers, otherwise the ring mean of +pi and -pi comes out as 0
@@ -244,11 +246,8 @@ class DistributedResampleS2(nn.Module):
             south = [reduce_from_azimuth_region(t.contiguous()) for t in south]
 
         if self.mode == "bilinear":
-            x_count = torch.tensor([x.shape[-1]], dtype=torch.long, device=x.device, requires_grad=False)
-            if self.comm_size_azimuth > 1:
-                x_count = reduce_from_azimuth_region(x_count)
-            x_north = north[0] / x_count
-            x_south = south[0] / x_count
+            x_north = north[0] / self.nlon_in
+            x_south = south[0] / self.nlon_in
         else:
             # atan2 is scale invariant, so the 1/count normalisation cancels here
             x_north = torch.atan2(*north)

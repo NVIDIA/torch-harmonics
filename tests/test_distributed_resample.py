@@ -66,6 +66,22 @@ class TestDistributedResampling(ShardedFieldMixin, unittest.TestCase):
     def setUpClass(cls):
         setup_class_from_context(cls, _DIST_CTX)
 
+    def test_fp16_pole_expansion_preserves_constant_field(self):
+        # An odd ring length gives uneven longitude shards on two azimuth ranks.
+        grid_in = th.Fejer1Grid(8, 129)
+        grid_out = th.EquiangularGrid(9, 129)
+        self.skip_unless_decomposable(grid_in, grid_out)
+
+        resample = thd.DistributedResampleS2(grid_in, grid_out).to(self.device)
+        inp = torch.full((1, 1, *resample.shard_in.shape), 1000.0, dtype=torch.float16, device=self.device)
+        out = resample(inp)
+
+        # The mean is representable in FP16, but the global ring sum overflows.
+        expected = torch.full_like(out, 1000.0)
+        self.assertEqual(out.dtype, inp.dtype)
+        ok = compare_tensors("FP16 pole expansion", out, expected, atol=0.0, rtol=0.0)
+        self.assertTrue(reduce_success(ok, self.device), "FP16 pole expansion must preserve the constant field")
+
     @parameterized.expand(
         [[mode, nlon_out] for mode in ("bilinear", "bilinear-spherical") for nlon_out in (1, 7)],
         skip_on_empty=True,
