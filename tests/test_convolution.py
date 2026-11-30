@@ -320,6 +320,63 @@ class TestDiscreteContinuousConvolution(unittest.TestCase):
         self.assertTrue(compare_tensors("input gradient", x.grad, basis_value * quad, atol=1e-13, rtol=0.0, verbose=verbose))
         self.assertTrue(compare_tensors("weight gradient", conv.weight.grad, torch.full_like(conv.weight, basis_value), atol=1e-13, rtol=0.0, verbose=verbose))
 
+    @parameterized.expand([[transpose, optimized] for transpose in (False, True) for optimized in (False, True)])
+    def test_regular_empty_support(self, transpose, optimized, verbose=False):
+        """An empty filter contributes zero and the layer still applies its bias."""
+        grid_in = as_grid("legendre-gauss", nlat=4, nlon=16)
+        grid_out = as_grid("legendre-gauss", nlat=6, nlon=16)
+        if transpose:
+            layer = DiscreteContinuousConvTransposeS2
+            grid_in, grid_out = grid_out, grid_in
+        else:
+            layer = DiscreteContinuousConvS2
+        conv = layer(
+            grid_in,
+            grid_out,
+            1,
+            1,
+            kernel_shape=1,
+            basis_type="zernike",
+            theta_cutoff=1e-4,
+            optimized_kernel=optimized,
+        ).to(self.device)
+        with torch.no_grad():
+            conv.bias.fill_(0.25)
+
+        x = torch.ones((1, 1, *grid_in.shape), device=self.device, requires_grad=True)
+        y = conv(x)
+        y.sum().backward()
+
+        self.assertTrue(compare_tensors("bias-only output", y, torch.full_like(y, 0.25), atol=0.0, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("input gradient", x.grad, torch.zeros_like(x), atol=0.0, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("weight gradient", conv.weight.grad, torch.zeros_like(conv.weight), atol=0.0, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("bias gradient", conv.bias.grad, torch.full_like(conv.bias, grid_out.npoints), atol=0.0, rtol=0.0, verbose=verbose))
+
+    def test_regular_narrow_grid_reference(self, verbose=False):
+        """A single normalized tap at each node is the identity on a tall grid."""
+        grid = as_grid("legendre-gauss", nlat=10, nlon=4)
+        conv = DiscreteContinuousConvS2(
+            grid,
+            grid,
+            1,
+            1,
+            kernel_shape=1,
+            basis_type="zernike",
+            theta_cutoff=0.01,
+            optimized_kernel=False,
+            bias=False,
+        ).to(self.device)
+        with torch.no_grad():
+            conv.weight.fill_(1.0)
+
+        x = torch.arange(grid.npoints, dtype=torch.float32, device=self.device).reshape(1, 1, *grid.shape).requires_grad_()
+        y = conv(x)
+        y.sum().backward()
+
+        self.assertTrue(compare_tensors("identity output", y, x, atol=0.0, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("identity gradient", x.grad, torch.ones_like(x), atol=0.0, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("weight gradient", conv.weight.grad, x.sum().expand_as(conv.weight), atol=0.0, rtol=0.0, verbose=verbose))
+
     @parameterized.expand(
         [
             # harmonic
@@ -2508,6 +2565,59 @@ class TestKpackedPath(unittest.TestCase):
         out_u.backward(grad)
         out_f.backward(grad.clone())
         self.assertTrue(compare_tensors("inp grad", inp.grad, inp2.grad, atol=1e-3, rtol=1e-3))
+
+    @parameterized.expand([["kpacked"], ["fft"], ["hankel"]])
+    @unittest.skipUnless(_is_kpacked_supported(), "kpacked forward requires SM_90a, SM_100a or SM_103a")
+    def test_regular_edge_cases(self, backend, verbose=False):
+        """Empty support and narrow grids agree with the analytic operator on each CUDA plan."""
+        if backend == "fft" and not fft_scatter_available(self.device):
+            self.skipTest("FFT scatter unavailable on this CUDA device")
+        if backend == "hankel" and not hankel_forward_available(self.device):
+            self.skipTest("Hankel forward unavailable on this CUDA device")
+
+        env = {
+            disco_backends.ENABLE_KPACKED_KERNEL: "1",
+            disco_backends.ENABLE_FFT_KERNEL: str(int(backend == "fft")),
+            disco_backends.ENABLE_HANKEL_KERNEL: str(int(backend == "hankel")),
+        }
+        narrow = as_grid("legendre-gauss", nlat=10, nlon=8)
+        grid_in = as_grid("legendre-gauss", nlat=4, nlon=16)
+        grid_out = as_grid("legendre-gauss", nlat=6, nlon=16)
+        cases = [(narrow, narrow, 0.01, 1.0), (grid_in, grid_out, 1e-4, 0.0)]
+        with mock.patch.dict(os.environ, env):
+            for gin, gout, cutoff, gain in cases:
+                with self.subTest(grid_in=gin.shape, grid_out=gout.shape):
+                    conv = DiscreteContinuousConvS2(
+                        gin,
+                        gout,
+                        1,
+                        1,
+                        kernel_shape=1,
+                        basis_type="zernike",
+                        theta_cutoff=cutoff,
+                        bias=False,
+                    ).to(self.device)
+                    if backend == "fft":
+                        self.assertIsInstance(conv.backend, RegularFftBackend)
+                    else:
+                        self.assertIsInstance(conv.backend, RegularKpackedBackend)
+                    self.assertEqual(conv.backend.plan.hankel_forward, backend == "hankel")
+                    with torch.no_grad():
+                        conv.weight.fill_(1.0)
+
+                    x = (torch.arange(gin.npoints, dtype=torch.float32, device=self.device) / 16).reshape(1, 1, *gin.shape).requires_grad_()
+                    with maybe_autocast(self.device.type, torch.float16):
+                        y = conv(x)
+                    y.sum().backward()
+
+                    if gain:
+                        expected = x.to(y.dtype)
+                    else:
+                        expected = torch.zeros_like(y)
+                    weight_grad = (gain * x.sum()).expand_as(conv.weight)
+                    self.assertTrue(compare_tensors("output", y, expected, atol=0.0, rtol=0.0, verbose=verbose))
+                    self.assertTrue(compare_tensors("input gradient", x.grad, torch.full_like(x, gain), atol=1e-3, rtol=0.0, verbose=verbose))
+                    self.assertTrue(compare_tensors("weight gradient", conv.weight.grad, weight_grad, atol=1e-3, rtol=0.0, verbose=verbose))
 
     @unittest.skipUnless(_is_kpacked_supported(), "kpacked forward requires SM_90a, SM_100a or SM_103a")
     def test_kpacked_opcheck(self):
