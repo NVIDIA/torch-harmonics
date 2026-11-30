@@ -123,6 +123,51 @@ class TestSpectralConvS2(unittest.TestCase):
             )
         )
 
+    def test_rotation_between_degree_one_orders(self, verbose=False):
+        """A rotation from the polar axis to the equator leaves the degree-one gain unchanged."""
+        set_seed(333)
+        grid = as_grid("legendre-gauss", nlat=8, nlon=16)
+        conv = SpectralConvS2(grid, grid, 1, 1, lmax=2).to(self.device)
+
+        theta = grid.colats[:, None]
+        phi = grid.lons()[None, :]
+        z = theta.cos().expand(grid.shape)
+        x = theta.sin() * phi.cos()
+        field = torch.stack((z, x)).unsqueeze(1).to(device=self.device, dtype=torch.float32)
+
+        with torch.no_grad():
+            actual = conv(field)
+            expected = conv.weight[0, 0, 0, 1].real * field
+
+        self.assertTrue(compare_tensors("rotation of degree one", actual, expected, atol=0.0, rtol=0.0, ulps=_CONTRACTION_ULPS, verbose=verbose))
+        self.assertEqual(conv.weight.dtype, torch.float32)
+
+    def test_autocast_preserves_spectral_contraction(self):
+        set_seed(333)
+        grid = as_grid("legendre-gauss", nlat=8, nlon=16)
+        conv = SpectralConvS2(grid, grid, 2, 2, bias=True).to(self.device)
+        dtype = torch.float16 if self.device.type == "cuda" else torch.bfloat16
+        field = torch.randn(1, 2, *grid.shape, device=self.device, dtype=dtype)
+
+        with torch.no_grad():
+            expected = conv(field)
+            with torch.amp.autocast(device_type=self.device.type, dtype=dtype):
+                actual = conv(field)
+
+        self.assertEqual(actual.dtype, dtype)
+        self.assertTrue(compare_tensors("spectral convolution with autocast", actual, expected, atol=0.0, rtol=0.0))
+
+    def test_rejects_complex_spectral_weight_checkpoint(self):
+        grid = as_grid("legendre-gauss", nlat=8, nlon=16)
+        conv = SpectralConvS2(grid, grid, 2, 2).to(self.device)
+        state = conv.state_dict()
+        state["weight"] = torch.full_like(state["weight"], 1.0 + 1.0j, dtype=torch.complex64)
+
+        for assign in (False, True):
+            with self.subTest(assign=assign):
+                with self.assertRaisesRegex(RuntimeError, "complex spectral weights"):
+                    conv.load_state_dict(state, assign=assign)
+
     # -----------------------------------------------------------------------
     # HEALPix: quarter-turn equivariance
     #

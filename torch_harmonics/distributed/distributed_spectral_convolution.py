@@ -39,6 +39,7 @@ from torch_harmonics._field_contract import check_field
 from torch_harmonics.grid import GridS2, _rejects_legacy_signature
 from torch_harmonics.radial import split_radial_pair
 from torch_harmonics.sht import _require_sht_grid
+from torch_harmonics.spectral_convolution import _reject_complex_spectral_weights
 from torch_harmonics.truncation import _truncate_spectral_conv
 from torch_harmonics.utils import compile_if_supported
 
@@ -61,7 +62,7 @@ class DistributedSpectralConvS2(nn.Module):
     respectively — see their docstrings for the all-to-all transpose
     sequence.  After the forward SHT, the spectral coefficients are split so
     that degrees ``l`` are distributed across polar ranks and orders ``m``
-    across azimuth ranks.  The learnable spectral weight
+    across azimuth ranks.  The learnable real spectral weight
     ``K[groups, c_in, c_out, l]`` is stored with its ``l`` dimension sharded
     across polar ranks (each rank holds only its local ``lmax_local`` slice).
     The spectral contraction is therefore fully local — no communication is
@@ -144,7 +145,12 @@ class DistributedSpectralConvS2(nn.Module):
     ``lmax``, ``mmax`` and ``lmmax`` resolve exactly as in
     :class:`~torch_harmonics.SpectralConvS2`, so a serial and a distributed layer
     built with the same arguments share their spectral support. The layer stores
-    only this rank's local ``lmax`` slice of the spectral weights.
+    only this rank's local ``lmax`` slice of the spectral weights. Truncation that
+    retains only some orders of a degree can break full rotation equivariance.
+    A learned spectral bias with nonzero degrees can also break it.
+
+    .. versionchanged:: 1.0.0
+        The spectral weights are real. Loading earlier complex spectral weights raises an error.
     """
 
     @_rejects_legacy_signature(
@@ -203,13 +209,9 @@ class DistributedSpectralConvS2(nn.Module):
         # weight shape
         weight_shape = [num_groups, in_channels // num_groups, out_channels // num_groups, self.lmax_local]
 
-        # Compute scaling factor for correct initialization
-        scale = math.sqrt(1.0 / (in_channels // num_groups)) * torch.ones(self.lmax_local, dtype=torch.complex64)
-        # seemingly the first weight is not really complex, so we need to account for that.
-        # That is degree 0, which only the first polar rank holds
-        if self.comm_rank_polar == 0:
-            scale[0] *= math.sqrt(2.0)
-        self.weight = nn.Parameter(scale * torch.randn(*weight_shape, dtype=torch.complex64))
+        scale = math.sqrt(1.0 / (in_channels // num_groups))
+        self.weight = nn.Parameter(scale * torch.randn(*weight_shape, dtype=torch.float32))
+        self.register_load_state_dict_pre_hook(_reject_complex_spectral_weights)
 
         if bias:
             self.spectral_bias = nn.Parameter(torch.zeros(1, self.in_channels, self.lmax_local, self.mmax_local, dtype=torch.complex64))
@@ -221,9 +223,8 @@ class DistributedSpectralConvS2(nn.Module):
 
     @compile_if_supported
     def _contract_lwise(self, ac: torch.Tensor, bc: torch.Tensor) -> torch.Tensor:
-        # any axes between the channels and (l, m), i.e. the radial one, ride along
-        resc = torch.einsum("bgi...xy,giox->bgo...xy", ac, bc)
-        return resc
+        # Apply the same real weights to both coefficient components. A radial axis rides along.
+        return torch.einsum("bgi...xyr,giox->bgo...xyr", ac, bc)
 
     def forward(self, x):
         check_field(x, self.sht.shard, leading=(None, self.in_channels), radial=self.radial)
@@ -240,33 +241,22 @@ class DistributedSpectralConvS2(nn.Module):
 
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             x = x.to(torch.promote_types(dtype, torch.float32))
-            # the SHT result is contiguous by construction, so no .contiguous() here: a copy
-            # over a complex buffer cannot be codegen'd by inductor, as triton has no complex
-            # type and the kernel signature then fails with KeyError: 'complex64'
-            x = self.sht(x)
+            x = torch.view_as_real(self.sht(x))
 
-        # store the shapes; the radial axis of a product field rides along, see SpectralConvS2.forward
+        # The radial axis on a product grid rides along with the spectral axes.
         B, C = x.shape[:2]
         rest = x.shape[2:]
 
-        # deal with bias. `integral` is computed from the real-valued input above, so it is a
-        # real tensor and broadcasts over the re/im axis: applying the bias on the real view is
-        # exact and keeps this pointwise op off the complex dtype (see above).
         if hasattr(self, "spectral_bias"):
             bias = torch.view_as_real(self.spectral_bias)
             if self.radial is not None:
                 bias = bias.unsqueeze(2)
-            bias = integral.reshape(*integral.shape, 1, 1, 1) * bias
-            x = torch.view_as_complex(torch.view_as_real(x) + bias)
+            x = x + integral.reshape(*integral.shape, 1, 1, 1) * bias
 
-        # perform contraction
         x = x.reshape(B, self.num_groups, C // self.num_groups, *rest)
-        xp = self._contract_lwise(x, self.weight.to(x.dtype))
-        # merge the group axes on the real view: the einsum output can be non-contiguous, in
-        # which case this reshape copies, and that copy must not be over a complex buffer
-        x = torch.view_as_complex(torch.view_as_real(xp).reshape(B, self.out_channels, *rest, 2).contiguous())
-
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            x = self._contract_lwise(x, self.weight.to(x.dtype))
+            x = torch.view_as_complex(x.reshape(B, self.out_channels, *rest).contiguous())
             x = self.isht(x)
 
         # convert datatype
