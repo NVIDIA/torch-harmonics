@@ -39,7 +39,7 @@ from testutils import compare_tensors, set_seed
 
 from torch_harmonics import HealpixGrid, ResampleS2, as_grid
 from torch_harmonics.quadrature import precompute_latitudes, precompute_longitudes
-from torch_harmonics.resample import _ring_taps
+from torch_harmonics.resample import _ring_taps, _slerp_shortest_arc
 
 _devices = [(torch.device("cpu"),)]
 if torch.cuda.is_available():
@@ -228,6 +228,30 @@ class TestResampleS2(unittest.TestCase):
         actual = resample(data)
 
         self.assertTrue(compare_tensors("multi-longitude field", actual, expected, atol=1e-6, rtol=1e-5, verbose=verbose))
+
+    def test_spherical_preserves_small_phase_differences(self, verbose=False):
+        """Positive and negative sub-ULP differences at pi survive interpolation."""
+        grid_in = as_grid("equiangular", nlat=8, nlon=16)
+        grid_out = as_grid("equiangular", nlat=8, nlon=32)
+        resample = ResampleS2(grid_in, grid_out, mode="bilinear-spherical").to(self.device)
+
+        delta = 1e-7
+        longitudes = torch.tensor([0.0, delta, 0.0, -delta], dtype=torch.float32, device=self.device).repeat(4)
+        x = longitudes.expand(1, 1, *grid_in.shape).contiguous().requires_grad_()
+        expected = torch.tensor([0.0, delta / 2, delta, delta / 2, 0.0, -delta / 2, -delta, -delta / 2], dtype=x.dtype, device=self.device)
+        expected = expected.repeat(4).expand(1, 1, *grid_out.shape)
+        y = resample(x)
+        y.sum().backward()
+
+        self.assertTrue(compare_tensors("small phases", y, expected, atol=1e-13, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("input gradient", x.grad, torch.full_like(x, 2.0), atol=1e-6, rtol=0.0, verbose=verbose))
+
+    def test_spherical_wraps_multiple_turns_and_antipodes(self, verbose=False):
+        """Both antipodal ties take the negative arc, even after whole turns."""
+        end = torch.tensor([math.pi, -math.pi, 3 * math.pi, -3 * math.pi, 4 * math.pi + 0.25, -4 * math.pi - 0.25], dtype=torch.float64, device=self.device)
+        expected = torch.tensor([-math.pi / 2] * 4 + [0.125, -0.125], dtype=end.dtype, device=self.device)
+        midpoint = _slerp_shortest_arc(torch.zeros_like(end), end, torch.full_like(end, 0.5))
+        self.assertTrue(compare_tensors("wrapped midpoints", midpoint, expected, atol=1e-14, rtol=0.0, verbose=verbose))
 
     # The pre-existing coverage of "bilinear-spherical" only used constant fields. For a
     # constant field every neighbouring difference is zero, so the shortest-arc branch was

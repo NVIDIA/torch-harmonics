@@ -66,6 +66,26 @@ class TestDistributedResampling(ShardedFieldMixin, unittest.TestCase):
     def setUpClass(cls):
         setup_class_from_context(cls, _DIST_CTX)
 
+    def test_spherical_preserves_small_phase_differences(self, verbose=False):
+        """Splitting the field across ranks preserves small angular increments."""
+        grid_in = th.as_grid("equiangular", nlat=8, nlon=16)
+        grid_out = th.as_grid("equiangular", nlat=8, nlon=32)
+        resample = thd.DistributedResampleS2(grid_in, grid_out, mode="bilinear-spherical").to(self.device)
+
+        delta = 1e-7
+        longitudes = torch.tensor([0.0, delta, 0.0, -delta], dtype=torch.float32, device=self.device).repeat(4)
+        x = self.split_field(longitudes.expand(1, 1, *grid_in.shape), resample.shard_in).contiguous().requires_grad_()
+        expected = torch.tensor([0.0, delta / 2, delta, delta / 2, 0.0, -delta / 2, -delta, -delta / 2], dtype=x.dtype, device=self.device)
+        expected = self.split_field(expected.repeat(4).expand(1, 1, *grid_out.shape), resample.shard_out)
+        y = resample(x)
+        y.sum().backward()
+
+        verbose = verbose and self.world_rank == 0
+        ok = compare_tensors("small phases", y, expected, atol=1e-13, rtol=0.0, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "small phases")
+        ok = compare_tensors("input gradient", x.grad, torch.full_like(x, 2.0), atol=1e-6, rtol=0.0, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "input gradient")
+
     def test_fp16_pole_expansion_preserves_constant_field(self):
         # An odd ring length gives uneven longitude shards on two azimuth ranks.
         grid_in = th.Fejer1Grid(8, 129)
