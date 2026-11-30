@@ -391,7 +391,7 @@ class TestSphericalHarmonicTransform(unittest.TestCase):
         expected = inverse_cls(fine, lmax=5, mmax=5).to(self.device)(coeffs)[..., ::2]
         with self.subTest(direction="synthesis"):
             actual = inverse_cls(coarse, lmax=5, mmax=5).to(self.device)(coeffs)
-            torch.testing.assert_close(actual, expected, atol=1e-13, rtol=1e-13)
+            self.assertTrue(compare_tensors("Nyquist synthesis", actual, expected, atol=1e-13, rtol=1e-13))
 
         with self.subTest(direction="analysis"):
             analysis_cls = th.RealVectorSHT if vector else th.RealSHT
@@ -403,7 +403,7 @@ class TestSphericalHarmonicTransform(unittest.TestCase):
                 fine_field = expected[..., :1] * cosine
                 expected_coeffs = analysis_cls(fine, lmax=5, mmax=5).to(self.device)(fine_field)
             actual = analysis_cls(coarse, lmax=5, mmax=5).to(self.device)(expected.contiguous())
-            torch.testing.assert_close(actual, expected_coeffs, atol=1e-13, rtol=1e-13)
+            self.assertTrue(compare_tensors("Nyquist analysis", actual, expected_coeffs, atol=1e-13, rtol=1e-13))
 
     @parameterized.expand([[shape, vector] for shape in _TRUNCATION_SHAPES for vector in (False, True)], skip_on_empty=True)
     def test_truncation_is_a_mask(self, shape, vector, verbose=False):
