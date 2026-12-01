@@ -31,7 +31,7 @@
 
 
 """
-Smoke tests for the example models and solvers in :mod:`torch_harmonics.examples`.
+Tests for the example models and solvers in :mod:`torch_harmonics.examples`.
 
 They pin the descriptor interface -- every model takes the grid of its data and the
 grid(s) it works on internally, rather than a shape, a grid name and a scale factor --
@@ -55,7 +55,7 @@ from torch_harmonics.examples.models import (
     SphericalTransformer,
     SphericalUNet,
 )
-from torch_harmonics.examples.models._layers import InverseRealFFT2, RealFFT2
+from torch_harmonics.examples.models._layers import InverseRealFFT2, LayerScale, RealFFT2
 
 _GRID = as_grid("equiangular", nlat=17, nlon=32)
 _LATENT = as_grid("legendre-gauss", nlat=9, nlon=16)
@@ -110,6 +110,37 @@ class TestExampleModels(unittest.TestCase):
         with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
             model(torch.randn(1, 2, *_GRID.shape))
         self.assertEqual(dtypes, [torch.float32] * 3)
+
+    def test_layer_scale_broadcasts_per_channel_and_backpropagates(self):
+        layer = LayerScale(num_chans=3, init_value=0.25)
+        self.assertTrue(compare_tensors("initial scale", layer.weight, torch.full((3,), 0.25), atol=0.0, rtol=0.0))
+
+        weights = torch.tensor([0.5, -1.0, 2.0])
+        with torch.no_grad():
+            layer.weight.copy_(weights)
+        x = torch.arange(1.0, 25.0).reshape(2, 3, 2, 2).requires_grad_()
+        out = layer(x)
+        expected = torch.stack((0.5 * x[:, 0], -x[:, 1], 2.0 * x[:, 2]), dim=1)
+        self.assertEqual(out.shape, x.shape)
+        self.assertTrue(compare_tensors("scaled channels", out, expected, atol=0.0, rtol=0.0))
+
+        grad_x, grad_weight = torch.autograd.grad(out.sum(), (x, layer.weight))
+        self.assertTrue(compare_tensors("input gradient", grad_x, weights[None, :, None, None].expand_as(x), atol=0.0, rtol=0.0))
+        self.assertTrue(compare_tensors("scale gradient", grad_weight, x.sum(dim=(0, 2, 3)), atol=0.0, rtol=0.0))
+
+    def test_sfno_layer_scale_preserves_the_projected_outer_skip(self):
+        torch.manual_seed(333)
+        model = SphericalFourierNeuralOperator(_GRID, _LATENT, in_chans=2, out_chans=3, embed_dim=8, num_layers=2, layer_scale=0.0)
+        block = model.blocks[0]
+        x = torch.randn(2, model.embed_dim, *_GRID.shape)
+
+        with torch.no_grad():
+            skip = block.residual_projection(x)
+            self.assertTrue(compare_tensors("zero scale", block(x), skip, atol=0.0, rtol=0.0))
+
+            block.layer_scale.weight.fill_(0.25)
+            branch = block.mlp(block.global_conv(x))
+            self.assertTrue(compare_tensors("scaled branch plus skip", block(x), skip + 0.25 * branch, atol=0.0, rtol=0.0))
 
     def test_the_old_shape_and_scale_factor_arguments_are_rejected(self):
         with self.assertRaises(TypeError):
