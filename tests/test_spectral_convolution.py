@@ -156,6 +156,22 @@ class TestSpectralConvS2(unittest.TestCase):
         self.assertEqual(actual.dtype, dtype)
         self.assertTrue(compare_tensors("spectral convolution with autocast", actual, expected, atol=0.0, rtol=0.0))
 
+    @parameterized.expand([[torch.float16], [torch.bfloat16]], skip_on_empty=True)
+    def test_real_contraction_rounds_weights_under_autocast(self, dtype, verbose=False):
+        grid = as_grid("legendre-gauss", nlat=8, nlon=16)
+        conv = SpectralConvS2(grid, grid, 2, 2, lmax=1, operator_type="driscoll-healy").to(self.device)
+        with torch.no_grad():
+            # Two channels exercise a GEMM. The constant harmonics have unit
+            # coefficients and the weights round to the identity under autocast.
+            field = conv.isht(torch.ones((1, 2, 1, 1), device=self.device, dtype=torch.complex64))
+            scale = 1.0 + 0.25 * torch.finfo(dtype).eps
+            conv.weight.copy_(scale * torch.eye(2, device=self.device).reshape_as(conv.weight))
+            with maybe_autocast(self.device.type, dtype):
+                actual = conv(field)
+
+        self.assertEqual(actual.dtype, field.dtype)
+        self.assertTrue(compare_tensors("autocast weight rounding", actual, field, atol=0.0, rtol=0.0, ulps=_CONTRACTION_ULPS, verbose=verbose))
+
     def test_rejects_complex_spectral_weight_checkpoint(self):
         grid = as_grid("legendre-gauss", nlat=8, nlon=16)
         conv = SpectralConvS2(grid, grid, 2, 2, operator_type="driscoll-healy").to(self.device)
@@ -227,9 +243,15 @@ class TestSpectralConvS2(unittest.TestCase):
         expected = conv.isht(result.reshape(2, 6, conv.lmax, conv.mmax))
         expected_grads = torch.autograd.grad(expected, (x, weight, bias), ograd.to(reference_dtype))
 
-        self.assertTrue(compare_tensors("operator output", actual, expected.to(actual.dtype), atol=0.0, rtol=0.0, ulps=_CONTRACTION_ULPS, verbose=verbose))
+        # The AMP GEMM rounds its results and gradients before they are
+        # promoted back to float32 for the transforms and bias computation.
+        ulps = amp_ulps(dtype) if amp_real else _CONTRACTION_ULPS
+        eps_dtype = dtype if amp_real else None
+        ok = compare_tensors("operator output", actual, expected.to(actual.dtype), atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=eps_dtype, verbose=verbose)
+        self.assertTrue(ok, "operator output")
         for name, actual_grad, expected_grad in zip(("input gradient", "weight gradient", "bias gradient"), actual_grads, expected_grads):
-            self.assertTrue(compare_tensors(name, actual_grad, expected_grad.to(actual_grad.dtype), atol=0.0, rtol=0.0, ulps=_CONTRACTION_ULPS, verbose=verbose))
+            ok = compare_tensors(name, actual_grad, expected_grad.to(actual_grad.dtype), atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=eps_dtype, verbose=verbose)
+            self.assertTrue(ok, name)
 
     # -----------------------------------------------------------------------
     # HEALPix: quarter-turn equivariance
