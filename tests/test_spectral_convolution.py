@@ -41,7 +41,7 @@ import torch
 from parameterized import parameterized, parameterized_class
 from testutils import amp_ulps, compare_tensors, maybe_autocast, requires_torch_compile, set_seed
 
-from torch_harmonics import HealpixGrid, as_grid
+from torch_harmonics import HealpixGrid, as_grid, spectral_convolution
 from torch_harmonics.spectral_convolution import SpectralConvS2
 from torch_harmonics.utils import compile_if_supported, torch_compile_supported
 
@@ -157,20 +157,35 @@ class TestSpectralConvS2(unittest.TestCase):
         self.assertTrue(compare_tensors("spectral convolution with autocast", actual, expected, atol=0.0, rtol=0.0))
 
     @parameterized.expand([[torch.float16], [torch.bfloat16]], skip_on_empty=True)
-    def test_real_contraction_rounds_weights_under_autocast(self, dtype, verbose=False):
+    def test_spectral_autocast_boundaries(self, dtype):
         grid = as_grid("legendre-gauss", nlat=8, nlon=16)
-        conv = SpectralConvS2(grid, grid, 2, 2, lmax=1, operator_type="driscoll-healy").to(self.device)
-        with torch.no_grad():
-            # Two channels exercise a GEMM. The constant harmonics have unit
-            # coefficients and the weights round to the identity under autocast.
-            field = conv.isht(torch.ones((1, 2, 1, 1), device=self.device, dtype=torch.complex64))
-            scale = 1.0 + 0.25 * torch.finfo(dtype).eps
-            conv.weight.copy_(scale * torch.eye(2, device=self.device).reshape_as(conv.weight))
-            with maybe_autocast(self.device.type, dtype):
-                actual = conv(field)
+        conv = SpectralConvS2(grid, grid, 2, 2, bias=True, operator_type="driscoll-healy").to(self.device)
+        field = torch.ones((1, 2, *grid.shape), device=self.device, dtype=torch.float32)
+        transform_states = []
+        contraction_states = []
+        contract = spectral_convolution._contract_spectral
 
-        self.assertEqual(actual.dtype, field.dtype)
-        self.assertTrue(compare_tensors("autocast weight rounding", actual, field, atol=0.0, rtol=0.0, ulps=_CONTRACTION_ULPS, verbose=verbose))
+        def record_transform(module, inputs):
+            transform_states.append((torch.is_autocast_enabled(self.device.type), inputs[0].dtype))
+
+        def record_contraction(*args, **kwargs):
+            contraction_states.append((torch.is_autocast_enabled(self.device.type), torch.get_autocast_dtype(self.device.type)))
+            return contract(*args, **kwargs)
+
+        # Test the autocast scope directly. The operator reference test checks
+        # output and gradients with a tolerance for the contraction dtype.
+        with (
+            conv.sht.register_forward_pre_hook(record_transform),
+            conv.isht.register_forward_pre_hook(record_transform),
+            unittest.mock.patch.object(spectral_convolution, "_contract_spectral", side_effect=record_contraction),
+            torch.no_grad(),
+            maybe_autocast(self.device.type, dtype),
+        ):
+            output = conv(field)
+
+        self.assertEqual(contraction_states, [(True, dtype)])
+        self.assertEqual(transform_states, [(False, torch.float32), (False, torch.complex64)])
+        self.assertEqual(output.dtype, field.dtype)
 
     def test_rejects_complex_spectral_weight_checkpoint(self):
         grid = as_grid("legendre-gauss", nlat=8, nlon=16)
