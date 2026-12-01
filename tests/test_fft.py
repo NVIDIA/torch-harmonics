@@ -30,10 +30,11 @@
 #
 
 import unittest
+from functools import partial
 
 import torch
 from parameterized import parameterized, parameterized_class
-from testutils import compare_tensors, requires_torch_compile
+from testutils import compare_tensors, requires_torch_compile, set_seed
 
 from torch_harmonics.fft import irfft, rfft
 
@@ -276,6 +277,29 @@ class TestFFTWrappers(unittest.TestCase):
         if nlon % 2 == 0 and nlon // 2 < nmodes:
             grad[:, nlon // 2] = grad[:, nlon // 2].real
         self.assertTrue(compare_tensors("irfft conj grad", xc.grad, grad, atol=0.0, rtol=0.0, ulps=_FFT_ULPS))
+
+    @parameterized.expand(
+        [
+            # nlon, nmodes, dim, norm
+            [16, None, -1, "backward"],
+            [16, 6, -1, "forward"],
+            [15, 12, 0, "ortho"],
+        ],
+        skip_on_empty=True,
+    )
+    def test_rfft_jvp(self, nlon, nmodes, dim, norm, verbose=False):
+        """The tangent of a linear FFT is the FFT of the input direction."""
+        set_seed(333)
+        shape = [3, 4]
+        shape[dim] = nlon
+        x = torch.randn(shape, device=self.device, dtype=torch.float64)
+        direction = torch.randn_like(x)
+        transform = partial(rfft, nmodes=nmodes, dim=dim, norm=norm)
+
+        primal, tangent = torch.func.jvp(transform, (x,), (direction,))
+
+        self.assertTrue(compare_tensors("FFT primal", primal, transform(x), atol=0.0, rtol=0.0, ulps=_FFT_ULPS, verbose=verbose))
+        self.assertTrue(compare_tensors("FFT tangent", tangent, transform(direction), atol=0.0, rtol=0.0, ulps=_FFT_ULPS, verbose=verbose))
 
     def test_torch_func(self):
         """torch.func.grad and vmap through rfft agree with autograd."""

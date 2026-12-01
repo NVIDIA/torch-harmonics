@@ -30,7 +30,6 @@
 #
 
 import abc
-import functools
 import math
 import warnings
 from typing import Optional, Tuple, Union
@@ -55,26 +54,6 @@ except ImportError:
 
 def _circle_dist(x1: torch.Tensor, x2: torch.Tensor):
     return torch.minimum(torch.abs(x1 - x2), torch.abs(2 * math.pi - torch.abs(x1 - x2)))
-
-
-# 170! is the largest factorial in float64; the last entry stands for everything out of range
-_FACTORIALS = torch.tensor([float(math.factorial(n)) for n in range(171)] + [math.inf], dtype=torch.float64, device="cpu")
-
-
-@functools.lru_cache(maxsize=None)
-def _factorial_table(device: torch.device, dtype: torch.dtype):
-    # one copy per device and dtype: the table is read-only and the sum below asks for it often
-    return _FACTORIALS.to(device=device, dtype=dtype)
-
-
-def _factorial(x: torch.Tensor, dtype: torch.dtype):
-    # a table rather than exp(lgamma(x + 1)): lgamma promotes an integer tensor to float32, and
-    # even in float64 its rounding errors are amplified by the alternating Zernike sum.
-    # The arithmetic is at least float32: float16 overflows at 9!, which would turn 9! / 9! into inf / inf.
-    # Negative arguments are +inf, as they are for the gamma function
-    table = _factorial_table(x.device, torch.promote_types(dtype, torch.float32))
-    index = torch.where(x < 0, table.numel() - 1, x).clamp(max=table.numel() - 1)
-    return table[index]
 
 
 class FilterBasis(metaclass=abc.ABCMeta):
@@ -480,33 +459,39 @@ class ZernikeFilterBasis(FilterBasis):
         return mask
 
     def zernikeradial(self, r: torch.Tensor, n: torch.Tensor, m: torch.Tensor):
-
-        out = torch.zeros_like(r)
+        """Evaluate the radial polynomials for nonnegative orders on the unit disk."""
         if r.numel() == 0:
-            return out
+            return torch.zeros_like(r)
 
-        # R_n^m depends on the (n, m) pair only, and a basis has just kernel_size of them. So the
-        # coefficients are computed once per distinct pair and gathered per point; computing the
-        # factorials for every point made them the bulk of the DISCO filter setup
-        # n and m may be a single pair for all of r, so broadcast them to its shape first
-        n, m = n.expand(r.shape), m.expand(r.shape)
-        stride = int(m.max().item()) + 1
-        pairs, inverse = torch.unique((n * stride + m).reshape(-1), return_inverse=True)
-        pair_n, pair_m = pairs // stride, pairs % stride
-        bound = (pair_n - pair_m) // 2 + 1
-        inverse = inverse.reshape(r.shape)
+        dtype = r.dtype
+        r = r.to(torch.promote_types(dtype, torch.float32))
+        m = m.expand(r.shape)
+        offsets = n.expand(r.shape) - m
+        steps = offsets // 2
 
-        for k in range(int(bound.max().item())):
+        # R_{m+2k}^m(r) = r^m P_k^(0,m)(2r^2 - 1). Carry the factor r^m through
+        # the recurrence so the intermediate values stay in the radial polynomial's scale.
+        one_minus_r2 = (1.0 - r) * (1.0 + r)
+        previous = r**m
+        current = previous * (1.0 - (m + 2) * one_minus_r2)
+        out = torch.where(steps == 0, previous, current)
 
-            coefficient = (
-                (-1) ** k
-                * _factorial(pair_n - k, r.dtype)
-                / (math.factorial(k) * _factorial((pair_n + pair_m) // 2 - k, r.dtype) * _factorial((pair_n - pair_m) // 2 - k, r.dtype))
-            )
-            inc = coefficient[inverse] * r ** (n - 2 * k)
-            out += torch.where((k < bound)[inverse], inc, 0.0)
+        # The Jacobi coefficients depend on k and m only, so compute them once
+        # per order. See https://dlmf.nist.gov/18.9.E2 with alpha=0 and beta=m.
+        orders, inverse = torch.unique(m, return_inverse=True)
+        orders = orders.to(r.dtype)
+        for k in range(1, int(steps.max().item())):
+            t = 2 * k + orders
+            denom = (k + 1) * (k + orders + 1)
+            twice_a = (t + 1) * (t + 2) / denom
+            c = k * (k + orders) * (t + 2) / (denom * t)
 
-        return out
+            # At r=1 the recurrence preserves R=1 exactly since A+B=1+C.
+            next_radial = current + c[inverse] * (current - previous) - twice_a[inverse] * one_minus_r2 * current
+            out = torch.where(steps == k + 1, next_radial, out)
+            previous, current = current, next_radial
+
+        return torch.where((offsets >= 0) & (offsets % 2 == 0), out, 0.0).to(dtype)
 
     def zernikepoly(self, r: torch.Tensor, phi: torch.Tensor, n: torch.Tensor, l: torch.Tensor):
 

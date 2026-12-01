@@ -35,6 +35,7 @@ from fractions import Fraction
 
 import torch
 from parameterized import parameterized
+from testutils import compare_tensors
 
 from torch_harmonics.filter_basis import (
     FourierBesselFilterBasis,
@@ -268,8 +269,8 @@ class TestFilterBasis(unittest.TestCase):
     # ------------------------------------------------------------------
     # Zernike: R_n^m(1) = 1 for all (n, m)
     # ------------------------------------------------------------------
-    @parameterized.expand([[n, m] for n in (6, 8, 12, 16, 20) for m in range(n % 2, n + 1, 2)], skip_on_empty=True)
-    def test_zernike_radial_matches_closed_form(self, n, m, tol=1e-10):
+    @parameterized.expand([[n, m] for n in (0, 1, 3, 5, 6, 8, 12, 16, 20) for m in range(n % 2, n + 1, 2)], skip_on_empty=True)
+    def test_zernike_radial_matches_closed_form(self, n, m, tol=1e-10, verbose=False):
         """R_n^m against the closed-form sum evaluated in rational arithmetic."""
         basis = get_filter_basis(kernel_shape=(n + 1,), basis_type="zernike")
         nodes = [Fraction(i, 16) for i in range(17)]
@@ -279,7 +280,28 @@ class TestFilterBasis(unittest.TestCase):
 
         actual = basis.zernikeradial(r, degree, order)
 
-        self.assertLess((actual - torch.tensor(expected, dtype=torch.float64)).abs().max().item(), tol)
+        expected = torch.tensor(expected, dtype=torch.float64)
+        self.assertTrue(compare_tensors("radial polynomial", actual, expected, atol=tol, rtol=0.0, verbose=verbose))
+
+    @parameterized.expand(
+        [
+            [torch.float32, [(24, 0), (31, 5)], 8e-6],
+            [torch.float64, [(40, 0)], 1e-12],
+            [torch.float64, [(42, 0), (60, 4), (61, 61)], 1e-12],
+        ],
+        skip_on_empty=True,
+    )
+    def test_zernike_radial_high_order_matches_closed_form(self, dtype, pairs, atol, verbose=False):
+        """Use exact factorials to check cancellation near the rim and degrees beyond the old overflow."""
+        basis = get_filter_basis(kernel_shape=max(n for n, _ in pairs) + 1, basis_type="zernike")
+        nodes = [Fraction(0), Fraction(1, 2), Fraction(15, 16), Fraction(255, 256), Fraction(1)]
+        r = torch.tensor([float(node) for node in nodes], dtype=dtype).expand(len(pairs), -1)
+        degree, order = torch.tensor(pairs).T.unsqueeze(-1)
+        expected = torch.tensor([[float(_zernike_radial_exact(n, m, node)) for node in nodes] for n, m in pairs], dtype=dtype)
+
+        actual = basis.zernikeradial(r, degree, order)
+
+        self.assertTrue(compare_tensors("high-order radial polynomial", actual, expected, atol=atol, rtol=0.0, verbose=verbose))
 
     def test_zernike_radial_broadcasts_degree_and_order(self, n=6, m=2, tol=1e-10):
         """One (n, m) pair at several radii, as one-element or zero-dimensional tensors."""
@@ -315,7 +337,7 @@ class TestFilterBasis(unittest.TestCase):
 
     @parameterized.expand([[torch.float16], [torch.bfloat16]])
     def test_zernike_radial_in_low_precision(self, dtype, tol=5e-2):
-        """The factorials stay at least float32: 9! overflows float16, and 9! / 9! must not become inf / inf."""
+        """Check that the radial polynomials remain finite and accurate for low-precision inputs."""
         basis = get_filter_basis(kernel_shape=(11,), basis_type="zernike")
         for n, m in [(9, 9), (9, 1), (10, 2), (10, 0)]:
             for node in (Fraction(1, 2), Fraction(1)):

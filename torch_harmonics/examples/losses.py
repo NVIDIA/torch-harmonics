@@ -38,6 +38,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from torch_harmonics.grid import PointSetS2, RegularGridS2, _rejects_legacy_signature, require_point_set, require_regular_grid
+from torch_harmonics.utils import recast_buffers_for
 
 
 def get_quadrature_weights(grid: PointSetS2, tile: bool = False, normalized: bool = True) -> torch.Tensor:
@@ -75,7 +76,8 @@ class DiceLossS2(nn.Module):
     smooth : float, optional
         Smoothing factor, by default 0
     ignore_index : int, optional
-        Index to ignore in loss computation, by default -100
+        Index to ignore in loss computation, by default -100. Fully ignored samples
+        are skipped when averaging. A fully ignored batch gives a zero loss.
     mode : str, optional
         Aggregation mode ("micro" or "macro"), by default "micro"
     """
@@ -109,7 +111,7 @@ class DiceLossS2(nn.Module):
 
         # mask values
         if self.ignore_index is not None:
-            mask = torch.where(tar == self.ignore_index, 0, 1)
+            mask = tar != self.ignore_index
             prd = prd * mask.unsqueeze(1)
             tar = tar * mask
 
@@ -131,7 +133,10 @@ class DiceLossS2(nn.Module):
                 union = torch.mean(union, dim=1)
 
         # compute score
-        dice = (2 * intersection + self.smooth) / (union + self.smooth)
+        denominator = union + self.smooth
+        nonzero = denominator != 0
+        safe_denominator = torch.where(nonzero, denominator, 1.0)
+        dice = torch.where(nonzero, (2 * intersection + self.smooth) / safe_denominator, 1.0)
 
         # compute average over classes
         if self.mode == "macro":
@@ -140,10 +145,12 @@ class DiceLossS2(nn.Module):
             else:
                 dice = torch.mean(dice, dim=1)
 
-        # average over batch
-        dice = torch.mean(dice)
-
-        return 1 - dice
+        # average over samples with at least one valid pixel
+        loss = 1 - dice
+        if self.ignore_index is not None:
+            valid = mask.any(dim=(-2, -1))
+            return torch.sum(loss * valid) / valid.sum().clamp_min(1)
+        return torch.mean(loss)
 
 
 class CrossEntropyLossS2(nn.Module):
@@ -276,8 +283,11 @@ class SphericalLossBase(nn.Module, ABC):
     def _integrate_sphere(self, ugrid, mask=None):
         if mask is None:
             out = torch.sum(ugrid * self.quad_weights, dim=self.spatial_dims)
-        elif mask is not None:
-            out = torch.sum(mask * ugrid * self.quad_weights, dim=self.spatial_dims) / torch.sum(mask * self.quad_weights, dim=self.spatial_dims)
+        else:
+            if ugrid.ndim == len(self.spatial_dims) + 2 and mask.ndim == ugrid.ndim - 1 and mask.shape[0] == ugrid.shape[0]:
+                mask = mask.unsqueeze(1)
+            weighted_mask = mask * self.quad_weights
+            out = torch.sum(ugrid * weighted_mask, dim=self.spatial_dims) / torch.sum(weighted_mask, dim=self.spatial_dims)
         return out
 
     @abstractmethod
@@ -312,7 +322,8 @@ class SphericalLossBase(nn.Module, ABC):
         tar : torch.Tensor
             Target tensor
         mask : torch.Tensor, optional
-            Mask tensor, by default None
+            Mask tensor, by default None. A mask of shape (batch, *grid.shape)
+            applies to each channel of the corresponding sample.
 
         Returns
         -------
@@ -340,43 +351,55 @@ class L1LossS2(SphericalLossBase):
 
 class L2LossS2(SquaredL2LossS2):
     def _post_integration_hook(self, loss: torch.Tensor) -> torch.Tensor:
-        return torch.sqrt(loss)
+        nonzero = loss != 0
+        # Use a zero subgradient at an exact fit without perturbing nonzero norms.
+        safe_loss = torch.where(nonzero, loss, 1.0)
+        return torch.where(nonzero, torch.sqrt(safe_loss), 0.0)
 
 
-class W11LossS2(SphericalLossBase):
+class _AngularDerivativeLoss(SphericalLossBase):
     @_rejects_legacy_signature(
         'nlat, nlon, grid="equiangular"',
         grid=("nlat", "nlon"),
     )
     def __init__(self, grid: RegularGridS2):
-        # the loss term is a pair of 2D FFTs over (nlat, nlon), so this one needs a
-        # regular grid even though the integration in the base class does not
-        nlat, nlon = require_regular_grid(grid).shape
+        grid = require_regular_grid(grid)
         super().__init__(grid)
-        # Set up grid and domain for FFT
-        l_phi = 2 * torch.pi  # domain size
-        l_theta = torch.pi  # domain size
+        self.register_buffer("colats", grid.colats, persistent=False)
+        self.register_buffer("longitude_modes", torch.arange(grid.nlon // 2 + 1), persistent=False)
 
-        k_phi = torch.fft.fftfreq(nlon, d=l_phi / (2 * torch.pi * nlon))
-        k_theta = torch.fft.fftfreq(nlat, d=l_theta / (2 * torch.pi * nlat))
-        k_theta_mesh, k_phi_mesh = torch.meshgrid(k_theta, k_phi, indexing="ij")
-        self.register_buffer("k_phi_mesh", k_phi_mesh)
-        self.register_buffer("k_theta_mesh", k_theta_mesh)
+    def _apply(self, fn, recurse=True):
+        recast_buffers_for(self, fn)
+        return super()._apply(fn, recurse)
+
+    def _angular_derivatives(self, x):
+        with amp.autocast(device_type=x.device.type, enabled=False):
+            x = x.to(torch.promote_types(x.dtype, torch.float32))
+            # Colatitude is bounded and its nodes need not be equally spaced.
+            edge_order = 2 if self.grid.nlat > 2 else 1
+            (grad_lat,) = torch.gradient(x, spacing=(self.colats.to(x.dtype),), dim=(-2,), edge_order=edge_order)
+
+            # Longitude is periodic with period 2*pi.
+            spectrum = torch.fft.rfft(x.contiguous(), dim=-1)
+            grad_lon = torch.fft.irfft(1j * spectrum * self.longitude_modes, n=self.grid.nlon, dim=-1)
+
+        return grad_lat, grad_lon
+
+
+class W11LossS2(_AngularDerivativeLoss):
+    """Area-weighted L1 difference of the coordinate derivatives.
+
+    Colatitude derivatives are computed on the grid nodes by finite differences,
+    and longitude derivatives by a periodic FFT.
+    """
 
     def _compute_loss_term(self, prd: torch.Tensor, tar: torch.Tensor) -> torch.Tensor:
-        with amp.autocast(device_type="cuda", enabled=False):
-            prd = prd.to(torch.float32)
-            prd_prime_fft2_phi_h = torch.fft.ifft2(1j * self.k_phi_mesh * torch.fft.fft2(prd)).real
-            prd_prime_fft2_theta_h = torch.fft.ifft2(1j * self.k_theta_mesh * torch.fft.fft2(prd)).real
-
-            tar_prime_fft2_phi_h = torch.fft.ifft2(1j * self.k_phi_mesh * torch.fft.fft2(tar)).real
-            tar_prime_fft2_theta_h = torch.fft.ifft2(1j * self.k_theta_mesh * torch.fft.fft2(tar)).real
-
-        # Return the element-wise loss term
-        return torch.abs(prd_prime_fft2_phi_h - tar_prime_fft2_phi_h) + torch.abs(prd_prime_fft2_theta_h - tar_prime_fft2_theta_h)
+        dtype = torch.promote_types(torch.promote_types(prd.dtype, tar.dtype), torch.float32)
+        grad_lat, grad_lon = self._angular_derivatives(prd.to(dtype) - tar.to(dtype))
+        return grad_lat.abs() + grad_lon.abs()
 
 
-class NormalLossS2(SphericalLossBase):
+class NormalLossS2(_AngularDerivativeLoss):
     """Combined L1 and Surface Normal Consistency Loss for spherical data.
 
     This loss function combines an L1 loss term with a surface normal alignment term.
@@ -386,8 +409,9 @@ class NormalLossS2(SphericalLossBase):
     2. Normal Consistency Loss: 1 - cosine similarity between surface normals
        (equivalent to cosine distance between normal vectors)
 
-    Surface normals are computed by calculating gradients in latitude and longitude
-    directions using FFT, then constructing 3D normal vectors that are normalized.
+    The normal term compares unit normals of the graph over the angular coordinates.
+    Colatitude derivatives use finite differences on the grid nodes, and longitude
+    derivatives use a periodic FFT.
 
     Parameters
     ----------
@@ -402,67 +426,29 @@ class NormalLossS2(SphericalLossBase):
         Combined loss term
     """
 
-    @_rejects_legacy_signature(
-        'nlat, nlon, grid="equiangular"',
-        grid=("nlat", "nlon"),
-    )
-    def __init__(self, grid: RegularGridS2):
-        # the loss term is a pair of 2D FFTs over (nlat, nlon), so this one needs a
-        # regular grid even though the integration in the base class does not
-        nlat, nlon = require_regular_grid(grid).shape
-        super().__init__(grid)
-        # Set up grid and domain for FFT
-        l_phi = 2 * torch.pi  # domain size
-        l_theta = torch.pi  # domain size
-
-        k_phi = torch.fft.fftfreq(nlon, d=l_phi / (2 * torch.pi * nlon))
-        k_theta = torch.fft.fftfreq(nlat, d=l_theta / (2 * torch.pi * nlat))
-        k_theta_mesh, k_phi_mesh = torch.meshgrid(k_theta, k_phi, indexing="ij")
-        self.register_buffer("k_phi_mesh", k_phi_mesh)
-        self.register_buffer("k_theta_mesh", k_theta_mesh)
-
     def compute_gradients(self, x):
-        # Make sure x is reshaped to have a batch dimension if it's missing
-        if x.dim() == 2:
-            x = x.unsqueeze(0)  # Add batch dimension
-
-        x_prime_fft2_phi_h = torch.fft.ifft2(1j * self.k_phi_mesh * torch.fft.fft2(x)).real
-        x_prime_fft2_theta_h = torch.fft.ifft2(1j * self.k_theta_mesh * torch.fft.fft2(x)).real
-        return x_prime_fft2_theta_h, x_prime_fft2_phi_h
-
-    def compute_normals(self, x):
-        x = x.to(torch.float32)
-        # Ensure x has a batch dimension
         if x.dim() == 2:
             x = x.unsqueeze(0)
+        return self._angular_derivatives(x)
 
+    def compute_normals(self, x):
         grad_lat, grad_lon = self.compute_gradients(x)
-
-        # Create 3D normal vectors
-        ones = torch.ones_like(x)
-        normals = torch.stack([-grad_lon, -grad_lat, ones], dim=1)
-
-        # Normalize along component dimension
-        normals = F.normalize(normals, p=2, dim=1)
-        return normals
+        normals = torch.stack([-grad_lon, -grad_lat, torch.ones_like(grad_lat)], dim=1)
+        return F.normalize(normals, p=2, dim=1)
 
     def _compute_loss_term(self, prd: torch.Tensor, tar: torch.Tensor) -> torch.Tensor:
-        # Handle dimensions for both prediction and target
-        # Ensure we have at least a batch dimension
         if prd.dim() == 2:
             prd = prd.unsqueeze(0)
         if tar.dim() == 2:
             tar = tar.unsqueeze(0)
 
-        # For 4D tensors (batch, channel, height, width), remove channel if it's 1
-        if prd.dim() == 4 and prd.size(1) == 1:
-            prd = prd.squeeze(1)
-        if tar.dim() == 4 and tar.size(1) == 1:
-            tar = tar.squeeze(1)
+        # Align sample and channel axes for inputs with a missing channel dimension.
+        if prd.dim() == 4 and tar.dim() == 3:
+            tar = tar.unsqueeze(1)
+        elif prd.dim() == 3 and tar.dim() == 4:
+            prd = prd.unsqueeze(1)
 
         pred_normals = self.compute_normals(prd)
         tar_normals = self.compute_normals(tar)
-
-        # Compute cosine similarity
-        normal_loss = 1 - torch.sum(pred_normals * tar_normals, dim=1, keepdim=True)
-        return normal_loss
+        cosine = torch.sum(pred_normals * tar_normals, dim=1).clamp(-1.0, 1.0)
+        return (prd - tar).abs() + (1.0 - cosine)

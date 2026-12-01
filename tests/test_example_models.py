@@ -56,6 +56,7 @@ from torch_harmonics.examples.models import (
     SphericalUNet,
 )
 from torch_harmonics.examples.models._layers import LayerScale
+from torch_harmonics.examples.models._layers import InverseRealFFT2, RealFFT2
 
 _GRID = as_grid("equiangular", nlat=17, nlon=32)
 _LATENT = as_grid("legendre-gauss", nlat=9, nlon=16)
@@ -154,6 +155,29 @@ class TestExampleModels(unittest.TestCase):
             SphericalUNet(_GRID, _PYRAMID[:1], embed_dims=[4, 8], depths=[1, 1])
 
 
+class TestExampleFFT2(unittest.TestCase):
+
+    @parameterized.expand([[1, 3], [3, 3], [4, 3], [12, 7]])
+    def test_roundtrip_matches_truncated_native_fft(self, lmax, mmax, verbose=False):
+        nlat, nlon = 12, 12
+        generator = torch.Generator().manual_seed(333)
+        field = torch.randn((2, nlat, nlon), dtype=torch.float64, generator=generator)
+        full = torch.fft.rfft2(field, norm="ortho")
+        modes = torch.fft.fftfreq(nlat, d=1 / nlat, dtype=torch.float64)
+        retained = (modes >= -(lmax // 2)) & (modes < (lmax + 1) // 2)
+        expected_coeffs = full[..., retained, :mmax]
+        truncated = full.clone()
+        truncated[..., ~retained, :] = 0.0
+        truncated[..., mmax:] = 0.0
+        expected = torch.fft.irfft2(truncated, s=(nlat, nlon), norm="ortho")
+
+        coeffs = RealFFT2(nlat, nlon, lmax=lmax, mmax=mmax)(field)
+        self.assertEqual(coeffs.shape, expected_coeffs.shape)
+        self.assertTrue(compare_tensors("packed spectrum", coeffs, expected_coeffs, atol=1e-13, rtol=0.0, verbose=verbose))
+        actual = InverseRealFFT2(nlat, nlon, lmax=lmax, mmax=mmax)(coeffs)
+        self.assertTrue(compare_tensors("restored latitude frequencies", actual, expected, atol=1e-13, rtol=0.0, verbose=verbose))
+
+
 class TestExampleSolvers(unittest.TestCase):
 
     def test_shallow_water_solver_steps_on_its_grid(self):
@@ -168,6 +192,26 @@ class TestExampleSolvers(unittest.TestCase):
         solver = SphereSolver(grid, dt=1e-3, lmax=8, mmax=8)
         self.assertEqual(tuple(solver.lats.shape[-1:]), (16,))
 
+    @parameterized.expand([[False], [True]])
+    def test_ginzburg_landau_tendency_matches_analytic_complex_field(self, nonconstant, verbose=False):
+        grid = as_grid("legendre-gauss", nlat=8, nlon=16)
+        solver = SphereSolver(grid, dt=1e-3, radius=2.0, coeff=0.1)
+        if nonconstant:
+            # cos(colatitude) is a degree-one harmonic. Its cubic fits this grid's band.
+            field = ((1.0 + 2.0j) * grid.colats.cos()[:, None]).expand(1, *grid.shape).contiguous()
+            laplacian = -0.5 * field
+        else:
+            field = torch.ones((1, *grid.shape), dtype=torch.complex128)
+            laplacian = torch.zeros_like(field)
+        expected = field + (1.0 + 2.0j) * (0.1 * laplacian - field.abs().square() * field)
+        uspec = solver.sht(torch.stack((field.real, field.imag), dim=-3))
+        tendency = solver.dudtspec(uspec, pde="ginzburg-landau")
+        real, imag = solver.isht(tendency).unbind(dim=-3)
+
+        self.assertTrue(compare_tensors("complex tendency", torch.complex(real, imag), expected, atol=1e-12, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("complex analysis", solver.grid2spec(field), uspec, atol=1e-12, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("complex round trip", solver.spec2grid(uspec, complex_field=True), field, atol=1e-12, rtol=0.0, verbose=verbose))
+
     @parameterized.expand([["allen-cahn"], ["ginzburg-landau"]])
     def test_sphere_solver_keeps_float64_buffers_and_casts_at_use(self, pde):
         """The buffers are real float64 and cast at use, so a float32 state steps in float32 and agrees with the float64 one, rounded."""
@@ -176,7 +220,7 @@ class TestExampleSolvers(unittest.TestCase):
         self.assertFalse([name for name, b in solver.named_buffers() if b.is_complex()])
 
         torch.manual_seed(333)
-        u64 = solver.randspec()
+        u64 = solver.randspec(complex_field=pde == "ginzburg-landau")
         self.assertEqual(u64.dtype, torch.complex128)
         out64 = solver.dudtspec(u64, pde)
         out32 = solver.dudtspec(u64.to(torch.complex64), pde)
@@ -191,10 +235,11 @@ class TestExampleSolvers(unittest.TestCase):
         solver64 = SphereSolver(grid, dt=1e-3, lmax=8, mmax=8)
         solver32 = SphereSolver(grid, dt=1e-3, lmax=8, mmax=8).float()
         self.assertFalse(float64_buffers(solver32))
-        self.assertEqual(solver32.randspec().dtype, torch.complex64)
+        complex_field = pde == "ginzburg-landau"
+        self.assertEqual(solver32.randspec(complex_field=complex_field).dtype, torch.complex64)
 
         torch.manual_seed(333)
-        u64 = solver64.randspec()
+        u64 = solver64.randspec(complex_field=complex_field)
         out64 = solver64.dudtspec(u64, pde)
         out32 = solver32.dudtspec(u64.to(torch.complex64), pde)
 
