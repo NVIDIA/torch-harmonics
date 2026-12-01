@@ -34,6 +34,7 @@ import unittest
 from unittest import mock
 
 import torch
+import torch.distributed as dist
 from parameterized import parameterized
 from testutils import (
     ShardedFieldMixin,
@@ -114,20 +115,75 @@ class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
             ok = compare_tensors("spectral bias gradient", conv.spectral_bias.grad, expected_bias_grad, atol=1e-13, rtol=0.0, verbose=verbose)
             self.assertTrue(reduce_success(ok, self.device), "spectral bias gradient")
 
-    def test_weight_initialization_matches_serial(self):
-        """Real weights use the same initialization scale at every degree."""
+    @parameterized.expand([["complex-degree"], ["driscoll-healy"], ["diagonal"]], skip_on_empty=True)
+    def test_weight_initialization_matches_serial(self, operator_type, verbose=False):
+        """Each rank applies the initialization scale for its own spectral slice."""
         grid = th.as_grid("legendre-gauss", nlat=32, nlon=64)
         channels = 16
+        kwargs = {} if operator_type == "complex-degree" else {"operator_type": operator_type}
         # with ones for the random numbers the weights are the scale factors themselves
         with mock.patch("torch.randn", side_effect=lambda *args, **kwargs: torch.ones(*args, **kwargs)):
-            conv_local = th.SpectralConvS2(grid, grid, in_channels=channels, out_channels=channels)
-            conv_dist = thd.DistributedSpectralConvS2(grid, grid, in_channels=channels, out_channels=channels)
-        expected = split_tensor_dim(conv_local.weight.detach(), dim=-1, dimsize=self.grid_size_h, dimrank=self.hrank)
-        self.assertEqual(conv_dist.weight.shape, expected.shape)
-        self.assertTrue(torch.equal(conv_dist.weight.detach(), expected))
-        self.assertEqual(conv_dist.weight.dtype, torch.float32)
+            conv_local = th.SpectralConvS2(grid, grid, in_channels=channels, out_channels=channels, **kwargs)
+            conv_dist = thd.DistributedSpectralConvS2(grid, grid, in_channels=channels, out_channels=channels, **kwargs)
         expected_scale = torch.full_like(conv_dist.weight, math.sqrt(1.0 / channels))
-        self.assertTrue(compare_tensors("spectral weight initialization", conv_dist.weight, expected_scale, atol=0.0, rtol=0.0))
+        if operator_type == "diagonal":
+            expected = split_tensor_hw(conv_local.weight, hsize=self.grid_size_h, wsize=self.grid_size_w, hrank=self.hrank, wrank=self.wrank)
+            if self.wrank == 0:
+                expected_scale[..., 0] *= math.sqrt(2.0)
+        else:
+            expected = split_tensor_dim(conv_local.weight, dim=-1, dimsize=self.grid_size_h, dimrank=self.hrank)
+            if operator_type == "complex-degree" and self.hrank == 0:
+                expected_scale[..., 0] *= math.sqrt(2.0)
+        expected_dtype = torch.float32 if operator_type == "driscoll-healy" else torch.complex64
+        self.assertTrue(reduce_success(conv_dist.weight.dtype == expected_dtype, self.device), "weight dtype")
+        verbose = verbose and self.world_rank == 0
+        for name, reference in (("serial weight slice", expected), ("spectral weight initialization", expected_scale)):
+            ok = compare_tensors(name, conv_dist.weight, reference, atol=0.0, rtol=0.0, verbose=verbose)
+            self.assertTrue(reduce_success(ok, self.device), name)
+
+    @parameterized.expand([["driscoll-healy"], ["complex-degree"], ["diagonal"]], skip_on_empty=True)
+    def test_operator_type_matches_serial(self, operator_type, verbose=False):
+        set_seed(333)
+        grid = th.as_grid("legendre-gauss", nlat=12, nlon=24)
+        kwargs = dict(in_channels=4, out_channels=6, num_groups=2, lmax=9, mmax=7, lmmax=6, bias=True, operator_type=operator_type)
+        serial = th.SpectralConvS2(grid, grid, **kwargs).to(self.device)
+        parallel = thd.DistributedSpectralConvS2(grid, grid, **kwargs).to(self.device)
+        sharding = dict(hsize=self.grid_size_h, wsize=self.grid_size_w, hrank=self.hrank, wrank=self.wrank)
+        with torch.no_grad():
+            set_seed(333)
+            serial.spectral_bias.normal_(std=0.01)
+            if operator_type == "diagonal":
+                local_weight = split_tensor_hw(serial.weight, **sharding)
+            else:
+                local_weight = split_tensor_dim(serial.weight, dim=-1, dimsize=self.grid_size_h, dimrank=self.hrank)
+            parallel.weight.copy_(local_weight)
+            parallel.spectral_bias.copy_(split_tensor_hw(serial.spectral_bias, **sharding))
+
+        field = torch.randn(1, 4, *grid.shape, dtype=torch.float64, device=self.device, requires_grad=True)
+        gradient = torch.randn(1, 6, *grid.shape, dtype=torch.float64, device=self.device)
+        local_field = self.split_field(field.detach(), parallel.sht.shard).requires_grad_()
+        expected = serial(field)
+        expected.backward(gradient)
+        actual = parallel(local_field)
+        actual.backward(self.split_field(gradient, parallel.isht.shard))
+
+        weight_grad = parallel.weight.grad
+        if operator_type == "diagonal":
+            expected_weight_grad = split_tensor_hw(serial.weight.grad, **sharding)
+        else:
+            expected_weight_grad = split_tensor_dim(serial.weight.grad, dim=-1, dimsize=self.grid_size_h, dimrank=self.hrank)
+            if self.grid_size_w > 1:
+                weight_grad = weight_grad.clone()
+                dist.all_reduce(torch.view_as_real(weight_grad) if weight_grad.is_complex() else weight_grad, group=self.w_group)
+        verbose = verbose and self.world_rank == 0
+        for name, value, reference, atol in (
+            ("output", self.gather_field(actual, parallel.isht.shard), expected, 1e-12),
+            ("input gradient", self.gather_field(local_field.grad, parallel.sht.shard), field.grad, 1e-12),
+            ("weight gradient", weight_grad, expected_weight_grad, 2e-6),
+            ("bias gradient", parallel.spectral_bias.grad, split_tensor_hw(serial.spectral_bias.grad, **sharding), 2e-6),
+        ):
+            ok = compare_tensors(name, value, reference, atol=atol, rtol=0.0, verbose=verbose)
+            self.assertTrue(reduce_success(ok, self.device), name)
 
     @parameterized.expand(
         [
