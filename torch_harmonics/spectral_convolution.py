@@ -45,10 +45,57 @@ from torch_harmonics.truncation import _truncate_spectral_conv
 from torch_harmonics.utils import compile_if_supported
 
 
+def _reject_complex_spectral_weights(module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+    """Reject complex weights before PyTorch can cast or assign them to a real operator."""
+    weight = state_dict.get(prefix + "weight")
+    if isinstance(weight, torch.Tensor) and weight.is_complex():
+        raise RuntimeError(f"Cannot load {prefix}weight with complex spectral weights into a driscoll-healy operator. Load it using the matching operator_type.")
+
+
+def _init_spectral_weight(weight_shape, mmax, operator_type, *, owns_degree_zero=True, owns_order_zero=True):
+    scale = math.sqrt(1.0 / weight_shape[1])
+    if operator_type == "driscoll-healy":
+        return scale * torch.randn(*weight_shape, dtype=torch.float32)
+    elif operator_type == "complex-degree":
+        # Match the legacy initialization, including the gain of the constant mode.
+        scale = scale * torch.ones(weight_shape[-1], dtype=torch.complex64)
+        if owns_degree_zero:
+            scale[0] *= math.sqrt(2.0)
+        return scale * torch.randn(*weight_shape, dtype=torch.complex64)
+    elif operator_type == "diagonal":
+        weight = scale * torch.randn(*weight_shape, mmax, dtype=torch.complex64)
+        if owns_order_zero:
+            weight[..., 0].real.mul_(math.sqrt(2.0))
+            weight[..., 0].imag.zero_()
+        return weight
+    else:
+        raise ValueError(f"Expected operator_type to be one of 'driscoll-healy', 'complex-degree', or 'diagonal', got {operator_type!r}.")
+
+
+@compile_if_supported
+def _contract_spectral(x, weight, operator_type, *, owns_order_zero=True):
+    # These views keep casts and reshapes on real buffers for Inductor.
+    # A radial axis, when present, is carried by the ellipsis.
+    if operator_type == "driscoll-healy":
+        return torch.einsum("bgi...lmr,giol->bgo...lmr", x, weight.to(x.dtype))
+
+    weight = torch.view_as_real(weight).to(x.dtype)
+    if operator_type == "diagonal" and owns_order_zero:
+        # Zonal coefficients represent a real degree of freedom.
+        nonzonal = torch.arange(weight.shape[-2], device=weight.device) != 0
+        weight = torch.stack((weight[..., 0], weight[..., 1] * nonzonal), dim=-1)
+    weight = torch.view_as_complex(weight)
+    x = torch.view_as_complex(x)
+    if operator_type == "diagonal":
+        x = torch.einsum("bgi...lm,giolm->bgo...lm", x, weight)
+    else:
+        x = torch.einsum("bgi...lm,giol->bgo...lm", x, weight)
+    return torch.view_as_real(x)
+
+
 class SpectralConvS2(nn.Module):
     r"""
-    Spectral convolution layer on :math:`S^2` implemented via real SHT
-    (Driscoll--Healy formulation, see https://api.semanticscholar.org/CorpusID:122817218).
+    Spectral convolution layer on :math:`S^2` implemented via real SHT.
 
     Given a multi-channel input signal :math:`u^{c_i}(\theta, \lambda)` on the
     sphere, the layer computes the output channels :math:`v^{c_o}(\theta, \lambda)`
@@ -61,15 +108,13 @@ class SpectralConvS2(nn.Module):
 
         \hat{u}_l^{m,\,c_i} = \text{SHT}\!\left[\, u^{c_i}(\theta, \lambda) \,\right]
 
-    2. **Spectral contraction** -- mix channels with learnable weights
-       :math:`K_l^{c_o,\,c_i}` that are diagonal in :math:`(l, m)` (i.e.\ the
-       same weight is applied to every order :math:`m` at a given degree
-       :math:`l`):
+    2. **Spectral contraction** -- mix channels independently at each mode
+       :math:`(l, m)` with learnable weights:
 
     .. math::
 
         \hat{v}_l^{m,\,c_o}
-            = \sum_{c_i} K_l^{c_o,\,c_i}\; \hat{u}_l^{m,\,c_i}
+            = \sum_{c_i} K_{lm}^{c_o,\,c_i}\; \hat{u}_l^{m,\,c_i}
 
     3. **Inverse SHT** (cf. :class:`~torch_harmonics.InverseRealSHT`) --
        transform back to the spatial domain:
@@ -79,11 +124,12 @@ class SpectralConvS2(nn.Module):
         v^{c_o}(\theta, \lambda)
             = \text{ISHT}\!\left[\, \hat{v}_l^{m,\,c_o} \,\right]
 
-    Because the spectral weights depend only on degree :math:`l` and not on order
-    :math:`m`, this corresponds to an **isotropic** (azimuthally symmetric)
-    convolution kernel on the sphere.  When ``num_groups > 1``, the channel
-    contraction is performed independently within each group (grouped
-    convolution).
+    Only ``"driscoll-healy"`` guarantees full :math:`SO(3)` equivariance for
+    arbitrary learned weights when the truncation retains complete degrees and
+    spectral bias is disabled. With bias disabled, the complex modes commute
+    with rotations about the polar axis in harmonic space and generally break
+    equivariance under rotations that tilt the axis. When ``num_groups > 1``,
+    the channel contraction is performed independently within each group.
 
     **Spectral bias.**
     When ``bias=True``, a learnable spectral bias :math:`b_l^{m,\,c_i}` is
@@ -102,7 +148,8 @@ class SpectralConvS2(nn.Module):
 
     This allows the layer to learn a spectral response that depends on the
     global mean of each input channel, effectively coupling the zero-frequency
-    content into all spectral modes.
+    content into all spectral modes. A learned bias with nonzero degrees can
+    break rotation equivariance.
 
     Parameters
     ----------
@@ -129,13 +176,18 @@ class SpectralConvS2(nn.Module):
     lmmax : int, optional
         Maximum degree-minus-order bandwidth (non-inclusive): only modes with
         ``l - m < lmmax`` are retained. ``None`` leaves it unrestricted.
+    operator_type : str, optional
+        ``"complex-degree"`` (default) uses a complex channel-mixing matrix per
+        degree and accepts existing complex checkpoints. ``"driscoll-healy"`` uses
+        a real matrix per degree. ``"diagonal"`` uses a complex matrix per mode,
+        with only its real part contributing at order zero.
 
     Examples
     --------
     >>> import torch
     >>> import torch_harmonics as th
     >>> grid = th.as_grid("equiangular", nlat=128, nlon=256)
-    >>> conv = th.SpectralConvS2(grid, grid, in_channels=16, out_channels=32)
+    >>> conv = th.SpectralConvS2(grid, grid, in_channels=16, out_channels=32, operator_type="driscoll-healy")
     >>> x = torch.randn(4, 16, 128, 256)
     >>> y = conv(x)
     >>> y.shape
@@ -145,7 +197,7 @@ class SpectralConvS2(nn.Module):
     onto a latitude-longitude grid:
 
     >>> healpix = th.HealpixGrid(nside=16)
-    >>> conv = th.SpectralConvS2(healpix, grid, in_channels=16, out_channels=32)
+    >>> conv = th.SpectralConvS2(healpix, grid, in_channels=16, out_channels=32, operator_type="driscoll-healy")
     >>> conv(torch.randn(4, 16, healpix.npoints)).shape
     torch.Size([4, 32, 128, 256])
 
@@ -153,9 +205,9 @@ class SpectralConvS2(nn.Module):
     ------
     TypeError
         If a grid is neither a regular grid nor a HEALPix grid.
-    AssertionError
+    ValueError
         If ``in_channels`` or ``out_channels`` is not divisible by
-        ``num_groups``.
+        ``num_groups``, or ``operator_type`` is unknown.
 
     Notes
     -----
@@ -165,11 +217,15 @@ class SpectralConvS2(nn.Module):
     :func:`~torch_harmonics.truncate_sht`, which also covers rectangular
     (``mmax < lmax``) and rhomboidal (``lmmax``) supports. A mode :math:`(l, m)` is
     retained when :math:`m < m_{\max}`, :math:`m \le l < l_{\max}` and
-    :math:`l - m < lm_{\max}`; every other mode is zero in the output. The weight
-    holds one entry per degree, ``lmax`` in all, and ``spectral_bias`` entries outside
-    the support have no effect. HEALPix has no exact quadrature, so on a HEALPix
-    input the analysis is approximate (about 1e-2 relative error at the default
-    band, see :class:`~torch_harmonics.RealSHT`).
+    :math:`l - m < lm_{\max}`; every other mode is zero in the output. The diagonal
+    weight stores ``(lmax, mmax)`` entries per channel pair. Weight and
+    ``spectral_bias`` entries outside the support have no effect. HEALPix has no
+    exact quadrature, so on a HEALPix input the analysis is approximate (about
+    1e-2 relative error at the default band, see :class:`~torch_harmonics.RealSHT`).
+
+    General rotations mix orders within each degree. The default triangular
+    support retains complete degrees. Explicit ``mmax`` or ``lmmax`` values can
+    retain only some orders of a degree and break full rotation equivariance.
     """
 
     @_rejects_legacy_signature(
@@ -188,6 +244,7 @@ class SpectralConvS2(nn.Module):
         lmax: Optional[int] = None,
         mmax: Optional[int] = None,
         lmmax: Optional[int] = None,
+        operator_type: str = "complex-degree",
     ):
         super().__init__()
 
@@ -204,6 +261,7 @@ class SpectralConvS2(nn.Module):
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.num_groups = num_groups
+        self.operator_type = operator_type
 
         # resolve the spectral support shared by the forward and inverse SHT
         trunc = _truncate_spectral_conv(self.grid_in, self.grid_out, lmax, mmax, lmmax)
@@ -216,11 +274,9 @@ class SpectralConvS2(nn.Module):
         # weight shape
         weight_shape = [num_groups, in_channels // num_groups, out_channels // num_groups, self.lmax]
 
-        # Compute scaling factor for correct initialization
-        scale = math.sqrt(1.0 / (in_channels // num_groups)) * torch.ones(self.lmax, dtype=torch.complex64)
-        # seemingly the first weight is not really complex, so we need to account for that
-        scale[0] *= math.sqrt(2.0)
-        self.weight = nn.Parameter(scale * torch.randn(*weight_shape, dtype=torch.complex64))
+        self.weight = nn.Parameter(_init_spectral_weight(weight_shape, self.mmax, self.operator_type))
+        if self.operator_type == "driscoll-healy":
+            self.register_load_state_dict_pre_hook(_reject_complex_spectral_weights)
 
         if bias:
             self.spectral_bias = nn.Parameter(torch.zeros(1, self.in_channels, self.lmax, self.mmax, dtype=torch.complex64))
@@ -228,19 +284,16 @@ class SpectralConvS2(nn.Module):
 
     def extra_repr(self):
         radial = "" if self.radial is None else f",\nradial={self.radial!r}"
-        return f"grid_in={self.grid_in!r},\ngrid_out={self.grid_out!r}{radial},\nin_channels={self.in_channels}, out_channels={self.out_channels}, lmax={self.lmax}, mmax={self.mmax}, lmmax={self.lmmax}, num_groups={self.num_groups}"
-
-    @compile_if_supported
-    def _contract_lwise(self, ac: torch.Tensor, bc: torch.Tensor) -> torch.Tensor:
-        # any axes between the channels and (l, m), i.e. the radial one, ride along
-        resc = torch.einsum("bgi...xy,giox->bgo...xy", ac, bc)
-        return resc
+        return f"grid_in={self.grid_in!r},\ngrid_out={self.grid_out!r}{radial},\nin_channels={self.in_channels}, out_channels={self.out_channels}, lmax={self.lmax}, mmax={self.mmax}, lmmax={self.lmmax}, num_groups={self.num_groups}, operator_type={self.operator_type!r}"
 
     def forward(self, x):
         """
         Apply the spectral convolution.
 
-        The layer computes in at least float32 precision and returns the input dtype.
+        The SHT and inverse SHT compute in at least float32 precision. Spectral
+        bias and channel mixing follow the ambient autocast settings. With real
+        weights, autocast can run the contraction in float16 or bfloat16.
+        The layer returns the input dtype.
 
         Parameters
         ----------
@@ -259,43 +312,30 @@ class SpectralConvS2(nn.Module):
         check_field(x, self.grid_in, leading=(None, self.in_channels), radial=self.radial)
 
         dtype = x.dtype
+        x = x.to(torch.promote_types(dtype, torch.float32))
+
+        # compute integral in case if bias is used
+        if hasattr(self, "spectral_bias"):
+            integral = self.quadrature(x)
 
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            x = x.to(torch.promote_types(dtype, torch.float32))
+            x = torch.view_as_real(self.sht(x))
 
-            # compute integral in case if bias is used
-            if hasattr(self, "spectral_bias"):
-                integral = self.quadrature(x)
-
-            # perform SHT. The result is contiguous by construction, so no .contiguous() here:
-            # a copy over a complex buffer cannot be codegen'd by inductor, as triton has no
-            # complex type and the kernel signature then fails with KeyError: 'complex64'.
-            x = self.sht(x)
-
-        # store the shapes. On a product grid the radial axis sits between the channels and
-        # (l, m); the SHTs, the bias and the contraction all carry it as a spectator, so a
-        # product field needs no fold into the batch here
+        # The radial axis on a product grid rides along with the spectral axes.
         B, C = x.shape[:2]
         rest = x.shape[2:]
 
-        # deal with bias. `integral` is computed from the real-valued input above, so it is a
-        # real tensor and broadcasts over the re/im axis: applying the bias on the real view is
-        # exact and keeps this pointwise op off the complex dtype (see above).
         if hasattr(self, "spectral_bias"):
             bias = torch.view_as_real(self.spectral_bias)
             if self.radial is not None:
                 bias = bias.unsqueeze(2)
-            bias = integral.reshape(*integral.shape, 1, 1, 1) * bias
-            x = torch.view_as_complex(torch.view_as_real(x) + bias)
+            x = x + integral.reshape(*integral.shape, 1, 1, 1) * bias
 
-        # perform contraction
         x = x.reshape(B, self.num_groups, C // self.num_groups, *rest)
-        xp = self._contract_lwise(x, self.weight.to(x.dtype))
-        # merge the group axes on the real view: the einsum output can be non-contiguous, in
-        # which case this reshape copies, and that copy must not be over a complex buffer
-        x = torch.view_as_complex(torch.view_as_real(xp).reshape(B, self.out_channels, *rest, 2).contiguous())
-
+        x = _contract_spectral(x, self.weight, self.operator_type)
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            x = x.to(torch.promote_types(x.dtype, torch.float32))
+            x = torch.view_as_complex(x.reshape(B, self.out_channels, *rest).contiguous())
             x = self.isht(x)
 
         # convert datatype

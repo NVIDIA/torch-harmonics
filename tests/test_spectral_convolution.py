@@ -39,15 +39,14 @@ import unittest.mock
 
 import torch
 from parameterized import parameterized, parameterized_class
-from testutils import compare_tensors, requires_torch_compile, set_seed
+from testutils import amp_ulps, compare_tensors, maybe_autocast, requires_torch_compile, set_seed
 
-from torch_harmonics import HealpixGrid, as_grid
+from torch_harmonics import HealpixGrid, as_grid, spectral_convolution
 from torch_harmonics.spectral_convolution import SpectralConvS2
 from torch_harmonics.utils import compile_if_supported, torch_compile_supported
 
-# Error budget in ULPs of the largest reference entry (see testutils.range_atol): the layer
-# contracts over channels and spectral modes in float32, and the checks below only
-# reassociate that contraction (measured: up to 2).
+# Error budget in ULPs of the largest reference entry (see testutils.range_atol).
+# The full-precision operator reference checks measured up to 3 ULPs, including gradients.
 _CONTRACTION_ULPS = 16
 
 
@@ -73,8 +72,8 @@ class TestSpectralConvS2(unittest.TestCase):
     #     is a rotation by an exact grid multiple
     #   - the forward SHT decomposes via DFT in longitude, so a shift by k
     #     introduces a phase factor exp(i*m*2π*k/nlon) on each order m
-    #   - SpectralConvS2 weights depend only on degree l, not on order m, so
-    #     the phase factor passes through the contraction unchanged
+    #   - SpectralConvS2 acts independently on each order m, so the phase
+    #     factor passes through the contraction unchanged
     #   - the inverse SHT maps the phase-shifted coefficients back to a
     #     cyclically shifted spatial field
     # -----------------------------------------------------------------------
@@ -122,6 +121,152 @@ class TestSpectralConvS2(unittest.TestCase):
                 verbose=verbose,
             )
         )
+
+    def test_rotation_between_degree_one_orders(self, verbose=False):
+        """A rotation from the polar axis to the equator leaves the degree-one gain unchanged."""
+        set_seed(333)
+        grid = as_grid("legendre-gauss", nlat=8, nlon=16)
+        conv = SpectralConvS2(grid, grid, 1, 1, lmax=2, operator_type="driscoll-healy").to(self.device)
+
+        theta = grid.colats[:, None]
+        phi = grid.lons()[None, :]
+        z = theta.cos().expand(grid.shape)
+        x = theta.sin() * phi.cos()
+        field = torch.stack((z, x)).unsqueeze(1).to(device=self.device, dtype=torch.float32)
+
+        with torch.no_grad():
+            actual = conv(field)
+            expected = conv.weight[0, 0, 0, 1].real * field
+
+        self.assertTrue(compare_tensors("rotation of degree one", actual, expected, atol=0.0, rtol=0.0, ulps=_CONTRACTION_ULPS, verbose=verbose))
+        self.assertEqual(conv.weight.dtype, torch.float32)
+
+    def test_autocast_preserves_spectral_contraction(self):
+        set_seed(333)
+        grid = as_grid("legendre-gauss", nlat=8, nlon=16)
+        conv = SpectralConvS2(grid, grid, 2, 2, bias=True).to(self.device)
+        dtype = torch.float16 if self.device.type == "cuda" else torch.bfloat16
+        field = torch.randn(1, 2, *grid.shape, device=self.device, dtype=dtype)
+
+        with torch.no_grad():
+            expected = conv(field)
+            with torch.amp.autocast(device_type=self.device.type, dtype=dtype):
+                actual = conv(field)
+
+        self.assertEqual(actual.dtype, dtype)
+        self.assertTrue(compare_tensors("spectral convolution with autocast", actual, expected, atol=0.0, rtol=0.0))
+
+    @parameterized.expand([[torch.float16], [torch.bfloat16]], skip_on_empty=True)
+    def test_spectral_autocast_boundaries(self, dtype):
+        grid = as_grid("legendre-gauss", nlat=8, nlon=16)
+        conv = SpectralConvS2(grid, grid, 2, 2, bias=True, operator_type="driscoll-healy").to(self.device)
+        field = torch.ones((1, 2, *grid.shape), device=self.device, dtype=torch.float32)
+        transform_states = []
+        contraction_states = []
+        contract = spectral_convolution._contract_spectral
+
+        def record_transform(module, inputs):
+            transform_states.append((torch.is_autocast_enabled(self.device.type), inputs[0].dtype))
+
+        def record_contraction(*args, **kwargs):
+            contraction_states.append((torch.is_autocast_enabled(self.device.type), torch.get_autocast_dtype(self.device.type)))
+            return contract(*args, **kwargs)
+
+        # Test the autocast scope directly. The operator reference test checks
+        # output and gradients with a tolerance for the contraction dtype.
+        with (
+            conv.sht.register_forward_pre_hook(record_transform),
+            conv.isht.register_forward_pre_hook(record_transform),
+            unittest.mock.patch.object(spectral_convolution, "_contract_spectral", side_effect=record_contraction),
+            torch.no_grad(),
+            maybe_autocast(self.device.type, dtype),
+        ):
+            output = conv(field)
+
+        self.assertEqual(contraction_states, [(True, dtype)])
+        self.assertEqual(transform_states, [(False, torch.float32), (False, torch.complex64)])
+        self.assertEqual(output.dtype, field.dtype)
+
+    def test_rejects_complex_spectral_weight_checkpoint(self):
+        grid = as_grid("legendre-gauss", nlat=8, nlon=16)
+        conv = SpectralConvS2(grid, grid, 2, 2, operator_type="driscoll-healy").to(self.device)
+        state = conv.state_dict()
+        state["weight"] = torch.full_like(state["weight"], 1.0 + 1.0j, dtype=torch.complex64)
+
+        for assign in (False, True):
+            with self.subTest(assign=assign):
+                with self.assertRaisesRegex(RuntimeError, "complex spectral weights"):
+                    conv.load_state_dict(state, assign=assign)
+
+    def test_default_preserves_complex_degree_weights(self, verbose=False):
+        grid = as_grid("legendre-gauss", nlat=8, nlon=16)
+        set_seed(333)
+        conv = SpectralConvS2(grid, grid, 2, 2, lmax=4)
+        set_seed(333)
+        scale = math.sqrt(0.5) * torch.ones(4, dtype=torch.complex64)
+        scale[0] *= math.sqrt(2.0)
+        expected = scale * torch.randn(1, 2, 2, 4, dtype=torch.complex64)
+
+        self.assertEqual(conv.weight.dtype, torch.complex64)
+        self.assertTrue(compare_tensors("legacy initialization", conv.weight, expected, atol=0.0, rtol=0.0, verbose=verbose))
+        checkpoint_weight = expected.conj_physical()
+        conv.load_state_dict({"weight": checkpoint_weight})
+        self.assertTrue(compare_tensors("legacy checkpoint", conv.weight, checkpoint_weight, atol=0.0, rtol=0.0, verbose=verbose))
+
+    @parameterized.expand(
+        [[mode, dtype] for mode in ("driscoll-healy", "complex-degree", "diagonal") for dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16)],
+        skip_on_empty=True,
+    )
+    def test_operator_matches_reference(self, operator_type, dtype, verbose=False):
+        set_seed(333)
+        grid = as_grid("legendre-gauss", nlat=8, nlon=16)
+        conv = SpectralConvS2(grid, grid, 4, 6, num_groups=2, bias=True, lmax=5, mmax=4, lmmax=3, operator_type=operator_type).to(self.device)
+        with torch.no_grad():
+            conv.spectral_bias.normal_(std=0.01)
+        compute_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+        field = torch.randn(2, 4, *grid.shape, device=self.device, dtype=compute_dtype, requires_grad=True)
+        ograd = torch.randn(2, 6, *grid.shape, device=self.device, dtype=compute_dtype)
+
+        with maybe_autocast(self.device.type, dtype):
+            actual = conv(field)
+        self.assertEqual(actual.dtype, field.dtype)
+        actual_grads = torch.autograd.grad(actual, (field, conv.weight, conv.spectral_bias), ograd)
+
+        amp_real = operator_type == "driscoll-healy" and dtype in (torch.float16, torch.bfloat16)
+        reference_dtype = torch.float32 if amp_real else torch.float64
+        x = field.detach().to(reference_dtype).requires_grad_()
+        weight = conv.weight.detach().requires_grad_()
+        bias = conv.spectral_bias.detach().requires_grad_()
+        coeffs = conv.sht(x) + conv.quadrature(x)[..., None, None] * bias
+        coeffs = coeffs.reshape(2, 2, 2, conv.lmax, conv.mmax)
+        if amp_real:
+            # Run just the reference GEMM under autocast, batching over groups and degrees.
+            lhs = torch.view_as_real(coeffs).permute(1, 3, 0, 4, 5, 2).reshape(2 * conv.lmax, -1, 2)
+            rhs = weight.permute(0, 3, 1, 2).reshape(2 * conv.lmax, 2, 3)
+            with maybe_autocast(self.device.type, dtype):
+                result = torch.bmm(lhs, rhs)
+            self.assertEqual(result.dtype, dtype)
+            result = result.reshape(2, conv.lmax, 2, conv.mmax, 2, 3).permute(2, 0, 5, 1, 3, 4)
+            result = torch.view_as_complex(result.float().contiguous())
+        else:
+            weights = weight.to(coeffs.dtype)
+            if operator_type == "diagonal":
+                weights = torch.cat((weights[..., :1].real.to(weights.dtype), weights[..., 1:]), dim=-1)
+            else:
+                weights = weights.unsqueeze(-1)
+            result = (coeffs.unsqueeze(3) * weights).sum(dim=2)
+        expected = conv.isht(result.reshape(2, 6, conv.lmax, conv.mmax))
+        expected_grads = torch.autograd.grad(expected, (x, weight, bias), ograd.to(reference_dtype))
+
+        # The AMP GEMM rounds its results and gradients before they are
+        # promoted back to float32 for the transforms and bias computation.
+        ulps = amp_ulps(dtype) if amp_real else _CONTRACTION_ULPS
+        eps_dtype = dtype if amp_real else None
+        ok = compare_tensors("operator output", actual, expected.to(actual.dtype), atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=eps_dtype, verbose=verbose)
+        self.assertTrue(ok, "operator output")
+        for name, actual_grad, expected_grad in zip(("input gradient", "weight gradient", "bias gradient"), actual_grads, expected_grads):
+            ok = compare_tensors(name, actual_grad, expected_grad.to(actual_grad.dtype), atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=eps_dtype, verbose=verbose)
+            self.assertTrue(ok, name)
 
     # -----------------------------------------------------------------------
     # HEALPix: quarter-turn equivariance
@@ -352,7 +497,7 @@ class TestSpectralConvS2(unittest.TestCase):
     # Test 7: Batch independence
     #
     # Stacking two identical inputs must yield identical outputs up to float32
-    # non-determinism from @torch.compile.  The compiled _contract_lwise einsum
+    # non-determinism from @torch.compile.  The compiled spectral einsum
     # parallelises the reduction over threads; different batch positions can be
     # assigned to different threads, so partial sums accumulate in a different
     # order.  Differences are about one ULP — not a bug, just float32
@@ -732,11 +877,15 @@ class TestSpectralConvS2(unittest.TestCase):
             [16, 32, 4, 8, 2, True, torch.float32],
             [16, 32, 4, 4, 1, False, torch.float64],
             [16, 32, 4, 4, 1, True, torch.float64],
+            [16, 32, 4, 8, 2, True, torch.float32, "driscoll-healy"],
+            [16, 32, 4, 8, 2, True, torch.float64, "diagonal"],
+            [16, 32, 4, 8, 2, True, torch.float16, "driscoll-healy"],
+            [16, 32, 4, 8, 2, True, torch.bfloat16, "driscoll-healy"],
         ],
         skip_on_empty=True,
     )
     @requires_torch_compile
-    def test_compile(self, nlat, nlon, in_channels, out_channels, num_groups, bias, dtype, verbose=False):
+    def test_compile(self, nlat, nlon, in_channels, out_channels, num_groups, bias, dtype, operator_type="complex-degree", verbose=False):
         """The layer compiles and matches eager, forward and backward."""
 
         set_seed(333)
@@ -748,6 +897,7 @@ class TestSpectralConvS2(unittest.TestCase):
             out_channels=out_channels,
             num_groups=num_groups,
             bias=bias,
+            operator_type=operator_type,
         ).to(self.device)
         conv.eval()
 
@@ -755,25 +905,28 @@ class TestSpectralConvS2(unittest.TestCase):
             with torch.no_grad():
                 conv.spectral_bias.data.fill_(0.1)
 
-        x = torch.randn(2, in_channels, nlat, nlon, device=self.device, dtype=dtype, requires_grad=True)
-        gradient = torch.randn(2, out_channels, nlat, nlon, device=self.device, dtype=dtype)
+        compute_dtype = torch.promote_types(dtype, torch.float32)
+        x = torch.randn(2, in_channels, nlat, nlon, device=self.device, dtype=compute_dtype, requires_grad=True)
+        gradient = torch.randn(2, out_channels, nlat, nlon, device=self.device, dtype=compute_dtype)
         named_inputs = {"input": x, **dict(conv.named_parameters())}
         inputs = tuple(named_inputs.values())
 
-        expected = conv(x)
+        with maybe_autocast(self.device.type, dtype):
+            expected = conv(x)
         expected_grads = torch.autograd.grad(expected, inputs, grad_outputs=gradient)
 
-        # fullgraph is deliberately not requested: _contract_lwise carries its own
-        # @torch.compile, and the point here is that inductor can generate code for
-        # every complex-valued step, not that the layer traces into a single graph.
-        compiled = torch.compile(conv, dynamic=False)
-        actual = compiled(x)
+        compiled = torch.compile(conv, dynamic=False, fullgraph=True)
+        with maybe_autocast(self.device.type, dtype):
+            actual = compiled(x)
         actual_grads = torch.autograd.grad(actual, inputs, grad_outputs=gradient)
 
-        self.assertTrue(compare_tensors("compiled forward", actual, expected, atol=0.0, rtol=0.0, ulps=_CONTRACTION_ULPS, verbose=verbose))
+        amp_budget = amp_ulps(dtype)
+        ulps = amp_budget or _CONTRACTION_ULPS
+        eps_dtype = dtype if amp_budget else None
+        self.assertTrue(compare_tensors("compiled forward", actual, expected, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=eps_dtype, verbose=verbose))
         for name, actual_grad, expected_grad in zip(named_inputs, actual_grads, expected_grads):
             msg = f"compiled {name} gradient"
-            self.assertTrue(compare_tensors(msg, actual_grad, expected_grad, atol=0.0, rtol=0.0, ulps=_CONTRACTION_ULPS, verbose=verbose), msg)
+            self.assertTrue(compare_tensors(msg, actual_grad, expected_grad, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=eps_dtype, verbose=verbose), msg)
 
 
 class TestCompileIfSupported(unittest.TestCase):
@@ -820,12 +973,11 @@ class TestCompileIfSupported(unittest.TestCase):
 
             torch.compile = refuse
 
-            from torch_harmonics.spectral_convolution import SpectralConvS2
-            from torch_harmonics.distributed.distributed_spectral_convolution import DistributedSpectralConvS2
+            from torch_harmonics.spectral_convolution import _contract_spectral
+            from torch_harmonics.distributed.distributed_spectral_convolution import _contract_spectral as distributed_contract
 
-            for cls in (SpectralConvS2, DistributedSpectralConvS2):
-                fn = cls.__dict__["_contract_lwise"]
-                assert not hasattr(fn, "_torchdynamo_orig_callable"), f"{cls.__name__} was compiled"
+            assert _contract_spectral is distributed_contract
+            assert not hasattr(_contract_spectral, "_torchdynamo_orig_callable")
             """
         )
         result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=tempfile.gettempdir())
