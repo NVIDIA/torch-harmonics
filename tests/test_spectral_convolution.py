@@ -45,9 +45,8 @@ from torch_harmonics import HealpixGrid, as_grid
 from torch_harmonics.spectral_convolution import SpectralConvS2
 from torch_harmonics.utils import compile_if_supported, torch_compile_supported
 
-# Error budget in ULPs of the largest reference entry (see testutils.range_atol): the layer
-# contracts over channels and spectral modes in float32, and the checks below only
-# reassociate that contraction (measured: up to 2).
+# Error budget in ULPs of the largest reference entry (see testutils.range_atol).
+# The operator reference checks measured up to 3 ULPs, including gradients.
 _CONTRACTION_ULPS = 16
 
 
@@ -199,6 +198,7 @@ class TestSpectralConvS2(unittest.TestCase):
 
         with maybe_autocast(self.device.type, dtype):
             actual = conv(field)
+        self.assertEqual(actual.dtype, field.dtype)
         actual_grads = torch.autograd.grad(actual, (field, conv.weight, conv.spectral_bias), ograd)
 
         x = field.detach().double().requires_grad_()
@@ -215,10 +215,11 @@ class TestSpectralConvS2(unittest.TestCase):
         expected = conv.isht(result.reshape(2, 6, conv.lmax, conv.mmax))
         expected_grads = torch.autograd.grad(expected, (x, weight, bias), ograd.double())
 
-        atol, rtol = (1e-12, 0.0) if dtype == torch.float64 else (1e-6, 1e-5)
-        self.assertTrue(compare_tensors("operator output", actual, expected.to(actual.dtype), atol=atol, rtol=rtol, verbose=verbose))
-        for name, actual_grad, expected_grad in zip(("input", "weight", "bias"), actual_grads, expected_grads):
-            self.assertTrue(compare_tensors(name, actual_grad, expected_grad.to(actual_grad.dtype), atol=10 * atol, rtol=rtol, verbose=verbose))
+        # Autocast runs this layer in float32. Use each tensor's reference dtype
+        # for epsilon, including the parameter dtype for weight and bias gradients.
+        self.assertTrue(compare_tensors("operator output", actual, expected.to(actual.dtype), atol=0.0, rtol=0.0, ulps=_CONTRACTION_ULPS, verbose=verbose))
+        for name, actual_grad, expected_grad in zip(("input gradient", "weight gradient", "bias gradient"), actual_grads, expected_grads):
+            self.assertTrue(compare_tensors(name, actual_grad, expected_grad.to(actual_grad.dtype), atol=0.0, rtol=0.0, ulps=_CONTRACTION_ULPS, verbose=verbose))
 
     # -----------------------------------------------------------------------
     # HEALPix: quarter-turn equivariance

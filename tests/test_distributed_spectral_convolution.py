@@ -176,13 +176,13 @@ class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
                 weight_grad = weight_grad.clone()
                 dist.all_reduce(torch.view_as_real(weight_grad) if weight_grad.is_complex() else weight_grad, group=self.w_group)
         verbose = verbose and self.world_rank == 0
-        for name, value, reference, atol in (
-            ("output", self.gather_field(actual, parallel.isht.shard), expected, 1e-12),
-            ("input gradient", self.gather_field(local_field.grad, parallel.sht.shard), field.grad, 1e-12),
-            ("weight gradient", weight_grad, expected_weight_grad, 2e-6),
-            ("bias gradient", parallel.spectral_bias.grad, split_tensor_hw(serial.spectral_bias.grad, **sharding), 2e-6),
+        for name, value, reference in (
+            ("output", self.gather_field(actual, parallel.isht.shard), expected),
+            ("input gradient", self.gather_field(local_field.grad, parallel.sht.shard), field.grad),
+            ("weight gradient", weight_grad, expected_weight_grad),
+            ("bias gradient", parallel.spectral_bias.grad, split_tensor_hw(serial.spectral_bias.grad, **sharding)),
         ):
-            ok = compare_tensors(name, value, reference, atol=atol, rtol=0.0, verbose=verbose)
+            ok = compare_tensors(name, value, reference, atol=0.0, rtol=0.0, ulps=8, verbose=verbose)
             self.assertTrue(reduce_success(ok, self.device), name)
 
     @parameterized.expand(
