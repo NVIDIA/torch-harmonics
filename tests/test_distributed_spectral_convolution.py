@@ -38,8 +38,10 @@ import torch.distributed as dist
 from parameterized import parameterized
 from testutils import (
     ShardedFieldMixin,
+    amp_ulps,
     compare_tensors,
     make_grid,
+    maybe_autocast,
     reduce_success,
     set_seed,
     setup_class_from_context,
@@ -141,8 +143,17 @@ class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
             ok = compare_tensors(name, conv_dist.weight, reference, atol=0.0, rtol=0.0, verbose=verbose)
             self.assertTrue(reduce_success(ok, self.device), name)
 
-    @parameterized.expand([["driscoll-healy"], ["complex-degree"], ["diagonal"]], skip_on_empty=True)
-    def test_operator_type_matches_serial(self, operator_type, verbose=False):
+    @parameterized.expand(
+        [
+            ["driscoll-healy", torch.float64],
+            ["complex-degree", torch.float64],
+            ["diagonal", torch.float64],
+            ["driscoll-healy", torch.float16],
+            ["driscoll-healy", torch.bfloat16],
+        ],
+        skip_on_empty=True,
+    )
+    def test_operator_type_matches_serial(self, operator_type, dtype, verbose=False):
         set_seed(333)
         grid = th.as_grid("legendre-gauss", nlat=12, nlon=24)
         kwargs = dict(in_channels=4, out_channels=6, num_groups=2, lmax=9, mmax=7, lmmax=6, bias=True, operator_type=operator_type)
@@ -159,12 +170,15 @@ class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
             parallel.weight.copy_(local_weight)
             parallel.spectral_bias.copy_(split_tensor_hw(serial.spectral_bias, **sharding))
 
-        field = torch.randn(1, 4, *grid.shape, dtype=torch.float64, device=self.device, requires_grad=True)
-        gradient = torch.randn(1, 6, *grid.shape, dtype=torch.float64, device=self.device)
+        compute_dtype = torch.promote_types(dtype, torch.float32)
+        field = torch.randn(1, 4, *grid.shape, dtype=compute_dtype, device=self.device, requires_grad=True)
+        gradient = torch.randn(1, 6, *grid.shape, dtype=compute_dtype, device=self.device)
         local_field = self.split_field(field.detach(), parallel.sht.shard).requires_grad_()
-        expected = serial(field)
+        with maybe_autocast(self.device.type, dtype):
+            expected = serial(field)
         expected.backward(gradient)
-        actual = parallel(local_field)
+        with maybe_autocast(self.device.type, dtype):
+            actual = parallel(local_field)
         actual.backward(self.split_field(gradient, parallel.isht.shard))
 
         weight_grad = parallel.weight.grad
@@ -176,13 +190,14 @@ class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
                 weight_grad = weight_grad.clone()
                 dist.all_reduce(torch.view_as_real(weight_grad) if weight_grad.is_complex() else weight_grad, group=self.w_group)
         verbose = verbose and self.world_rank == 0
+        amp_budget = amp_ulps(dtype)
         for name, value, reference in (
             ("output", self.gather_field(actual, parallel.isht.shard), expected),
             ("input gradient", self.gather_field(local_field.grad, parallel.sht.shard), field.grad),
             ("weight gradient", weight_grad, expected_weight_grad),
             ("bias gradient", parallel.spectral_bias.grad, split_tensor_hw(serial.spectral_bias.grad, **sharding)),
         ):
-            ok = compare_tensors(name, value, reference, atol=0.0, rtol=0.0, ulps=8, verbose=verbose)
+            ok = compare_tensors(name, value, reference, atol=0.0, rtol=0.0, ulps=amp_budget or 8, eps_dtype=dtype if amp_budget else None, verbose=verbose)
             self.assertTrue(reduce_success(ok, self.device), name)
 
     @parameterized.expand(

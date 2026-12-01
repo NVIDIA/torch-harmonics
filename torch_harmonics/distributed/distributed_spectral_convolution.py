@@ -52,7 +52,9 @@ class DistributedSpectralConvS2(nn.Module):
     Distributed spectral convolution layer on :math:`S^2` implemented with
     distributed real SHT.
     Computation is split across polar and azimuth communicator groups.
-    The layer computes in at least float32 precision and returns the input dtype.
+    Both SHTs compute in at least float32 precision. Spectral bias and channel
+    mixing follow the ambient autocast settings. With real weights, autocast
+    can run the contraction in float16 or bfloat16. The layer returns the input dtype.
 
     **Distribution scheme.**
     The forward and inverse SHTs are performed by
@@ -245,8 +247,9 @@ class DistributedSpectralConvS2(nn.Module):
             x = x + integral.reshape(*integral.shape, 1, 1, 1) * bias
 
         x = x.reshape(B, self.num_groups, C // self.num_groups, *rest)
+        x = _contract_spectral(x, self.weight, self.operator_type, owns_order_zero=self.comm_rank_azimuth == 0)
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            x = _contract_spectral(x, self.weight, self.operator_type, owns_order_zero=self.comm_rank_azimuth == 0)
+            x = x.to(torch.promote_types(x.dtype, torch.float32))
             x = torch.view_as_complex(x.reshape(B, self.out_channels, *rest).contiguous())
             x = self.isht(x)
 

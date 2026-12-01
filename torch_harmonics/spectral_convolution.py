@@ -290,7 +290,10 @@ class SpectralConvS2(nn.Module):
         """
         Apply the spectral convolution.
 
-        The layer computes in at least float32 precision and returns the input dtype.
+        The SHT and inverse SHT compute in at least float32 precision. Spectral
+        bias and channel mixing follow the ambient autocast settings. With real
+        weights, autocast can run the contraction in float16 or bfloat16.
+        The layer returns the input dtype.
 
         Parameters
         ----------
@@ -309,14 +312,13 @@ class SpectralConvS2(nn.Module):
         check_field(x, self.grid_in, leading=(None, self.in_channels), radial=self.radial)
 
         dtype = x.dtype
+        x = x.to(torch.promote_types(dtype, torch.float32))
+
+        # compute integral in case if bias is used
+        if hasattr(self, "spectral_bias"):
+            integral = self.quadrature(x)
 
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            x = x.to(torch.promote_types(dtype, torch.float32))
-
-            # compute integral in case if bias is used
-            if hasattr(self, "spectral_bias"):
-                integral = self.quadrature(x)
-
             x = torch.view_as_real(self.sht(x))
 
         # The radial axis on a product grid rides along with the spectral axes.
@@ -330,8 +332,9 @@ class SpectralConvS2(nn.Module):
             x = x + integral.reshape(*integral.shape, 1, 1, 1) * bias
 
         x = x.reshape(B, self.num_groups, C // self.num_groups, *rest)
+        x = _contract_spectral(x, self.weight, self.operator_type)
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            x = _contract_spectral(x, self.weight, self.operator_type)
+            x = x.to(torch.promote_types(x.dtype, torch.float32))
             x = torch.view_as_complex(x.reshape(B, self.out_channels, *rest).contiguous())
             x = self.isht(x)
 
