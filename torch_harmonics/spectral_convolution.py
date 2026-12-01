@@ -124,10 +124,12 @@ class SpectralConvS2(nn.Module):
         v^{c_o}(\theta, \lambda)
             = \text{ISHT}\!\left[\, \hat{v}_l^{m,\,c_o} \,\right]
 
-    The Driscoll--Healy operator defines an **isotropic** convolution when
-    each retained degree includes all of its orders and spectral bias is disabled.
-    The complex modes generally break full rotation equivariance. When
-    ``num_groups > 1``, the channel contraction is performed independently within each group.
+    Only ``"driscoll-healy"`` guarantees full :math:`SO(3)` equivariance for
+    arbitrary learned weights when the truncation retains complete degrees and
+    spectral bias is disabled. With bias disabled, the complex modes commute
+    with rotations about the polar axis in harmonic space and generally break
+    equivariance under rotations that tilt the axis. When ``num_groups > 1``,
+    the channel contraction is performed independently within each group.
 
     **Spectral bias.**
     When ``bias=True``, a learnable spectral bias :math:`b_l^{m,\,c_i}` is
@@ -185,7 +187,7 @@ class SpectralConvS2(nn.Module):
     >>> import torch
     >>> import torch_harmonics as th
     >>> grid = th.as_grid("equiangular", nlat=128, nlon=256)
-    >>> conv = th.SpectralConvS2(grid, grid, in_channels=16, out_channels=32)
+    >>> conv = th.SpectralConvS2(grid, grid, in_channels=16, out_channels=32, operator_type="driscoll-healy")
     >>> x = torch.randn(4, 16, 128, 256)
     >>> y = conv(x)
     >>> y.shape
@@ -195,7 +197,7 @@ class SpectralConvS2(nn.Module):
     onto a latitude-longitude grid:
 
     >>> healpix = th.HealpixGrid(nside=16)
-    >>> conv = th.SpectralConvS2(healpix, grid, in_channels=16, out_channels=32)
+    >>> conv = th.SpectralConvS2(healpix, grid, in_channels=16, out_channels=32, operator_type="driscoll-healy")
     >>> conv(torch.randn(4, 16, healpix.npoints)).shape
     torch.Size([4, 32, 128, 256])
 

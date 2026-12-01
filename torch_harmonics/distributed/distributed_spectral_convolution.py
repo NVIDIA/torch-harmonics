@@ -140,9 +140,10 @@ class DistributedSpectralConvS2(nn.Module):
     -----
     ``lmax``, ``mmax`` and ``lmmax`` resolve exactly as in
     :class:`~torch_harmonics.SpectralConvS2`, so a serial and a distributed layer
-    built with the same arguments share their spectral support. Truncation that
-    retains only some orders of a degree can break full rotation equivariance.
-    A learned spectral bias with nonzero degrees can also break it.
+    built with the same arguments share their spectral support. Only
+    ``"driscoll-healy"`` guarantees full :math:`SO(3)` equivariance for arbitrary
+    learned weights with complete degrees and spectral bias disabled. Partial
+    degrees and a learned spectral bias with nonzero degrees can break it.
     """
 
     @_rejects_legacy_signature(
