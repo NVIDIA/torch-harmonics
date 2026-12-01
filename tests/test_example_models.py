@@ -55,8 +55,7 @@ from torch_harmonics.examples.models import (
     SphericalTransformer,
     SphericalUNet,
 )
-from torch_harmonics.examples.models._layers import LayerScale
-from torch_harmonics.examples.models._layers import InverseRealFFT2, RealFFT2
+from torch_harmonics.examples.models._layers import InverseRealFFT2, LayerScale, RealFFT2
 
 _GRID = as_grid("equiangular", nlat=17, nlon=32)
 _LATENT = as_grid("legendre-gauss", nlat=9, nlon=16)
