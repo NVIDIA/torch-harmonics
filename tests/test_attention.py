@@ -3195,11 +3195,15 @@ class TestNeighborhoodAttentionDoubleBackward(unittest.TestCase):
         penalty = sum((g * g).sum() for g in grads)
         return torch.autograd.grad(penalty, inputs)
 
-    def _inputs(self, layer, grid_in, grid_out, dtype, channels=4):
-        """q on the output grid and k, v on the input grid, shaped as the layer expects."""
-        q = torch.randn(1, channels, *grid_out.shape, device=self.device, dtype=dtype)
-        k = torch.randn(1, channels, *grid_in.shape, device=self.device, dtype=dtype)
-        v = torch.randn(1, channels, *grid_in.shape, device=self.device, dtype=dtype)
+    def _inputs(self, layer, grid_in, grid_out, dtype, channels=4, batch=2):
+        """q on the output grid and k, v on the input grid, shaped as the layer expects.
+
+        A batch of two, so that a mix-up of batch and heads, which the backwards fold together,
+        shows up.
+        """
+        q = torch.randn(batch, channels, *grid_out.shape, device=self.device, dtype=dtype)
+        k = torch.randn(batch, channels, *grid_in.shape, device=self.device, dtype=dtype)
+        v = torch.randn(batch, channels, *grid_in.shape, device=self.device, dtype=dtype)
         n = math.prod(grid_out.shape)
         mix = torch.randn(n, n, device=self.device, dtype=torch.float64) / n**0.5
         return q, k, v, mix
@@ -3267,9 +3271,9 @@ class TestNeighborhoodAttentionDoubleBackward(unittest.TestCase):
         grid_in, grid_out = grid_in(), grid_out()
         layer = NeighborhoodAttentionS2(grid_in=grid_in, grid_out=grid_out, in_channels=2, num_heads=1).to(self.device, torch.float64)
         self.assertTrue(layer.backend.reference)
-        q = torch.randn(1, 2, *grid_out.shape, device=self.device, dtype=torch.float64, requires_grad=True)
-        k = torch.randn(1, 2, *grid_in.shape, device=self.device, dtype=torch.float64, requires_grad=True)
-        v = torch.randn(1, 2, *grid_in.shape, device=self.device, dtype=torch.float64, requires_grad=True)
+        q = torch.randn(2, 2, *grid_out.shape, device=self.device, dtype=torch.float64, requires_grad=True)
+        k = torch.randn(2, 2, *grid_in.shape, device=self.device, dtype=torch.float64, requires_grad=True)
+        v = torch.randn(2, 2, *grid_in.shape, device=self.device, dtype=torch.float64, requires_grad=True)
         # fast_mode: the references loop over points in Python, and the full Jacobian would
         # re-run them once per input entry
         self.assertTrue(torch.autograd.gradgradcheck(layer, (q, k, v), fast_mode=True, nondet_tol=1e-12))

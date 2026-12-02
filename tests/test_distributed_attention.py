@@ -833,9 +833,9 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
                 p_oracle.copy_(p_dist.to(torch.float64))
 
         full = {
-            "q": torch.randn(1, 4, *gout.shape, device=self.device, dtype=torch.float64),
-            "k": torch.randn(1, 4, *gin.shape, device=self.device, dtype=torch.float64),
-            "v": torch.randn(1, 4, *gin.shape, device=self.device, dtype=torch.float64),
+            "q": torch.randn(2, 4, *gout.shape, device=self.device, dtype=torch.float64),
+            "k": torch.randn(2, 4, *gin.shape, device=self.device, dtype=torch.float64),
+            "v": torch.randn(2, 4, *gin.shape, device=self.device, dtype=torch.float64),
         }
         shards = {"q": attn_dist.shard_out, "k": attn_dist.shard_in, "v": attn_dist.shard_in}
         mix = torch.randn(4, 4, device=self.device, dtype=torch.float64) / 2.0
