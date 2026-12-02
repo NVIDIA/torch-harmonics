@@ -56,6 +56,7 @@ from torch_harmonics.distributed import (
     compute_split_shapes,
     copy_to_azimuth_region,
     copy_to_polar_region,
+    copy_to_spatial_region,
     distributed_transpose_azimuth,
     distributed_transpose_polar,
     gather_from_copy_to_polar_region,
@@ -66,6 +67,7 @@ from torch_harmonics.distributed import (
     reduce_from_polar_region,
     reduce_from_scatter_to_azimuth_region,
     reduce_from_scatter_to_polar_region,
+    reduce_from_spatial_region,
     scatter_to_polar_region,
     split_tensor_along_dim,
 )
@@ -273,7 +275,7 @@ class TestDistributedTranspose(unittest.TestCase):
 
 class TestDistributedReduce(unittest.TestCase):
     """
-    Test reduce_from_polar_region and reduce_from_azimuth_region.
+    Test reduce_from_polar_region, reduce_from_azimuth_region and reduce_from_spatial_region.
 
     Forward: each rank holds a different local tensor.  The reduce primitive
     must produce the same result as manually gathering all local tensors and
@@ -381,6 +383,45 @@ class TestDistributedReduce(unittest.TestCase):
         out.backward(dy)
 
         ok = compare_tensors("reduce_from_azimuth_region bwd", x.grad, dy, atol=0.0, rtol=0.0, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "input gradient does not match the upstream gradient (expected pass-through)")
+
+    @parameterized.expand(
+        [
+            # B,  C,   H,  W
+            [2, 8, 16, 32],
+            [1, 4, 7, 13],
+            [3, 16, 8, 16],
+        ],
+        skip_on_empty=True,
+    )
+    def test_reduce_from_spatial_region_fwd_bwd(self, B, C, H, W):
+        """One all-reduce over the whole block: the gathered sum, and the polar-then-azimuth pair it replaces."""
+        set_seed(333)
+
+        x_local = torch.randn(B, C, H, W, device=self.device) + float(self.world_rank)
+
+        # --- Forward references: gather-and-sum over the spatial group, and the two per-axis reduces ---
+        if thd.spatial_group_size() > 1:
+            ref = torch.stack(all_gather_tensors(x_local, thd.spatial_group()), dim=0).sum(dim=0)
+        else:
+            ref = x_local.detach().clone()
+        chained = reduce_from_azimuth_region(reduce_from_polar_region(x_local))
+
+        # --- Distributed forward ---
+        x = x_local.clone().requires_grad_(True)
+        out = reduce_from_spatial_region(x)
+
+        verbose = self.world_rank == 0
+        ok = compare_tensors("reduce_from_spatial_region fwd", out, ref, atol=0.0, rtol=0.0, ulps=_REDUCE_ULPS, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "forward output does not match the reference global sum")
+        ok = compare_tensors("reduce_from_spatial_region vs chained", out, chained, atol=0.0, rtol=0.0, ulps=_REDUCE_ULPS, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "forward output does not match the polar-then-azimuth reduce")
+
+        # --- Backward: pass-through ---
+        dy = torch.randn_like(out)
+        out.backward(dy)
+
+        ok = compare_tensors("reduce_from_spatial_region bwd", x.grad, dy, atol=0.0, rtol=0.0, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "input gradient does not match the upstream gradient (expected pass-through)")
 
 
@@ -1161,6 +1202,40 @@ class TestDoubleBackward(unittest.TestCase):
             return reduce_from_azimuth_region(torch.sum(torch.tanh((copy_to_azimuth_region(x @ p) @ a[self.wrank]))))
 
         self._check("copy_to_azimuth_region", x, lambda t: t, loss_serial, loss_dist, lambda t: t, dtype, thd.azimuth_group_size(), verbose)
+
+    @parameterized.expand(_DOUBLE_BACKWARD_CASES, skip_on_empty=True)
+    def test_copy_to_spatial_region(self, B, C, H, W, dtype, verbose=False):
+        """Replicated input, a different latitude mix on every spatial rank, summed by the reduce."""
+        set_seed(333)
+        size, rank = thd.spatial_group_size(), thd.spatial_group_rank()
+        x = self._randn(B, C, H, W, case_dtype=dtype)
+        p = self._randn(W, W, case_dtype=dtype) / W**0.5
+        a = self._randn(size, H, H, case_dtype=dtype) / H**0.5
+
+        def loss_serial(x):
+            return sum(torch.sum(torch.tanh(_mix_lat(a[r], x @ p))) for r in range(size))
+
+        def loss_dist(x):
+            return reduce_from_spatial_region(torch.sum(torch.tanh(_mix_lat(a[rank], copy_to_spatial_region(x @ p)))))
+
+        self._check("copy_to_spatial_region", x, lambda t: t, loss_serial, loss_dist, lambda t: t, dtype, size, verbose)
+
+    @parameterized.expand(_DOUBLE_BACKWARD_CASES, skip_on_empty=True)
+    def test_reduce_from_spatial_region(self, B, C, H, W, dtype, verbose=False):
+        """Every spatial rank holds one term of a sum, which is mixed after the reduce."""
+        set_seed(333)
+        size, rank = thd.spatial_group_size(), thd.spatial_group_rank()
+        x = self._randn(size, B, C, H, W, case_dtype=dtype)
+        p = self._randn(W, W, case_dtype=dtype) / W**0.5
+        m = self._randn(H, H, case_dtype=dtype) / H**0.5
+
+        def loss_serial(x):
+            return torch.sum(torch.tanh(_mix_lat(m, (x @ p).sum(dim=0))))
+
+        def loss_dist(x):
+            return torch.sum(torch.tanh(_mix_lat(m, reduce_from_spatial_region(x @ p))))
+
+        self._check("reduce_from_spatial_region", x, lambda t: t[rank], loss_serial, loss_dist, reduce_from_spatial_region, dtype, size, verbose)
 
     @parameterized.expand(_DOUBLE_BACKWARD_CASES, skip_on_empty=True)
     def test_reduce_from_polar_region(self, B, C, H, W, dtype, verbose=False):

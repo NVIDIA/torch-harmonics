@@ -38,7 +38,7 @@ from torch_harmonics.grid import GridS2, RegularGridShardS2, _rejects_legacy_sig
 from torch_harmonics.radial import SphericalProductGrid, split_radial
 from torch_harmonics.utils import recast_buffers_for
 
-from .primitives import reduce_from_azimuth_region, reduce_from_polar_region
+from .primitives import reduce_from_spatial_region
 from .utils import azimuth_group_rank, azimuth_group_size, polar_group_rank, polar_group_size
 
 
@@ -146,10 +146,9 @@ class DistributedQuadratureS2(torch.nn.Module):
         """The sum over the local angular block and across the ranks, unchecked; shared with :class:`DistributedQuadratureVolume`."""
         # integrate over the spatial axes only, however many the grid has
         quad = torch.sum(x * self.quad_weight.to(torch.promote_types(x.dtype, torch.float32)), dim=self.spatial_dims)
-        if self.comm_size_polar > 1:
-            quad = reduce_from_polar_region(quad)
-        if self.comm_size_azimuth > 1:
-            quad = reduce_from_azimuth_region(quad)
+        # one all-reduce over the whole polar x azimuth block rather than one per axis; a
+        # no-op on a single rank
+        quad = reduce_from_spatial_region(quad)
 
         return quad
 

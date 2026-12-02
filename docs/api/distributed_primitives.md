@@ -32,8 +32,10 @@ through distributed computations.
 
    copy_to_polar_region
    copy_to_azimuth_region
+   copy_to_spatial_region
    reduce_from_polar_region
    reduce_from_azimuth_region
+   reduce_from_spatial_region
 ```
 
 ## Scatter / Gather

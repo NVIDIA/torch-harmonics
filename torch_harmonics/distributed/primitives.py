@@ -41,7 +41,19 @@ from torch_harmonics.quadrature import latitude_support_band
 from torch_harmonics.utils import check
 
 from ._amp_utils import _custom_fwd, _custom_setup_context
-from .utils import _point_shapes, _ring_shapes, _start_polar_group, azimuth_group, azimuth_group_size, is_distributed_azimuth, is_distributed_polar, polar_group, polar_group_size
+from .utils import (
+    _point_shapes,
+    _ring_shapes,
+    _start_polar_group,
+    azimuth_group,
+    azimuth_group_size,
+    is_distributed_azimuth,
+    is_distributed_polar,
+    is_distributed_spatial,
+    polar_group,
+    polar_group_size,
+    spatial_group,
+)
 from .utils import config as thd_config
 
 
@@ -625,6 +637,27 @@ class _CopyToAzimuthRegion(torch.autograd.Function):
             return grad_output
 
 
+class _CopyToSpatialRegion(torch.autograd.Function):
+
+    @staticmethod
+    @_custom_fwd(device_type="cuda")
+    def forward(input_):
+        return input_
+
+    @staticmethod
+    @_custom_setup_context(device_type="cuda")
+    def setup_context(ctx, inputs, output):
+        pass
+
+    @staticmethod
+    @torch.amp.custom_bwd(device_type="cuda")
+    def backward(ctx, grad_output):
+        if is_distributed_spatial():
+            return _ReduceFromSpatialRegion.apply(grad_output)
+        else:
+            return grad_output
+
+
 class _ScatterToPolarRegion(torch.autograd.Function):
 
     @staticmethod
@@ -717,6 +750,27 @@ class _ReduceFromAzimuthRegion(torch.autograd.Function):
     @torch.amp.custom_bwd(device_type="cuda")
     def backward(ctx, grad_output):
         return _CopyToAzimuthRegion.apply(grad_output)
+
+
+class _ReduceFromSpatialRegion(torch.autograd.Function):
+
+    @staticmethod
+    @_custom_fwd(device_type="cuda")
+    def forward(input_):
+        if is_distributed_spatial():
+            return _reduce(input_, group=spatial_group())
+        else:
+            return input_
+
+    @staticmethod
+    @_custom_setup_context(device_type="cuda")
+    def setup_context(ctx, inputs, output):
+        pass
+
+    @staticmethod
+    @torch.amp.custom_bwd(device_type="cuda")
+    def backward(ctx, grad_output):
+        return _CopyToSpatialRegion.apply(grad_output)
 
 
 class _ReduceFromScatterToPolarRegion(torch.autograd.Function):
@@ -932,6 +986,27 @@ def copy_to_azimuth_region(input_):
 
 
 @torch.compiler.disable()
+def copy_to_spatial_region(input_):
+    """Identity in the forward pass; all-reduce across all spatial ranks in the backward pass.
+
+    Counterpart of :func:`copy_to_polar_region` and :func:`copy_to_azimuth_region` over the
+    whole polar x azimuth block, see :func:`~torch_harmonics.distributed.spatial_group`:
+    one all-reduce in the backward pass where chaining the two would take two.
+
+    Parameters
+    ----------
+    input_ : torch.Tensor
+        Replicated tensor (same value on every spatial rank).
+
+    Returns
+    -------
+    torch.Tensor
+        Same tensor (forward is a no-op).
+    """
+    return _CopyToSpatialRegion.apply(input_)
+
+
+@torch.compiler.disable()
 def reduce_from_polar_region(input_):
     """All-reduce across polar ranks in the forward pass; identity in the backward pass.
 
@@ -968,6 +1043,28 @@ def reduce_from_azimuth_region(input_):
         Sum of ``input_`` across all azimuth ranks.
     """
     return _ReduceFromAzimuthRegion.apply(input_)
+
+
+@torch.compiler.disable()
+def reduce_from_spatial_region(input_):
+    """All-reduce across all spatial ranks in the forward pass; identity in the backward pass.
+
+    Counterpart of :func:`reduce_from_polar_region` and :func:`reduce_from_azimuth_region`
+    over the whole polar x azimuth block, see :func:`~torch_harmonics.distributed.spatial_group`:
+    one all-reduce where chaining the two would take two. The sum is the same, up to the
+    order of summation.
+
+    Parameters
+    ----------
+    input_ : torch.Tensor
+        Partial result on the local spatial rank.
+
+    Returns
+    -------
+    torch.Tensor
+        Sum of ``input_`` across all spatial ranks.
+    """
+    return _ReduceFromSpatialRegion.apply(input_)
 
 
 @torch.compiler.disable()

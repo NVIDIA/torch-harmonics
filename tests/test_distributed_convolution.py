@@ -163,15 +163,16 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
             torch.cuda.synchronize()
 
     def _allreduce_param_grad(self, tensor):
-        """Sum a per-rank parameter gradient across the polar (h) and
-        azimuth (w) groups to recover the global gradient.
+        """Sum a per-rank parameter gradient over the spatial group, the
+        whole polar x azimuth block, to recover the global gradient.
 
         Each rank's parameter gradient holds the local-spatial contribution
         to the global gradient (see e.g. the einsum in the bwd grad_w
         path: it reduces over local b/H_out/W_out only). To compare against
-        a serial reference we have to sum across the two split dimensions
-        — independently, so this works for any (h, w) grid layout and
-        doesn't implicitly assume the world group equals h × w.
+        a serial reference we have to sum across both split dimensions, in
+        one all-reduce over thd.spatial_group(), which holds exactly the
+        block whatever the (h, w) layout and does not assume the world group
+        equals h × w.
 
         Returns a contiguous clone: allreduce is in-place, so the caller's
         ``conv_dist.weight.grad`` and friends must not be mutated, and NCCL
@@ -181,10 +182,8 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
         laid out like the parameter.
         """
         out = tensor.contiguous().clone()
-        if self.grid_size_h > 1:
-            dist.all_reduce(out, group=self.h_group)
-        if self.grid_size_w > 1:
-            dist.all_reduce(out, group=self.w_group)
+        if thd.is_distributed_spatial():
+            dist.all_reduce(out, group=thd.spatial_group())
         return out
 
     @parameterized.expand(

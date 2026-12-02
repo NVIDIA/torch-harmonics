@@ -43,7 +43,7 @@ from torch_harmonics.truncation import _truncate_spectral_conv
 
 from .distributed_quadrature import DistributedQuadratureS2
 from .distributed_sht import DistributedInverseRealSHT, DistributedRealSHT
-from .primitives import copy_to_azimuth_region, copy_to_polar_region
+from .primitives import copy_to_spatial_region
 from .utils import azimuth_group_rank, azimuth_group_size, polar_group_rank, polar_group_size
 
 
@@ -232,11 +232,9 @@ class DistributedSpectralConvS2(nn.Module):
 
         # compute integral in case if bias is used
         if hasattr(self, "spectral_bias"):
-            integral = self.quadrature(x)
-            if self.comm_size_polar > 1:
-                integral = copy_to_polar_region(integral)
-            if self.comm_size_azimuth > 1:
-                integral = copy_to_azimuth_region(integral)
+            # replicated from here on: its gradient is summed back over the whole block in
+            # one all-reduce, rather than one per axis
+            integral = copy_to_spatial_region(self.quadrature(x))
 
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             x = x.to(torch.promote_types(dtype, torch.float32))
