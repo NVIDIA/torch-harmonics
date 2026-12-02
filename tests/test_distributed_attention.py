@@ -799,14 +799,15 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
 
     @parameterized.expand(
         [
-            # grid_in, in_shape, grid_out, out_shape, dtype, optimized_kernel
+            # grid_in, in_shape, grid_out, out_shape, dtype, optimized_kernel[, k_channels, out_channels]
             ["healpix", (8,), "healpix", (8,), torch.float32, True],
             ["healpix", (8,), "healpix", (4,), torch.float32, True],  # downsampling
             ["healpix", (8,), "healpix", (8,), torch.float64, False],  # the halo reference, in float64
+            ["healpix", (8,), "healpix", (8,), torch.float32, True, 8, 6],  # queries/keys, values and input of different widths
         ],
         skip_on_empty=True,
     )
-    def test_double_backward(self, grid_in, in_shape, grid_out, out_shape, dtype, optimized_kernel, verbose=False):
+    def test_double_backward(self, grid_in, in_shape, grid_out, out_shape, dtype, optimized_kernel, k_channels=None, out_channels=None, verbose=False):
         """Second-order gradients through the halo backends equal the serial ragged reference's in float64.
 
         The loss mixes channels with a matrix before a tanh, which keeps it local to each point,
@@ -817,7 +818,7 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         set_seed(333)
         gin, gout = make_grid(grid_in, in_shape), make_grid(grid_out, out_shape)
         self.skip_unless_decomposable(gin, gout)
-        args = dict(in_channels=4, grid_in=gin, grid_out=gout, num_heads=2)
+        args = dict(in_channels=4, grid_in=gin, grid_out=gout, num_heads=2, k_channels=k_channels, out_channels=out_channels)
         attn_dist = thd.DistributedNeighborhoodAttentionS2(**args, optimized_kernel=optimized_kernel).to(self.device, dtype)
         if self._refuses_device(attn_dist):
             return
@@ -838,7 +839,8 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
             "v": torch.randn(2, 4, *gin.shape, device=self.device, dtype=torch.float64),
         }
         shards = {"q": attn_dist.shard_out, "k": attn_dist.shard_in, "v": attn_dist.shard_in}
-        mix = torch.randn(4, 4, device=self.device, dtype=torch.float64) / 2.0
+        c_out = attn_dist.out_channels
+        mix = torch.randn(c_out, c_out, device=self.device, dtype=torch.float64) / c_out**0.5
 
         def penalty_grads(layer, q, k, v):
             params = list(layer.parameters())

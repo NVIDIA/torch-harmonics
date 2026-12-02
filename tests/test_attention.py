@@ -3108,14 +3108,24 @@ _DOUBLE_BACKWARD_GRIDS = [
 ]
 
 # Error budgets in ULPs of the largest reference entry, for second-order gradients against the
-# float64 ragged reference: the optimized path in float32 (measured: 9.8), the references in
-# float64, with or without QK norm (measured: 15.2), and under autocast in the autocast dtype
-# (measured: 6.9, the upsample's key gradient in fp16).
+# float64 ragged reference, measured at batch 2 over every grid and layer variant: the optimized
+# path in float32 (measured: 8.9), the references in float64 (measured: 25.8), and under autocast
+# in the autocast dtype (measured: 2.3).
 _DOUBLE_BACKWARD_ULPS = 32
 _DOUBLE_BACKWARD_F64_ULPS = 64
 _DOUBLE_BACKWARD_AMP_ULPS = 16
-# with QK norm the normalization makes float32 less well conditioned (measured: 28.8, downsampling)
+# with QK norm the normalization makes float32 less well conditioned (measured: 12.8)
 _DOUBLE_BACKWARD_QKNORM_ULPS = 64
+
+# Layer variants of the second-order comparison, as layer arguments over in_channels=4 and
+# num_heads=2. QK norm takes 8 channels per head, which keeps float32 well conditioned. "kv channels"
+# gives queries and keys, values and the output three different widths (4, 8 and 6), so that
+# the pair backward cannot mix up their channel axes.
+_DOUBLE_BACKWARD_VARIANTS = {
+    "plain": {},
+    "qknorm": dict(in_channels=16, use_qknorm=True),
+    "kv channels": dict(k_channels=8, out_channels=6),
+}
 
 
 @contextlib.contextmanager
@@ -3219,26 +3229,23 @@ class TestNeighborhoodAttentionDoubleBackward(unittest.TestCase):
         self.assertTrue(ok, f"{name}: second-order gradient differs from the ragged reference")
 
     @parameterized.expand(
-        [[name, gi, go, optimized, qknorm] for name, gi, go in _DOUBLE_BACKWARD_GRIDS for optimized in (True, False) for qknorm in (False, True)],
+        [[name, gi, go, optimized, variant] for name, gi, go in _DOUBLE_BACKWARD_GRIDS for optimized in (True, False) for variant in _DOUBLE_BACKWARD_VARIANTS],
         skip_on_empty=True,
     )
-    def test_second_order_matches_ragged_reference(self, name, grid_in, grid_out, optimized_kernel, use_qknorm, verbose=False):
-        """Second-order gradients w.r.t. q, k, v and the parameters equal the ragged reference's.
-
-        With QK norm the layer has 8 channels per head, which keeps float32 well conditioned.
-        """
+    def test_second_order_matches_ragged_reference(self, name, grid_in, grid_out, optimized_kernel, variant, verbose=False):
+        """Second-order gradients w.r.t. q, k, v and the parameters equal the ragged reference's, for each layer variant."""
         if optimized_kernel and not optimized_kernels_is_available():
             raise unittest.SkipTest("optimized kernels are not available")
         grid_in, grid_out = grid_in(), grid_out()
         # the optimized kernels compute in float32; a float64 layer takes the reference
         dtype = torch.float32 if optimized_kernel else torch.float64
-        channels = 16 if use_qknorm else 4
-        layer, oracle = self._layers(grid_in, grid_out, optimized_kernel, dtype, in_channels=channels, use_qknorm=use_qknorm)
-        q, k, v, mix = self._inputs(layer, grid_in, grid_out, dtype, channels=channels)
+        layer_kwargs = _DOUBLE_BACKWARD_VARIANTS[variant]
+        layer, oracle = self._layers(grid_in, grid_out, optimized_kernel, dtype, **layer_kwargs)
+        q, k, v, mix = self._inputs(layer, grid_in, grid_out, dtype, channels=layer.in_channels)
         if not optimized_kernel:
             ulps = _DOUBLE_BACKWARD_F64_ULPS
         else:
-            ulps = _DOUBLE_BACKWARD_QKNORM_ULPS if use_qknorm else _DOUBLE_BACKWARD_ULPS
+            ulps = _DOUBLE_BACKWARD_QKNORM_ULPS if layer_kwargs.get("use_qknorm") else _DOUBLE_BACKWARD_ULPS
 
         got = self._penalty_grads(layer, *(t.clone().requires_grad_(True) for t in (q, k, v)), mix)
         expected = self._oracle_grads(oracle, q, k, v, mix)
