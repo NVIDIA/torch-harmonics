@@ -30,6 +30,7 @@
 #
 
 
+import contextlib
 import unittest
 from unittest import mock
 
@@ -41,6 +42,31 @@ import torch_harmonics.distributed as thd
 import torch_harmonics.distributed.utils as _utils
 
 _DIST_CTX = {}
+
+_STATE = (
+    "_POLAR_PARALLEL_GROUP",
+    "_AZIMUTH_PARALLEL_GROUP",
+    "_SPATIAL_PARALLEL_GROUP",
+    "_SPATIAL_GROUP_OWNED",
+    "_SPATIAL_RANK_GRID",
+    "_IS_INITIALIZED",
+    "_POLAR_GROUP_STARTED",
+)
+
+
+@contextlib.contextmanager
+def _restored_setup():
+    """
+    Put the harness' distributed setup back afterwards exactly as it was, rather than by
+    another init, which would create another communicator, or by finalize, which would
+    destroy the harness' groups.
+    """
+    saved = {name: getattr(_utils, name) for name in _STATE}
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            setattr(_utils, name, value)
 
 
 def setUpModule():
@@ -145,10 +171,7 @@ class TestSpatialGroup(unittest.TestCase):
     def test_passed_group_is_used(self):
         """A spatial group passed to init is used as it is, and keeps the rank grid."""
         given = dist.new_group(ranks=list(range(self.block_size)))
-        # put the harness' setup back afterwards as it was, rather than by another init,
-        # which would create another communicator
-        saved = (_utils._SPATIAL_PARALLEL_GROUP, _utils._SPATIAL_GROUP_OWNED, _utils._SPATIAL_RANK_GRID)
-        try:
+        with _restored_setup():
             thd.init(self.h_group, self.w_group, spatial_process_group=given)
             self.assertIs(thd.spatial_group(), given)
             self.assertEqual(thd.spatial_group_size(), self.block_size)
@@ -156,8 +179,45 @@ class TestSpatialGroup(unittest.TestCase):
             self.assertEqual(grid[thd.polar_group_rank()][thd.azimuth_group_rank()], dist.get_rank(given))
             # passed in, so finalize destroys it as it does the polar and azimuth groups
             self.assertTrue(_utils._SPATIAL_GROUP_OWNED)
-        finally:
-            _utils._SPATIAL_PARALLEL_GROUP, _utils._SPATIAL_GROUP_OWNED, _utils._SPATIAL_RANK_GRID = saved
+
+    def _finalize_destroys(self):
+        """The groups finalize would destroy, recorded rather than destroyed, and the state it leaves."""
+        with mock.patch.object(_utils.dist, "destroy_process_group") as destroy:
+            thd.finalize()
+        state = {name: getattr(_utils, name) for name in _STATE}
+        return [call.args[0] for call in destroy.call_args_list], state
+
+    def test_default_group_is_never_destroyed(self):
+        """
+        The default group passed as the spatial group, which is valid where one block is the
+        whole world, is not the spatial group's to destroy: destroying it would take every
+        other group with it. finalize leaves it alone, destroys the rest and resets the state.
+        """
+        world = dist.group.WORLD
+        with _restored_setup():
+            thd.init(self.h_group, self.w_group, spatial_process_group=world)
+            self.assertIs(thd.spatial_group(), world)
+            self.assertFalse(_utils._SPATIAL_GROUP_OWNED)
+            destroyed, state = self._finalize_destroys()
+
+        self.assertFalse(any(group is world for group in destroyed), "finalize destroyed the default group")
+        expected = [group for group in (self.h_group, self.w_group) if group is not None]
+        self.assertEqual(len(destroyed), len(expected))
+        self.assertTrue(all(any(group is e for e in expected) for group in destroyed))
+        self.assertEqual(
+            state, {**dict.fromkeys(_STATE[:3]), "_SPATIAL_GROUP_OWNED": False, "_SPATIAL_RANK_GRID": ((0,),), "_IS_INITIALIZED": False, "_POLAR_GROUP_STARTED": False}
+        )
+
+    def test_default_group_as_an_axis_is_never_destroyed(self):
+        """The same for the default group passed as the polar group, the only split axis: it is then the spatial group too."""
+        if self.grid_size_h == 1 or self.grid_size_w > 1:
+            raise unittest.SkipTest("needs the polar axis alone split, so that its group can be the whole world")
+        world = dist.group.WORLD
+        with _restored_setup():
+            thd.init(world, None)
+            self.assertIs(thd.spatial_group(), world)
+            destroyed, _ = self._finalize_destroys()
+        self.assertEqual(destroyed, [])
 
     def test_mismatched_group_is_refused_everywhere(self):
         """A passed group that is not the block raises on every rank, and leaves the setup as it was."""

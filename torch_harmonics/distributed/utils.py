@@ -211,7 +211,9 @@ def _setup_spatial_group(polar_process_group, azimuth_process_group, spatial_pro
 
     if mode == _BLOCK_GIVEN:
         group = spatial_process_group
-        owned = spatial_process_group is not polar_process_group and spatial_process_group is not azimuth_process_group
+        # not when it is one of the other two, which finalize destroys as such, nor the
+        # default group, which finalize never destroys
+        owned = not any(spatial_process_group is other for other in (polar_process_group, azimuth_process_group, dist.group.WORLD))
     elif mode == _BLOCK_DERIVED:
         if num_polar > 1:
             group = polar_process_group
@@ -304,6 +306,11 @@ def init(polar_process_group, azimuth_process_group, spatial_process_group=None)
     _POLAR_GROUP_STARTED = False
 
 
+def _is_default_group(group) -> bool:
+    """Whether ``group`` is the default process group, which torch-harmonics never destroys."""
+    return dist.is_initialized() and group is dist.group.WORLD
+
+
 def finalize():
     """
     Tear down the torch-harmonics distributed backend.
@@ -312,6 +319,10 @@ def finalize():
     created by :func:`init` and resets the internal state.  After calling this function,
     :func:`is_initialized` returns ``False`` and distributed modules can no
     longer be used until :func:`init` is called again.
+
+    A group that is the default process group, ``dist.group.WORLD``, is left alone:
+    destroying it would destroy every other group with it, and it belongs to whoever
+    called ``dist.init_process_group``.
     """
     global _POLAR_PARALLEL_GROUP
     global _AZIMUTH_PARALLEL_GROUP
@@ -320,21 +331,29 @@ def finalize():
     global _SPATIAL_PARALLEL_GROUP
     global _SPATIAL_GROUP_OWNED
     global _SPATIAL_RANK_GRID
-    _POLAR_GROUP_STARTED = False
+    destroy = []
     if is_initialized():
-        # first, while the polar and azimuth groups it may alias are still there to compare with
+        # the spatial group first, and only if it is not one of the other two, which it may alias
         if _SPATIAL_GROUP_OWNED:
-            dist.destroy_process_group(_SPATIAL_PARALLEL_GROUP)
-        _SPATIAL_PARALLEL_GROUP = None
-        _SPATIAL_GROUP_OWNED = False
-        _SPATIAL_RANK_GRID = ((0,),)
+            destroy.append(_SPATIAL_PARALLEL_GROUP)
         if is_distributed_polar():
-            dist.destroy_process_group(_POLAR_PARALLEL_GROUP)
-            _POLAR_PARALLEL_GROUP = None
+            destroy.append(_POLAR_PARALLEL_GROUP)
         if is_distributed_azimuth():
-            dist.destroy_process_group(_AZIMUTH_PARALLEL_GROUP)
-            _AZIMUTH_PARALLEL_GROUP = None
+            destroy.append(_AZIMUTH_PARALLEL_GROUP)
+    destroy = [group for group in destroy if not _is_default_group(group)]
+
+    # the state is reset whatever happens below, so a failure to destroy a group does not
+    # leave torch-harmonics pointing at groups that may already be gone
+    _POLAR_PARALLEL_GROUP = None
+    _AZIMUTH_PARALLEL_GROUP = None
+    _SPATIAL_PARALLEL_GROUP = None
+    _SPATIAL_GROUP_OWNED = False
+    _SPATIAL_RANK_GRID = ((0,),)
+    _POLAR_GROUP_STARTED = False
     _IS_INITIALIZED = False
+
+    for group in destroy:
+        dist.destroy_process_group(group)
 
 
 def _start_polar_group(device: torch.device) -> None:
