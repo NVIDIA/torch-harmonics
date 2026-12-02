@@ -3108,13 +3108,13 @@ _DOUBLE_BACKWARD_GRIDS = [
 ]
 
 # Error budgets in ULPs of the largest reference entry, for second-order gradients against the
-# float64 ragged reference: the optimized path in float32 (measured: 9.8), the regular reference in
-# float64 (measured: 14.9), and under autocast in the autocast dtype (measured: 6.9, the upsample's
-# key gradient in fp16).
+# float64 ragged reference: the optimized path in float32 (measured: 9.8), the references in
+# float64, with or without QK norm (measured: 15.2), and under autocast in the autocast dtype
+# (measured: 6.9, the upsample's key gradient in fp16).
 _DOUBLE_BACKWARD_ULPS = 32
 _DOUBLE_BACKWARD_F64_ULPS = 64
 _DOUBLE_BACKWARD_AMP_ULPS = 16
-# with QK norm the normalization makes float32 less well conditioned (measured: 20.3)
+# with QK norm the normalization makes float32 less well conditioned (measured: 28.8, downsampling)
 _DOUBLE_BACKWARD_QKNORM_ULPS = 64
 
 
@@ -3215,18 +3215,26 @@ class TestNeighborhoodAttentionDoubleBackward(unittest.TestCase):
         self.assertTrue(ok, f"{name}: second-order gradient differs from the ragged reference")
 
     @parameterized.expand(
-        [[name, gi, go, optimized] for name, gi, go in _DOUBLE_BACKWARD_GRIDS for optimized in (True, False)],
+        [[name, gi, go, optimized, qknorm] for name, gi, go in _DOUBLE_BACKWARD_GRIDS for optimized in (True, False) for qknorm in (False, True)],
         skip_on_empty=True,
     )
-    def test_second_order_matches_ragged_reference(self, name, grid_in, grid_out, optimized_kernel, verbose=False):
-        """Second-order gradients w.r.t. q, k, v and the parameters equal the ragged reference's."""
+    def test_second_order_matches_ragged_reference(self, name, grid_in, grid_out, optimized_kernel, use_qknorm, verbose=False):
+        """Second-order gradients w.r.t. q, k, v and the parameters equal the ragged reference's.
+
+        With QK norm the layer has 8 channels per head, which keeps float32 well conditioned.
+        """
         if optimized_kernel and not optimized_kernels_is_available():
             raise unittest.SkipTest("optimized kernels are not available")
         grid_in, grid_out = grid_in(), grid_out()
         # the optimized kernels compute in float32; a float64 layer takes the reference
         dtype = torch.float32 if optimized_kernel else torch.float64
-        layer, oracle = self._layers(grid_in, grid_out, optimized_kernel, dtype)
-        q, k, v, mix = self._inputs(layer, grid_in, grid_out, dtype)
+        channels = 16 if use_qknorm else 4
+        layer, oracle = self._layers(grid_in, grid_out, optimized_kernel, dtype, in_channels=channels, use_qknorm=use_qknorm)
+        q, k, v, mix = self._inputs(layer, grid_in, grid_out, dtype, channels=channels)
+        if not optimized_kernel:
+            ulps = _DOUBLE_BACKWARD_F64_ULPS
+        else:
+            ulps = _DOUBLE_BACKWARD_QKNORM_ULPS if use_qknorm else _DOUBLE_BACKWARD_ULPS
 
         got = self._penalty_grads(layer, *(t.clone().requires_grad_(True) for t in (q, k, v)), mix)
         expected = self._oracle_grads(oracle, q, k, v, mix)
@@ -3234,7 +3242,7 @@ class TestNeighborhoodAttentionDoubleBackward(unittest.TestCase):
         names = ["q", "k", "v"] + [n for n, _ in layer.named_parameters()]
         for n, g, e in zip(names, got, expected):
             with self.subTest(backend=layer.backend.name, gradient=n):
-                self._check(n, g, e, _DOUBLE_BACKWARD_ULPS if optimized_kernel else _DOUBLE_BACKWARD_F64_ULPS, verbose)
+                self._check(n, g, e, ulps, verbose)
 
     @parameterized.expand([[name, gi, go] for name, gi, go in _DOUBLE_BACKWARD_GRIDS], skip_on_empty=True)
     def test_create_graph_keeps_first_order(self, name, grid_in, grid_out, verbose=False):
@@ -3363,20 +3371,3 @@ class TestNeighborhoodAttentionDoubleBackward(unittest.TestCase):
         for n, c, e in zip("qkv", compiled, eager):
             with self.subTest(gradient=n):
                 self.assertTrue(compare_tensors(f"{n} grad", c, e, atol=0.0, rtol=0.0, ulps=16, verbose=verbose))
-
-    @parameterized.expand([[name, gi, go] for name, gi, go in _DOUBLE_BACKWARD_GRIDS if name in ("same", "upsample", "healpix")], skip_on_empty=True)
-    def test_second_order_with_qknorm(self, name, grid_in, grid_out, verbose=False):
-        """Second-order gradients with QK norm equal the ragged reference's; 8 channels per head keep float32 well conditioned."""
-        if not optimized_kernels_is_available():
-            raise unittest.SkipTest("optimized kernels are not available")
-        grid_in, grid_out = grid_in(), grid_out()
-        layer, oracle = self._layers(grid_in, grid_out, True, torch.float32, in_channels=16, use_qknorm=True)
-        q, k, v, mix = self._inputs(layer, grid_in, grid_out, torch.float32, channels=16)
-
-        got = self._penalty_grads(layer, *(t.clone().requires_grad_(True) for t in (q, k, v)), mix)
-        expected = self._oracle_grads(oracle, q, k, v, mix)
-
-        names = ["q", "k", "v"] + [n for n, _ in layer.named_parameters()]
-        for n, g, e in zip(names, got, expected):
-            with self.subTest(gradient=n):
-                self._check(n, g, e, _DOUBLE_BACKWARD_QKNORM_ULPS, verbose)
