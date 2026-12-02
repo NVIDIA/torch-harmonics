@@ -2839,6 +2839,10 @@ class TestAttentionS2SdpaDispatch(unittest.TestCase):
         Under torch.compile the backend flags are read when the graph is traced, which is also
         when the compiled graph settles on its SDPA kernel: cuDNN, or the caller's restriction
         if the graph is traced inside one.
+
+        ``fullgraph=True``, so that the dispatch context is part of the graph: reading the
+        flags is not traceable (dynamo rejects a torch.* call returning a bool), and a graph
+        break there would still show the expected kernel to the profiler, run eagerly.
         """
         model = self._model()
         x = torch.randn(2, 32, 16, 32, device=self.device)
@@ -2847,15 +2851,14 @@ class TestAttentionS2SdpaDispatch(unittest.TestCase):
             with maybe_autocast(self.device.type, torch.bfloat16):
                 compiled(x).float().sum().backward()
 
-        torch._dynamo.reset()
-        forward, backward = _sdpa_kernels(lambda: run(torch.compile(model, dynamic=False)))
+        forward, backward = _sdpa_kernels(lambda: run(torch.compile(model, dynamic=False, fullgraph=True)))
         self.assertEqual((forward, backward), ({"cudnn"}, {"cudnn"}))
 
+        # a second trace of the same module, which would otherwise reuse the first graph
         torch._dynamo.reset()
         with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
-            forward, backward = _sdpa_kernels(lambda: run(torch.compile(model, dynamic=False)))
+            forward, backward = _sdpa_kernels(lambda: run(torch.compile(model, dynamic=False, fullgraph=True)))
         self.assertEqual((forward, backward), ({"efficient"}, {"efficient"}))
-        torch._dynamo.reset()
 
 
 @parameterized_class(("device"), _devices)
