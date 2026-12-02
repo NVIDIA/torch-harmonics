@@ -3110,13 +3110,14 @@ _DOUBLE_BACKWARD_GRIDS = [
 
 # Error budgets in ULPs of the largest reference entry, for second-order gradients w.r.t. q, k and
 # v against the float64 ragged reference, measured on CPU at batch 2 over every grid and layer
-# variant: the optimized path in float32 (measured: 7.4) and the references in float64 (measured:
-# 12.8). Parameter gradients are sums over batch and points and take param_grad_ulps, as in the
+# variant: float32, on the optimized path and the references alike (measured: 7.4), and the
+# references in float64 (measured: 6.4). Parameter gradients are sums over batch and points and take param_grad_ulps, as in the
 # other attention tests, 64 on these grids (measured: 25.8); under autocast see
 # _double_backward_amp_ulps.
 _DOUBLE_BACKWARD_ULPS = 32
 _DOUBLE_BACKWARD_F64_ULPS = 64
-# with QK norm the normalization makes float32 less well conditioned (measured: 12.8)
+# with QK norm the normalization makes float32 less well conditioned (measured: 12.8, optimized;
+# 9.7, reference)
 _DOUBLE_BACKWARD_QKNORM_ULPS = 64
 # first-order gradients of the create_graph path, and of the compiled layer, against the eager
 # kernels', all in float32 (measured: 3.6 and 2.2)
@@ -3254,20 +3255,25 @@ class TestNeighborhoodAttentionDoubleBackward(unittest.TestCase):
         self.assertTrue(ok, f"{name}: second-order gradient differs from the ragged reference")
 
     @parameterized.expand(
-        [[name, gi, go, optimized, variant] for name, gi, go in _DOUBLE_BACKWARD_GRIDS for optimized in (True, False) for variant in _DOUBLE_BACKWARD_VARIANTS],
+        [
+            [name, gi, go, optimized, dtype, variant]
+            for name, gi, go in _DOUBLE_BACKWARD_GRIDS
+            # the optimized kernels compute in float32; the references in float32 and float64
+            for optimized, dtype in ((True, torch.float32), (False, torch.float32), (False, torch.float64))
+            for variant in _DOUBLE_BACKWARD_VARIANTS
+        ],
         skip_on_empty=True,
     )
-    def test_second_order_matches_ragged_reference(self, name, grid_in, grid_out, optimized_kernel, variant, verbose=False):
-        """Second-order gradients w.r.t. q, k, v and the parameters equal the ragged reference's, for each layer variant."""
+    def test_second_order_matches_ragged_reference(self, name, grid_in, grid_out, optimized_kernel, dtype, variant, verbose=False):
+        """Second-order gradients w.r.t. q, k, v and the parameters equal the ragged reference's, for each backend, dtype and layer variant."""
         if optimized_kernel and not optimized_kernels_is_available():
             raise unittest.SkipTest("optimized kernels are not available")
         grid_in, grid_out = grid_in(), grid_out()
-        # the optimized kernels compute in float32; a float64 layer takes the reference
-        dtype = torch.float32 if optimized_kernel else torch.float64
         layer_kwargs = _DOUBLE_BACKWARD_VARIANTS[variant]
         layer, oracle = self._layers(grid_in, grid_out, optimized_kernel, dtype, **layer_kwargs)
+        self.assertEqual(layer.backend.reference, not optimized_kernel, f"{layer.backend.name} is not the backend asked for")
         q, k, v, mix = self._inputs(layer, grid_in, grid_out, dtype, channels=layer.in_channels)
-        if not optimized_kernel:
+        if dtype == torch.float64:
             ulps = _DOUBLE_BACKWARD_F64_ULPS
         else:
             ulps = _DOUBLE_BACKWARD_QKNORM_ULPS if layer_kwargs.get("use_qknorm") else _DOUBLE_BACKWARD_ULPS
