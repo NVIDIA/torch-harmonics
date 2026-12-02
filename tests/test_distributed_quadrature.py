@@ -207,6 +207,29 @@ class TestDistributedQuadrature(unittest.TestCase):
         ok = compare_tensors("gradients", igrad_gather_full, igrad_full, atol=0.0, rtol=0.0, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "gradients")
 
+    def test_forward_mode_on_a_single_rank(self):
+        """
+        Without a split there is nothing to reduce and the layers call no collective, so they
+        differentiate in forward mode like the serial ones. The reduction primitives have no
+        forward-mode rule, so the guard around them is what keeps this working.
+        """
+        if thd.spatial_group_size() > 1:
+            self.skipTest("the spatial reduction has no forward-mode rule; this checks the single-rank path that skips it")
+        set_seed(333)
+        grid = th.as_grid("equiangular", nlat=12, nlon=24)
+        product = th.SphericalProductGrid(grid, th.LegendreGaussRadialGrid(nr=3, r_inner=1.0, r_outer=2.0))
+        for name, dist_layer, serial_layer, shape in (
+            ("surface", thd.DistributedQuadratureS2(grid), th.QuadratureS2(grid), (2, 3, *grid.shape)),
+            ("volume", thd.DistributedQuadratureVolume(product), th.QuadratureVolume(product), (2, 3, 3, *grid.shape)),
+        ):
+            dist_layer, serial_layer = dist_layer.to(self.device), serial_layer.to(self.device)
+            x = torch.randn(shape, device=self.device)
+            tangent = torch.randn_like(x)
+            out, out_tangent = torch.func.jvp(dist_layer, (x,), (tangent,))
+            # the quadrature is linear: its tangent is the integral of the input's tangent
+            self.assertTrue(compare_tensors(f"{name} output", out, serial_layer(x), atol=0.0, rtol=0.0))
+            self.assertTrue(compare_tensors(f"{name} tangent", out_tangent, serial_layer(tangent), atol=0.0, rtol=0.0))
+
     def test_a_healpix_grid_refuses_an_azimuthal_decomposition(self):
         """With azimuth ranks the rings would be cut mid-ring; the layer says so at construction."""
         if self.grid_size_w == 1:

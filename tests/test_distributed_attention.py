@@ -129,7 +129,7 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
 
     def _allreduce_param_grad(self, tensor):
         """
-        Sum a per-rank parameter gradient over the polar and azimuth groups.
+        Sum a per-rank parameter gradient over the spatial group, the whole polar x azimuth block.
 
         The distributed layers leave parameter gradients partial: each rank's holds the
         contribution of its own spatial chunk, and reducing them is the caller's job, as
@@ -137,10 +137,8 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         clone, since all_reduce is in place.
         """
         out = tensor.clone()
-        if self.grid_size_h > 1:
-            dist.all_reduce(out, group=self.h_group)
-        if self.grid_size_w > 1:
-            dist.all_reduce(out, group=self.w_group)
+        if thd.is_distributed_spatial():
+            dist.all_reduce(out, group=thd.spatial_group())
         return out
 
     @parameterized.expand(

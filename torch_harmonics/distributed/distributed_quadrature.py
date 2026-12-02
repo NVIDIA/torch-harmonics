@@ -38,8 +38,8 @@ from torch_harmonics.grid import GridS2, RegularGridShardS2, _rejects_legacy_sig
 from torch_harmonics.radial import SphericalProductGrid, split_radial
 from torch_harmonics.utils import recast_buffers_for
 
-from .primitives import reduce_from_azimuth_region, reduce_from_polar_region
-from .utils import azimuth_group_rank, azimuth_group_size, polar_group_rank, polar_group_size
+from .primitives import reduce_from_spatial_region
+from .utils import azimuth_group_rank, azimuth_group_size, polar_group_rank, polar_group_size, spatial_group_size
 
 
 class DistributedQuadratureS2(torch.nn.Module):
@@ -91,6 +91,7 @@ class DistributedQuadratureS2(torch.nn.Module):
         self.comm_rank_polar = polar_group_rank()
         self.comm_size_azimuth = azimuth_group_size()
         self.comm_rank_azimuth = azimuth_group_rank()
+        self.comm_size_spatial = spatial_group_size()
 
         # the grid decomposes itself; the shard carries this rank's extent and its
         # slice of the latitudes, and knows the shapes every other rank holds
@@ -146,10 +147,9 @@ class DistributedQuadratureS2(torch.nn.Module):
         """The sum over the local angular block and across the ranks, unchecked; shared with :class:`DistributedQuadratureVolume`."""
         # integrate over the spatial axes only, however many the grid has
         quad = torch.sum(x * self.quad_weight.to(torch.promote_types(x.dtype, torch.float32)), dim=self.spatial_dims)
-        if self.comm_size_polar > 1:
-            quad = reduce_from_polar_region(quad)
-        if self.comm_size_azimuth > 1:
-            quad = reduce_from_azimuth_region(quad)
+        # one all-reduce over the whole polar x azimuth block rather than one per axis
+        if self.comm_size_spatial > 1:
+            quad = reduce_from_spatial_region(quad)
 
         return quad
 
