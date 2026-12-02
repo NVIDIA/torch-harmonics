@@ -145,20 +145,23 @@ class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
 
     @parameterized.expand(
         [
-            ["driscoll-healy", torch.float64],
-            ["complex-degree", torch.float64],
-            ["diagonal", torch.float64],
-            ["driscoll-healy", torch.float16],
-            ["driscoll-healy", torch.bfloat16],
+            ["driscoll-healy", torch.float64, "reduce-scatter"],
+            ["complex-degree", torch.float64, "reduce-scatter"],
+            ["diagonal", torch.float64, "reduce-scatter"],
+            ["driscoll-healy", torch.float16, "reduce-scatter"],
+            ["driscoll-healy", torch.bfloat16, "reduce-scatter"],
+            ["driscoll-healy", torch.float64, "transpose"],
+            ["complex-degree", torch.float64, "transpose"],
+            ["diagonal", torch.float64, "transpose"],
         ],
         skip_on_empty=True,
     )
-    def test_operator_type_matches_serial(self, operator_type, dtype, verbose=False):
+    def test_operator_type_matches_serial(self, operator_type, dtype, polar_exchange, verbose=False):
         set_seed(333)
         grid = th.as_grid("legendre-gauss", nlat=12, nlon=24)
         kwargs = dict(in_channels=4, out_channels=6, num_groups=2, lmax=9, mmax=7, lmmax=6, bias=True, operator_type=operator_type)
         serial = th.SpectralConvS2(grid, grid, **kwargs).to(self.device)
-        parallel = thd.DistributedSpectralConvS2(grid, grid, **kwargs).to(self.device)
+        parallel = thd.DistributedSpectralConvS2(grid, grid, polar_exchange=polar_exchange, **kwargs).to(self.device)
         sharding = dict(hsize=self.grid_size_h, wsize=self.grid_size_w, hrank=self.hrank, wrank=self.wrank)
         with torch.no_grad():
             set_seed(333)

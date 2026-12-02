@@ -367,7 +367,8 @@ As a rule of thumb:
 
 The choice only affects the polar group. With a single polar rank both are the
 same local contraction, and the azimuth transposes are the same either way.
-`DistributedSpectralConvS2` builds its transforms with the default.
+`DistributedSpectralConvS2` takes `polar_exchange` as well and passes it to both
+of its transforms.
 
 ## 7. Clean-up
 
