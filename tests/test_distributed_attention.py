@@ -71,6 +71,14 @@ _SLOW_ATTN_SHAPES = frozenset(
 _DIST_CTX = {}
 
 
+# ULP budgets, of max|ref| in the dtype the layer runs in, for second-order gradients through the
+# halo backends against the serial float64 ragged reference, inputs and parameters alike.
+# fp16/bf16 are a float32 layer under autocast, measured against the float64 reference rather
+# than against another autocast run, so they exceed amp_ulps. Measured on CPU over 1 to 4 polar
+# ranks: fp32 15.3, fp64 3.8, fp16 6.2, bf16 4.6.
+_DOUBLE_BACKWARD_ULPS = {torch.float32: 32, torch.float64: 16, torch.float16: 16, torch.bfloat16: 16}
+
+
 def _ulps(dtype):
     """
     ULP budget, of max|ref| in ``dtype``, for the output and input gradients. fp32: the
@@ -800,10 +808,15 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
     @parameterized.expand(
         [
             # grid_in, in_shape, grid_out, out_shape, dtype, optimized_kernel[, k_channels, out_channels]
+            # fp16/bf16: a float32 layer whose forward runs under maybe_autocast
             ["healpix", (8,), "healpix", (8,), torch.float32, True],
             ["healpix", (8,), "healpix", (4,), torch.float32, True],  # downsampling
             ["healpix", (8,), "healpix", (8,), torch.float64, False],  # the halo reference, in float64
             ["healpix", (8,), "healpix", (8,), torch.float32, True, 8, 6],  # queries/keys, values and input of different widths
+            ["healpix", (8,), "healpix", (8,), torch.float16, True],
+            ["healpix", (8,), "healpix", (8,), torch.bfloat16, True],
+            ["healpix", (8,), "healpix", (4,), torch.float16, True],  # downsampling
+            ["healpix", (8,), "healpix", (4,), torch.bfloat16, True],  # downsampling
         ],
         skip_on_empty=True,
     )
@@ -814,12 +827,16 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         so every rank's share is a partial sum of the global loss and the halo exchange carries
         the cross-rank terms in both backward passes. The penalty is the squared norm of the
         gradients w.r.t. q, k and v, which are disjoint shards, so it too adds up over ranks.
+        Under autocast only the forward of the layer under test is autocast, as in the AMP pattern;
+        the oracle stays in float64.
         """
         set_seed(333)
+        autocast_dtype = dtype if dtype in (torch.float16, torch.bfloat16) else None
+        param_dtype = torch.float32 if autocast_dtype is not None else dtype
         gin, gout = make_grid(grid_in, in_shape), make_grid(grid_out, out_shape)
         self.skip_unless_decomposable(gin, gout)
         args = dict(in_channels=4, grid_in=gin, grid_out=gout, num_heads=2, k_channels=k_channels, out_channels=out_channels)
-        attn_dist = thd.DistributedNeighborhoodAttentionS2(**args, optimized_kernel=optimized_kernel).to(self.device, dtype)
+        attn_dist = thd.DistributedNeighborhoodAttentionS2(**args, optimized_kernel=optimized_kernel).to(self.device, param_dtype)
         if self._refuses_device(attn_dist):
             return
         # the second backward has to cross ranks through the halo exchange for this to test it
@@ -842,20 +859,21 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         c_out = attn_dist.out_channels
         mix = torch.randn(c_out, c_out, device=self.device, dtype=torch.float64) / c_out**0.5
 
-        def penalty_grads(layer, q, k, v):
+        def penalty_grads(layer, q, k, v, autocast_dtype=None):
             params = list(layer.parameters())
-            out = layer(q, k, v)
+            with maybe_autocast(self.device.type, autocast_dtype):
+                out = layer(q, k, v)
             loss = torch.tanh(torch.einsum("bc...,cd->bd...", out.to(mix.dtype), mix)).sum()
             grads = torch.autograd.grad(loss, (q, k, v), create_graph=True)
             return torch.autograd.grad(sum((g * g).sum() for g in grads), [q, k, v] + params)
 
         expected = penalty_grads(oracle, *(full[n].clone().requires_grad_(True) for n in "qkv"))
-        local = {n: self.split_field(full[n], shards[n]).to(dtype).requires_grad_(True) for n in "qkv"}
-        got = penalty_grads(attn_dist, local["q"], local["k"], local["v"])
+        local = {n: self.split_field(full[n], shards[n]).to(param_dtype).requires_grad_(True) for n in "qkv"}
+        got = penalty_grads(attn_dist, local["q"], local["k"], local["v"], autocast_dtype=autocast_dtype)
         self._sync()
 
         verbose = verbose and self.world_rank == 0
-        ulps, eps_dtype = (32, torch.float32) if dtype == torch.float32 else (16, torch.float64)
+        ulps, eps_dtype = _DOUBLE_BACKWARD_ULPS[dtype], dtype
         for i, n in enumerate("qkv"):
             ok = compare_tensors(
                 f"{n} second-order grad", got[i].to(torch.float64), self.split_field(expected[i], shards[n]), atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=eps_dtype, verbose=verbose
