@@ -71,14 +71,6 @@ _SLOW_ATTN_SHAPES = frozenset(
 _DIST_CTX = {}
 
 
-# ULP budgets, of max|ref| in the dtype the layer runs in, for second-order gradients through the
-# halo backends against the serial float64 ragged reference, inputs and parameters alike.
-# fp16/bf16 are a float32 layer under autocast, measured against the float64 reference rather
-# than against another autocast run, so they exceed amp_ulps. Measured on CPU over 1 to 4 polar
-# ranks: fp32 15.3, fp64 3.8, fp16 6.2, bf16 4.6.
-_DOUBLE_BACKWARD_ULPS = {torch.float32: 32, torch.float64: 16, torch.float16: 16, torch.bfloat16: 16}
-
-
 def _ulps(dtype):
     """
     ULP budget, of max|ref| in ``dtype``, for the output and input gradients. fp32: the
@@ -821,14 +813,17 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         skip_on_empty=True,
     )
     def test_double_backward(self, grid_in, in_shape, grid_out, out_shape, dtype, optimized_kernel, k_channels=None, out_channels=None, verbose=False):
-        """Second-order gradients through the halo backends equal the serial ragged reference's in float64.
+        """Second-order gradients through the halo backends equal the serial layer's.
 
         The loss mixes channels with a matrix before a tanh, which keeps it local to each point,
         so every rank's share is a partial sum of the global loss and the halo exchange carries
         the cross-rank terms in both backward passes. The penalty is the squared norm of the
         gradients w.r.t. q, k and v, which are disjoint shards, so it too adds up over ranks.
-        Under autocast only the forward of the layer under test is autocast, as in the AMP pattern;
-        the oracle stays in float64.
+        In float32 and float64 the serial layer is the ragged reference in float64. Under autocast
+        it is the serial layer on the same backend under the same autocast, as in the other tests
+        of this file: only the forward is autocast, as in the AMP pattern, and both sides round
+        the same operands, which amp_ulps is calibrated for. The serial tests compare autocast
+        against the float64 reference.
         """
         set_seed(333)
         autocast_dtype = dtype if dtype in (torch.float16, torch.bfloat16) else None
@@ -844,20 +839,21 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
             received = torch.tensor([attn_dist.halo.recv_prev + attn_dist.halo.recv_next], device=self.device)
             dist.all_reduce(received, group=self.h_group)
             self.assertGreater(int(received.item()), 0, "the halo receives no rows, so nothing crosses ranks")
-        oracle = th.NeighborhoodAttentionS2(**args, optimized_kernel=False).to(self.device, torch.float64)
-        self.assertEqual(oracle.backend.name, "ragged-reference")
+        oracle_dtype = torch.float64 if autocast_dtype is None else param_dtype
+        oracle = th.NeighborhoodAttentionS2(**args, optimized_kernel=optimized_kernel and autocast_dtype is not None).to(self.device, oracle_dtype)
+        self.assertEqual(oracle.backend.name, "ragged-reference" if autocast_dtype is None else "ragged-optimized")
         with torch.no_grad():
             for p_dist, p_oracle in zip(attn_dist.parameters(), oracle.parameters()):
-                p_oracle.copy_(p_dist.to(torch.float64))
+                p_oracle.copy_(p_dist.to(oracle_dtype))
 
         full = {
-            "q": torch.randn(2, 4, *gout.shape, device=self.device, dtype=torch.float64),
-            "k": torch.randn(2, 4, *gin.shape, device=self.device, dtype=torch.float64),
-            "v": torch.randn(2, 4, *gin.shape, device=self.device, dtype=torch.float64),
+            "q": torch.randn(2, 4, *gout.shape, device=self.device, dtype=oracle_dtype),
+            "k": torch.randn(2, 4, *gin.shape, device=self.device, dtype=oracle_dtype),
+            "v": torch.randn(2, 4, *gin.shape, device=self.device, dtype=oracle_dtype),
         }
         shards = {"q": attn_dist.shard_out, "k": attn_dist.shard_in, "v": attn_dist.shard_in}
         c_out = attn_dist.out_channels
-        mix = torch.randn(c_out, c_out, device=self.device, dtype=torch.float64) / c_out**0.5
+        mix = torch.randn(c_out, c_out, device=self.device, dtype=oracle_dtype) / c_out**0.5
 
         def penalty_grads(layer, q, k, v, autocast_dtype=None):
             params = list(layer.parameters())
@@ -867,20 +863,37 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
             grads = torch.autograd.grad(loss, (q, k, v), create_graph=True)
             return torch.autograd.grad(sum((g * g).sum() for g in grads), [q, k, v] + params)
 
-        expected = penalty_grads(oracle, *(full[n].clone().requires_grad_(True) for n in "qkv"))
+        expected = penalty_grads(oracle, *(full[n].clone().requires_grad_(True) for n in "qkv"), autocast_dtype=autocast_dtype)
         local = {n: self.split_field(full[n], shards[n]).to(param_dtype).requires_grad_(True) for n in "qkv"}
         got = penalty_grads(attn_dist, local["q"], local["k"], local["v"], autocast_dtype=autocast_dtype)
         self._sync()
 
         verbose = verbose and self.world_rank == 0
-        ulps, eps_dtype = _DOUBLE_BACKWARD_ULPS[dtype], dtype
+        # the file's budgets: _ulps for the inputs, param_grad_ulps for the parameters, of the
+        # dtype the layer runs in; the inputs are gathered, so the ULPs are of the global max|ref|
+        ulps = _ulps(dtype)
+        pg_ulps = param_grad_ulps(local["q"].shape[0] * max(gin.npoints, gout.npoints), dtype)
         for i, n in enumerate("qkv"):
             ok = compare_tensors(
-                f"{n} second-order grad", got[i].to(torch.float64), self.split_field(expected[i], shards[n]), atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=eps_dtype, verbose=verbose
+                f"{n} second-order grad",
+                self.gather_field(got[i], shards[n]).to(torch.float64),
+                expected[i].to(torch.float64),
+                atol=0.0,
+                rtol=0.0,
+                ulps=ulps,
+                eps_dtype=dtype,
+                verbose=verbose,
             )
-            self.assertTrue(reduce_success(ok, self.device), f"{n}: second-order gradient differs from the serial ragged reference")
+            self.assertTrue(reduce_success(ok, self.device), f"{n}: second-order gradient differs from the serial layer")
         for (name, _), g, e in zip(attn_dist.named_parameters(), got[3:], expected[3:]):
             ok = compare_tensors(
-                f"{name} second-order grad", self._allreduce_param_grad(g).to(torch.float64), e, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=eps_dtype, verbose=verbose
+                f"{name} second-order grad",
+                self._allreduce_param_grad(g).to(torch.float64),
+                e.to(torch.float64),
+                atol=0.0,
+                rtol=0.0,
+                ulps=pg_ulps,
+                eps_dtype=dtype,
+                verbose=verbose,
             )
-            self.assertTrue(reduce_success(ok, self.device), f"{name}: second-order gradient differs from the serial ragged reference")
+            self.assertTrue(reduce_success(ok, self.device), f"{name}: second-order gradient differs from the serial layer")

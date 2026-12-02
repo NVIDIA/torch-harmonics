@@ -44,6 +44,7 @@ from parameterized import parameterized, parameterized_class
 from test_neighborhood import _brute_force_neighborhood
 from testutils import (
     _ProductGridAsRagged,
+    amp_ulps,
     build_psi_segments,
     compare_tensors,
     expand_psi_segments,
@@ -3107,15 +3108,35 @@ _DOUBLE_BACKWARD_GRIDS = [
     ("healpix", lambda: HealpixGrid(nside=2), lambda: HealpixGrid(nside=2)),
 ]
 
-# Error budgets in ULPs of the largest reference entry, for second-order gradients against the
-# float64 ragged reference, measured at batch 2 over every grid and layer variant: the optimized
-# path in float32 (measured: 8.9), the references in float64 (measured: 25.8), and under autocast
-# in the autocast dtype (measured: 2.3).
+# Error budgets in ULPs of the largest reference entry, for second-order gradients w.r.t. q, k and
+# v against the float64 ragged reference, measured on CPU at batch 2 over every grid and layer
+# variant: the optimized path in float32 (measured: 7.4) and the references in float64 (measured:
+# 12.8). Parameter gradients are sums over batch and points and take param_grad_ulps, as in the
+# other attention tests, 64 on these grids (measured: 25.8); under autocast see
+# _double_backward_amp_ulps.
 _DOUBLE_BACKWARD_ULPS = 32
 _DOUBLE_BACKWARD_F64_ULPS = 64
-_DOUBLE_BACKWARD_AMP_ULPS = 16
 # with QK norm the normalization makes float32 less well conditioned (measured: 12.8)
 _DOUBLE_BACKWARD_QKNORM_ULPS = 64
+# first-order gradients of the create_graph path, and of the compiled layer, against the eager
+# kernels', all in float32 (measured: 3.6 and 2.2)
+_FIRST_ORDER_ULPS = 16
+
+
+def _double_backward_amp_ulps(budget):
+    """
+    A budget under autocast against the float64 reference: four times amp_ulps or param_grad_ulps.
+
+    Those are calibrated for two autocast runs, which round the same operands to the autocast
+    dtype and differ by about one rounding (amp_ulps: measured up to 0.83). The float64 reference
+    rounds none, so the rounding of the operands itself counts, and it shows already at first
+    order: the first-order gradients under autocast differ from the float64 reference by up to
+    2.2 ULPs for q, k and v and 5.2 for the parameters, whose sums gather more of it (measured on
+    CPU, batch 2, every double-backward grid, fp16 and bf16). The second order adds no more
+    (measured: 2.3 and 3.5). The distributed test compares two autocast runs and keeps amp_ulps.
+    """
+    return 4.0 * budget
+
 
 # Layer variants of the second-order comparison, as layer arguments over in_channels=4 and
 # num_heads=2. QK norm takes 8 channels per head, which keeps float32 well conditioned. "kv channels"
@@ -3224,6 +3245,10 @@ class TestNeighborhoodAttentionDoubleBackward(unittest.TestCase):
         grads = self._penalty_grads(oracle, *flat, mix)
         return [g.reshape(t.shape) for g, t in zip(grads[:3], (q, k, v))] + list(grads[3:])
 
+    def _param_ulps(self, q, grid_in, grid_out, dtype):
+        """param_grad_ulps for the batch and grids, as the other attention tests take it."""
+        return param_grad_ulps(q.shape[0] * max(grid_in.npoints, grid_out.npoints), dtype)
+
     def _check(self, name, got, expected, ulps, verbose):
         ok = compare_tensors(name, got.to(torch.float64), expected, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=got.dtype, verbose=verbose)
         self.assertTrue(ok, f"{name}: second-order gradient differs from the ragged reference")
@@ -3250,10 +3275,11 @@ class TestNeighborhoodAttentionDoubleBackward(unittest.TestCase):
         got = self._penalty_grads(layer, *(t.clone().requires_grad_(True) for t in (q, k, v)), mix)
         expected = self._oracle_grads(oracle, q, k, v, mix)
 
+        pg_ulps = self._param_ulps(q, grid_in, grid_out, dtype)
         names = ["q", "k", "v"] + [n for n, _ in layer.named_parameters()]
-        for n, g, e in zip(names, got, expected):
+        for i, (n, g, e) in enumerate(zip(names, got, expected)):
             with self.subTest(backend=layer.backend.name, gradient=n):
-                self._check(n, g, e, ulps, verbose)
+                self._check(n, g, e, ulps if i < 3 else pg_ulps, verbose)
 
     @parameterized.expand([[name, gi, go] for name, gi, go in _DOUBLE_BACKWARD_GRIDS], skip_on_empty=True)
     def test_create_graph_keeps_first_order(self, name, grid_in, grid_out, verbose=False):
@@ -3270,7 +3296,7 @@ class TestNeighborhoodAttentionDoubleBackward(unittest.TestCase):
         graphed = torch.autograd.grad(layer(*inputs), inputs, grad, create_graph=True)
         for n, g, p in zip("qkv", graphed, plain):
             with self.subTest(gradient=n):
-                self.assertTrue(compare_tensors(f"{n} grad", g.detach(), p, atol=0.0, rtol=0.0, ulps=16, verbose=verbose))
+                self.assertTrue(compare_tensors(f"{n} grad", g.detach(), p, atol=0.0, rtol=0.0, ulps=_FIRST_ORDER_ULPS, verbose=verbose))
 
     @parameterized.expand([[name, gi, go] for name, gi, go in _DOUBLE_BACKWARD_GRIDS], skip_on_empty=True)
     def test_gradgradcheck_reference(self, name, grid_in, grid_out, verbose=False):
@@ -3308,10 +3334,13 @@ class TestNeighborhoodAttentionDoubleBackward(unittest.TestCase):
             self.assertEqual(inputs, {torch.float32}, f"the differentiable backward computed in {inputs}, not float32")
             self.assertEqual(grads, {torch.float32}, f"the differentiable backward returned {grads}, not float32")
 
-        for n, g, e in zip(["q", "k", "v"], got[:3], expected[:3]):
+        ulps = _double_backward_amp_ulps(amp_ulps(autocast_dtype))
+        pg_ulps = _double_backward_amp_ulps(self._param_ulps(q, grid_in, grid_out, autocast_dtype))
+        names = ["q", "k", "v"] + [n for n, _ in layer.named_parameters()]
+        for i, (n, g, e) in enumerate(zip(names, got, expected)):
             with self.subTest(gradient=n):
                 self.assertTrue(torch.isfinite(g).all(), f"{n}: non-finite second-order gradient under autocast")
-                ok = compare_tensors(n, g.to(torch.float64), e, atol=0.0, rtol=0.0, ulps=_DOUBLE_BACKWARD_AMP_ULPS, eps_dtype=autocast_dtype, verbose=verbose)
+                ok = compare_tensors(n, g.to(torch.float64), e, atol=0.0, rtol=0.0, ulps=ulps if i < 3 else pg_ulps, eps_dtype=autocast_dtype, verbose=verbose)
                 self.assertTrue(ok, f"{n}: second-order gradient under autocast differs from the ragged reference")
 
     @parameterized.expand(
@@ -3340,11 +3369,12 @@ class TestNeighborhoodAttentionDoubleBackward(unittest.TestCase):
             got = self._penalty_grads(layer, *(t.clone().requires_grad_(True) for t in (q, k, v)), mix)
         expected = self._oracle_grads(oracle, q, k, v, mix)
 
+        pg_ulps = self._param_ulps(q, grid_in, grid_out, torch.float32)
         names = ["q", "k", "v"] + [n for n, _ in layer.named_parameters()]
-        for n, g, e in zip(names, got, expected):
+        for i, (n, g, e) in enumerate(zip(names, got, expected)):
             with self.subTest(gradient=n):
                 self.assertTrue(torch.isfinite(g).all(), f"{n}: non-finite second-order gradient")
-                self._check(n, g, e, _DOUBLE_BACKWARD_ULPS, verbose)
+                self._check(n, g, e, _DOUBLE_BACKWARD_ULPS if i < 3 else pg_ulps, verbose)
 
     @parameterized.expand([[name, gi, go] for name, gi, go in _DOUBLE_BACKWARD_GRIDS if name in ("same", "healpix")], skip_on_empty=True)
     @requires_torch_compile
@@ -3381,4 +3411,4 @@ class TestNeighborhoodAttentionDoubleBackward(unittest.TestCase):
 
         for n, c, e in zip("qkv", compiled, eager):
             with self.subTest(gradient=n):
-                self.assertTrue(compare_tensors(f"{n} grad", c, e, atol=0.0, rtol=0.0, ulps=16, verbose=verbose))
+                self.assertTrue(compare_tensors(f"{n} grad", c, e, atol=0.0, rtol=0.0, ulps=_FIRST_ORDER_ULPS, verbose=verbose))
