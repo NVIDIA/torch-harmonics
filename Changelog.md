@@ -4,6 +4,7 @@
 
 ### v1.0.0rc1 (unreleased)
 
+* `AttentionS2` shifts the log quadrature weights it uses as the softmax mask so that the largest is 0. Under autocast the mask is cast to fp16/bf16 with the query, and unshifted, at around -8 to -9 on a 1-degree grid, that rounding perturbed the quadrature weights by about 2 ULPs of the autocast dtype (up to 3% per point in bf16); shifted, by 0.06 ULPs. The shift cancels in the softmax, so float32 and float64 results change only by rounding.
 * Fixed the example `W11LossS2` and `NormalLossS2` to differentiate in colatitude on the actual grid nodes. `NormalLossS2` includes the documented L1 term and applies each sample's mask to its own loss.
 * The example `L2LossS2` now has a zero gradient at an exact fit. `DiceLossS2` skips fully ignored samples and gives zero loss and gradients for a fully ignored batch.
 * **Breaking** for the example Ginzburg–Landau solver. The state now holds separate spectra for the real and imaginary fields, and the cubic term is `|u|²u`. Initialize the state with `SphereSolver.grid2spec` on a complex field or `SphereSolver.randspec(complex_field=True)`.

@@ -95,8 +95,19 @@ def _drop_inert_key_bias(module, state_dict, prefix, local_metadata, strict, mis
 
 @shared_table
 def _log_point_weights(grid: GridS2) -> torch.Tensor:
-    """The log of the input grid's quadrature weights, ``(1, 1, npoints)`` float32, shared between layers on that grid."""
-    return torch.log(grid.point_weights(torch.float32)).reshape(1, 1, -1)
+    """
+    The log of the input grid's quadrature weights, shifted so that the largest is 0,
+    ``(1, 1, npoints)`` float32, shared between layers on that grid.
+
+    The shift is exact, since a constant added to every logit of a row cancels in the
+    softmax, and it is what keeps the mask accurate under autocast, which casts it to the
+    autocast dtype with the query. Unshifted, the log weights sit around ``log(4 pi / npoints)``,
+    -8 to -9 on a 1-degree grid, where bf16 rounds them in steps of up to 1/16, an error of
+    up to 3% on each quadrature weight. Shifted, the bulk of the sphere sits near 0 and only
+    the near-pole weights, which are small anyway, keep a sizeable absolute rounding.
+    """
+    log_weights = torch.log(grid.point_weights(torch.float32))
+    return (log_weights - log_weights.max()).reshape(1, 1, -1)
 
 
 class AttentionS2(SharedBufferMixin, nn.Module):
@@ -186,9 +197,10 @@ class AttentionS2(SharedBufferMixin, nn.Module):
 
         # Any ring grid, ragged ones included: global attention reads only the points
         # and their weights. It does not go down to a bare PointSetS2 because the mask
-        # below is GridS2.point_weights, computed in float32 so that it matches an
-        # already-trained model bit for bit; the point set's float64 quad_weights would
-        # round differently.
+        # below is GridS2.point_weights, computed in float32 as it always has been; the
+        # point set's float64 quad_weights would round differently. (Shifting the log
+        # weights to a maximum of 0 already moved float32 outputs by rounding, see
+        # _log_point_weights; there is no need to move them further.)
         #
         # There is no longitude constraint either, unlike the neighbourhood layer:
         # every output point attends to every input point, so there is no p-shift that
