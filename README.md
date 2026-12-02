@@ -410,6 +410,8 @@ with torch.autocast(device_type="cuda", enabled = True):
    xt = some_more_math(xt)
 ```
 
+`SpectralConvS2` and `DistributedSpectralConvS2` already do this internally: both of their SHTs compute in at least `float32`, and only the spectral bias and channel mixing follow autocast.
+
 Depending on the problem, it might be beneficial to upcast data to `float64` instead of `float32` precision for numerical stability.
 
 ## Contributors

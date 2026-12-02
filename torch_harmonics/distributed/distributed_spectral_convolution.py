@@ -121,6 +121,10 @@ class DistributedSpectralConvS2(nn.Module):
     operator_type : str, optional
         ``"complex-degree"`` (default), ``"driscoll-healy"`` or ``"diagonal"``,
         as in :class:`~torch_harmonics.SpectralConvS2`.
+    polar_exchange : str, optional
+        How the Legendre contraction of both SHTs is completed over the polar group,
+        ``"reduce-scatter"`` (the default) or ``"transpose"``, see
+        :class:`DistributedRealSHT`. Results agree up to rounding.
 
     Raises
     ------
@@ -128,7 +132,7 @@ class DistributedSpectralConvS2(nn.Module):
         If a grid is neither a regular grid nor a HEALPix grid.
     ValueError
         If ``in_channels`` or ``out_channels`` is not divisible by
-        ``num_groups``, or ``operator_type`` is unknown.
+        ``num_groups``, or ``operator_type`` or ``polar_exchange`` is unknown.
     NotImplementedError
         If a grid is a HEALPix grid and the azimuth group has more than one rank.
 
@@ -165,6 +169,7 @@ class DistributedSpectralConvS2(nn.Module):
         mmax: Optional[int] = None,
         lmmax: Optional[int] = None,
         operator_type: str = "complex-degree",
+        polar_exchange: str = "reduce-scatter",
     ):
         super().__init__()
 
@@ -194,8 +199,9 @@ class DistributedSpectralConvS2(nn.Module):
         self.lmax, self.mmax, self.lmmax = trunc.lmax, trunc.mmax, trunc.lmmax
 
         # set up sht layers
-        self.sht = DistributedRealSHT(self.grid_in, lmax=self.lmax, mmax=self.mmax, lmmax=self.lmmax)
-        self.isht = DistributedInverseRealSHT(self.grid_out, lmax=self.lmax, mmax=self.mmax, lmmax=self.lmmax)
+        self.sht = DistributedRealSHT(self.grid_in, lmax=self.lmax, mmax=self.mmax, lmmax=self.lmmax, polar_exchange=polar_exchange)
+        self.isht = DistributedInverseRealSHT(self.grid_out, lmax=self.lmax, mmax=self.mmax, lmmax=self.lmmax, polar_exchange=polar_exchange)
+        self.polar_exchange = polar_exchange
 
         # extract sht parameters
         self.l_shapes = self.isht.l_shapes
@@ -217,7 +223,7 @@ class DistributedSpectralConvS2(nn.Module):
 
     def extra_repr(self):
         radial = "" if self.radial is None else f",\nradial={self.radial!r}"
-        return f"grid_in={self.grid_in!r},\ngrid_out={self.grid_out!r}{radial},\nin_channels={self.in_channels}, out_channels={self.out_channels}, lmax={self.lmax}, mmax={self.mmax}, lmmax={self.lmmax}, num_groups={self.num_groups}, operator_type={self.operator_type!r}"
+        return f"grid_in={self.grid_in!r},\ngrid_out={self.grid_out!r}{radial},\nin_channels={self.in_channels}, out_channels={self.out_channels}, lmax={self.lmax}, mmax={self.mmax}, lmmax={self.lmmax}, num_groups={self.num_groups}, bias={hasattr(self, 'spectral_bias')}, operator_type={self.operator_type!r}, polar_exchange={self.polar_exchange!r}"
 
     def forward(self, x):
         check_field(x, self.sht.shard, leading=(None, self.in_channels), radial=self.radial)
