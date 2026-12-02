@@ -20,6 +20,7 @@ walkthrough.
    is_initialized
    is_distributed_polar
    is_distributed_azimuth
+   is_distributed_spatial
 ```
 
 ## Process group accessors
@@ -37,6 +38,10 @@ walkthrough.
    azimuth_group
    azimuth_group_rank
    azimuth_group_size
+   spatial_group
+   spatial_group_rank
+   spatial_group_size
+   spatial_rank_grid
 ```
 
 ## Data partitioning

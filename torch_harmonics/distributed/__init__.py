@@ -67,8 +67,13 @@ from .utils import (
     init,
     is_distributed_azimuth,
     is_distributed_polar,
+    is_distributed_spatial,
     is_initialized,
     polar_group,
     polar_group_rank,
     polar_group_size,
+    spatial_group,
+    spatial_group_rank,
+    spatial_group_size,
+    spatial_rank_grid,
 )
