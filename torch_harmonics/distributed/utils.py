@@ -31,7 +31,7 @@
 
 # we need this in order to enable distributed
 import os
-from typing import List
+from typing import List, Tuple
 
 import torch
 import torch.distributed as dist
@@ -42,6 +42,13 @@ from torch_harmonics.grid import RegularGridS2
 _POLAR_PARALLEL_GROUP = None
 _AZIMUTH_PARALLEL_GROUP = None
 _IS_INITIALIZED = False
+
+# the spatial group spans the polar x azimuth block, see init
+_SPATIAL_PARALLEL_GROUP = None
+# whether finalize destroys it: not when it is the polar or azimuth group itself
+_SPATIAL_GROUP_OWNED = False
+# spatial-group rank of the rank holding each (polar, azimuth) chunk
+_SPATIAL_RANK_GRID: Tuple[Tuple[int, ...], ...] = ((0,),)
 
 # whether the polar group has run a collective that every member joined, see _start_polar_group
 _POLAR_GROUP_STARTED = False
@@ -87,7 +94,139 @@ def azimuth_group():
     return _AZIMUTH_PARALLEL_GROUP
 
 
-def init(polar_process_group, azimuth_process_group):
+def spatial_group():
+    """
+    Return the spatial process group set up by :func:`init`, or ``None``.
+
+    It spans the whole polar x azimuth block of ranks that together hold one field, for
+    communication that crosses both axes at once, such as a single collective over every
+    spatial rank or a ring through all of them. Where one of the two axes is not split it
+    is the other axis' group itself, and ``None`` where neither is.
+
+    Its rank order is the communicator's own, by global rank, which need not be the order
+    of the chunks; :func:`spatial_rank_grid` maps between the two.
+    """
+    return _SPATIAL_PARALLEL_GROUP
+
+
+def _group_size(group) -> int:
+    """Size of ``group``, 1 for ``None``."""
+    return 1 if group is None else dist.get_world_size(group=group)
+
+
+def _collective_device(group) -> torch.device:
+    """Where a tensor for a collective on ``group`` lives: this rank's GPU for NCCL, else the CPU."""
+    if dist.get_backend(group) == "nccl":
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
+
+
+def _all_gather_ints(values: List[int], group) -> List[List[int]]:
+    """
+    Every member's ``values``, all of the same length, in the order of the members' ranks in
+    ``group``; ``None`` is the default group, as for the collectives themselves.
+    """
+    local = torch.tensor(values, dtype=torch.int64, device=_collective_device(group))
+    gathered = [torch.empty_like(local) for _ in range(dist.get_world_size(group=group))]
+    dist.all_gather(gathered, local, group=group)
+    return [t.tolist() for t in gathered]
+
+
+def _gather_block(polar_process_group, azimuth_process_group) -> List[List[int]]:
+    """
+    The global ranks of this rank's spatial block, ``[polar chunk][azimuth chunk]``.
+
+    Built from the two groups alone: an all-gather over the azimuth group gives the row of
+    the block this rank sits in, and one over the polar group stacks the rows. Each is a
+    collective of its own group only.
+    """
+    row = [dist.get_rank()]
+    if _group_size(azimuth_process_group) > 1:
+        row = [r for (r,) in _all_gather_ints(row, azimuth_process_group)]
+    if _group_size(polar_process_group) > 1:
+        return _all_gather_ints(row, polar_process_group)
+    return [row]
+
+
+# what each rank reports about its block in init, see _setup_spatial_group
+_BLOCK_DERIVED = 0  # no communicator of its own: one axis or none is split
+_BLOCK_CREATE = 1  # both axes are split and no group was passed: init creates one
+_BLOCK_GIVEN = 2  # a group was passed and holds exactly the block
+_BLOCK_GIVEN_MISMATCH = 3  # a group was passed that does not hold the block
+
+
+def _setup_spatial_group(polar_process_group, azimuth_process_group, spatial_process_group):
+    """
+    The spatial group, whether :func:`finalize` should destroy it, and the rank grid, see :func:`init`.
+
+    Collective over the default group. ``dist.new_group`` is one -- with NCCL bound to a
+    device it splits the new communicator off the default one, which every rank of that
+    has to join, members or not -- so every rank has to create every block's group, in
+    the same order. Each rank reports its block's lowest global rank, its shape and how it
+    is to get its group, four integers, and from those every rank goes through the same
+    list of blocks. Every decision, an error included, is taken from that one list, so all
+    ranks take it alike and none is left waiting in a collective the others skipped.
+    """
+    if not dist.is_initialized():
+        if spatial_process_group is not None:
+            raise ValueError("a spatial process group was passed, but torch.distributed is not initialized")
+        return None, False, ((0,),)
+
+    block = _gather_block(polar_process_group, azimuth_process_group)
+    num_polar, num_azimuth = len(block), len(block[0])
+    members = sorted(r for row in block for r in row)
+
+    if spatial_process_group is not None:
+        given = sorted(dist.get_process_group_ranks(spatial_process_group))
+        mode = _BLOCK_GIVEN if given == members else _BLOCK_GIVEN_MISMATCH
+    elif num_polar > 1 and num_azimuth > 1:
+        mode = _BLOCK_CREATE
+    else:
+        mode = _BLOCK_DERIVED
+
+    reports = _all_gather_ints([members[0], num_polar, num_azimuth, mode], None)
+
+    mismatched = [rank for rank, report in enumerate(reports) if report[3] == _BLOCK_GIVEN_MISMATCH]
+    if mismatched:
+        raise ValueError(f"the spatial process group passed to init on ranks {mismatched} does not hold exactly the ranks of their polar x azimuth block")
+    blocks = {}
+    for rank, (leader, *shape_and_mode) in enumerate(reports):
+        blocks.setdefault(leader, []).append((rank, tuple(shape_and_mode)))
+    for leader, block_reports in blocks.items():
+        kinds = {kind for _, kind in block_reports}
+        (num_polar_l, num_azimuth_l, _), *_ = kinds
+        if len(kinds) > 1 or len(block_reports) != num_polar_l * num_azimuth_l:
+            raise ValueError(
+                f"the ranks of the spatial block led by rank {leader} disagree on its shape or its spatial group: "
+                f"{sorted(block_reports)}; every member must pass groups of the same block and pass a spatial group or not alike"
+            )
+
+    group, owned = None, False
+    for leader in sorted(blocks):
+        (_, (_, _, block_mode)), *_ = blocks[leader]
+        if block_mode == _BLOCK_CREATE:
+            new = dist.new_group(ranks=[rank for rank, _ in blocks[leader]])
+            if leader == members[0]:
+                group, owned = new, True
+
+    if mode == _BLOCK_GIVEN:
+        group = spatial_process_group
+        # not when it is one of the other two, which finalize destroys as such, nor the
+        # default group, which finalize never destroys
+        owned = not any(spatial_process_group is other for other in (polar_process_group, azimuth_process_group, dist.group.WORLD))
+    elif mode == _BLOCK_DERIVED:
+        if num_polar > 1:
+            group = polar_process_group
+        elif num_azimuth > 1:
+            group = azimuth_process_group
+
+    if group is None:
+        return None, False, ((0,),)
+    grid = tuple(tuple(dist.get_group_rank(group, r) for r in row) for row in block)
+    return group, owned, grid
+
+
+def init(polar_process_group, azimuth_process_group, spatial_process_group=None):
     """
     Initialize the torch-harmonics distributed backend.
 
@@ -103,6 +242,13 @@ def init(polar_process_group, azimuth_process_group):
     group.  See the :doc:`distributed guide </guide/distributed>` for a
     complete example of how to build the orthogonal communicator grid.
 
+    It also sets up the **spatial** group, :func:`spatial_group`, spanning the whole polar
+    x azimuth block. Where both axes are split and no ``spatial_process_group`` is passed,
+    it is created here; where only one is, it is that axis' group. Creating it is a
+    collective over the default group, so ``init`` has to be called on **every** rank of
+    the default group, as ``dist.new_group`` has to, including ranks of other replicas
+    of the same decomposition, and with NCCL after this rank's GPU is set.
+
     Parameters
     ----------
     polar_process_group : torch.distributed.ProcessGroup
@@ -111,6 +257,10 @@ def init(polar_process_group, azimuth_process_group):
     azimuth_process_group : torch.distributed.ProcessGroup
         Process group whose members share the same polar index and
         collectively own all longitude chunks.
+    spatial_process_group : torch.distributed.ProcessGroup, optional
+        A process group holding exactly the ranks of this rank's polar x azimuth block,
+        such as one a framework already has, to use instead of creating one. The members
+        of a block pass one or none alike.
 
     Examples
     --------
@@ -143,34 +293,67 @@ def init(polar_process_group, azimuth_process_group):
     global _AZIMUTH_PARALLEL_GROUP
     global _IS_INITIALIZED
     global _POLAR_GROUP_STARTED
+    global _SPATIAL_PARALLEL_GROUP
+    global _SPATIAL_GROUP_OWNED
+    global _SPATIAL_RANK_GRID
+    spatial, owned, grid = _setup_spatial_group(polar_process_group, azimuth_process_group, spatial_process_group)
     _POLAR_PARALLEL_GROUP = polar_process_group
     _AZIMUTH_PARALLEL_GROUP = azimuth_process_group
+    _SPATIAL_PARALLEL_GROUP = spatial
+    _SPATIAL_GROUP_OWNED = owned
+    _SPATIAL_RANK_GRID = grid
     _IS_INITIALIZED = True
     _POLAR_GROUP_STARTED = False
+
+
+def _is_default_group(group) -> bool:
+    """Whether ``group`` is the default process group, which torch-harmonics never destroys."""
+    return dist.is_initialized() and group is dist.group.WORLD
 
 
 def finalize():
     """
     Tear down the torch-harmonics distributed backend.
 
-    Destroys the polar and azimuth process groups that were registered by
-    :func:`init` and resets the internal state.  After calling this function,
+    Destroys the polar, azimuth and spatial process groups that were registered or
+    created by :func:`init` and resets the internal state.  After calling this function,
     :func:`is_initialized` returns ``False`` and distributed modules can no
     longer be used until :func:`init` is called again.
+
+    A group that is the default process group, ``dist.group.WORLD``, is left alone:
+    destroying it would destroy every other group with it, and it belongs to whoever
+    called ``dist.init_process_group``.
     """
     global _POLAR_PARALLEL_GROUP
     global _AZIMUTH_PARALLEL_GROUP
     global _IS_INITIALIZED
     global _POLAR_GROUP_STARTED
-    _POLAR_GROUP_STARTED = False
+    global _SPATIAL_PARALLEL_GROUP
+    global _SPATIAL_GROUP_OWNED
+    global _SPATIAL_RANK_GRID
+    destroy = []
     if is_initialized():
+        # the spatial group first, and only if it is not one of the other two, which it may alias
+        if _SPATIAL_GROUP_OWNED:
+            destroy.append(_SPATIAL_PARALLEL_GROUP)
         if is_distributed_polar():
-            dist.destroy_process_group(_POLAR_PARALLEL_GROUP)
-            _POLAR_PARALLEL_GROUP = None
+            destroy.append(_POLAR_PARALLEL_GROUP)
         if is_distributed_azimuth():
-            dist.destroy_process_group(_AZIMUTH_PARALLEL_GROUP)
-            _AZIMUTH_PARALLEL_GROUP = None
+            destroy.append(_AZIMUTH_PARALLEL_GROUP)
+    destroy = [group for group in destroy if not _is_default_group(group)]
+
+    # the state is reset whatever happens below, so a failure to destroy a group does not
+    # leave torch-harmonics pointing at groups that may already be gone
+    _POLAR_PARALLEL_GROUP = None
+    _AZIMUTH_PARALLEL_GROUP = None
+    _SPATIAL_PARALLEL_GROUP = None
+    _SPATIAL_GROUP_OWNED = False
+    _SPATIAL_RANK_GRID = ((0,),)
+    _POLAR_GROUP_STARTED = False
     _IS_INITIALIZED = False
+
+    for group in destroy:
+        dist.destroy_process_group(group)
 
 
 def _start_polar_group(device: torch.device) -> None:
@@ -204,6 +387,11 @@ def is_initialized() -> bool:
 def is_distributed_polar() -> bool:
     """Return ``True`` if a polar process group has been registered."""
     return _POLAR_PARALLEL_GROUP is not None
+
+
+def is_distributed_spatial() -> bool:
+    """Return ``True`` if a spatial process group is set, i.e. the polar or the azimuth axis is split, see :func:`spatial_group`."""
+    return _SPATIAL_PARALLEL_GROUP is not None
 
 
 def is_distributed_azimuth() -> bool:
@@ -241,6 +429,37 @@ def azimuth_group_rank() -> int:
         return 0
     else:
         return dist.get_rank(group=_AZIMUTH_PARALLEL_GROUP)
+
+
+def spatial_group_size() -> int:
+    """Return the number of ranks in the spatial group, the polar times the azimuth group size (1 if not distributed)."""
+    if not is_distributed_spatial():
+        return 1
+    return dist.get_world_size(group=_SPATIAL_PARALLEL_GROUP)
+
+
+def spatial_group_rank() -> int:
+    """
+    Return this rank's index within the spatial group (0 if not distributed).
+
+    That is the communicator's rank, by global rank; :func:`spatial_rank_grid` says which
+    chunk each rank holds.
+    """
+    if not is_distributed_spatial():
+        return 0
+    return dist.get_rank(group=_SPATIAL_PARALLEL_GROUP)
+
+
+def spatial_rank_grid() -> Tuple[Tuple[int, ...], ...]:
+    """
+    Return the spatial-group rank of every chunk of this rank's block.
+
+    A ``(polar group size, azimuth group size)`` nested tuple: entry ``[p][a]`` is the
+    :func:`spatial_group_rank` of the rank holding polar chunk ``p`` and azimuth chunk
+    ``a``, i.e. with :func:`polar_group_rank` ``p`` and :func:`azimuth_group_rank` ``a``.
+    ``((0,),)`` if not distributed. The same on every rank of the block.
+    """
+    return _SPATIAL_RANK_GRID
 
 
 def _point_shapes(shard) -> List[int]:

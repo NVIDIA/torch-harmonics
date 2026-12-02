@@ -85,6 +85,33 @@ because ``dist.new_group`` is a collective call.  Each rank only keeps the
 handle it actually belongs to.
 ```
 
+### The spatial group
+
+`init` also sets up a third group, {func}`~torch_harmonics.distributed.spatial_group`,
+which spans the whole polar x azimuth block of ranks that together hold one field. It is
+for communication that crosses both axes at once: a single all-reduce over every spatial
+rank instead of one per axis, or a ring through all of them. Where both axes are split,
+`init` creates it; where only one is, as on HEALPix, which is split over the polar axis
+only, it is that axis' group, and with neither split it is `None`.
+
+Creating it is a collective over the default group, just like `dist.new_group` itself,
+so `init` has to be called on **every** rank of the default group, including those of
+other replicas of the same decomposition (e.g. under data parallelism), and with NCCL
+after `torch.cuda.set_device`. A framework that already has such a group can pass it
+instead, `thd.init(polar_group, azimuth_group, spatial_process_group=spatial_group)`;
+it must hold exactly the ranks of the block.
+
+The group's rank order is the communicator's own, by global rank, which need not be the
+order of the chunks. {func}`~torch_harmonics.distributed.spatial_rank_grid` maps between
+the two: entry `[p][a]` is the spatial rank of the rank holding polar chunk `p` and
+azimuth chunk `a`.
+
+```python
+grid = thd.spatial_rank_grid()       # (num_polar, num_azimuth) nested tuple
+me = thd.spatial_group_rank()
+assert grid[thd.polar_group_rank()][thd.azimuth_group_rank()] == me
+```
+
 ## 3. Splitting the data with `compute_split_shapes`
 
 {func}`~torch_harmonics.distributed.compute_split_shapes` determines how a
