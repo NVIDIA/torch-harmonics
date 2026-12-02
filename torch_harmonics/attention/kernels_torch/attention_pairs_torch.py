@@ -139,7 +139,6 @@ def _attention_backward_pairs(
     qdotk_max = qdotk_max.scatter_reduce(1, out_idx.expand(batch, -1), qdotk.detach(), "amax")
     alpha = torch.exp(qdotk - qdotk_max[:, out_idx]) * w
     alpha_sum = torch.zeros_like(qdotk_max).index_add(1, out_idx, alpha)
-    # an empty row's zero sum has a NaN derivative here, but no pair indexes that row, so it never propagates
     alpha_norm = alpha * _reciprocal_or_zero(alpha_sum)[:, out_idx]
 
     dkx = dvx = dqy = None

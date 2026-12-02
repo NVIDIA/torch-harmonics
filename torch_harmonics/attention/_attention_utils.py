@@ -44,8 +44,14 @@ def _reciprocal_or_zero(alpha_sum: torch.Tensor) -> torch.Tensor:
     cutoff is below the input spacing -- has an empty softmax sum. Every path, the
     references, the kernels and the distributed finalize, returns zero output and zero
     gradient for it instead of dividing by that zero.
+
+    The zero sums are replaced before the division, not only masked after it: the reciprocal
+    of a zero would give an infinite derivative, and the masked zero gradient times it a NaN
+    in the backward, which anomaly detection rejects even though no input receives it.
     """
-    return torch.where(alpha_sum > 0, alpha_sum.reciprocal(), torch.zeros_like(alpha_sum))
+    populated = alpha_sum > 0
+    safe = torch.where(populated, alpha_sum, torch.ones_like(alpha_sum))
+    return torch.where(populated, safe.reciprocal(), torch.zeros_like(alpha_sum))
 
 
 # Input validation. The shape contract is checked by torch_harmonics._field_contract,

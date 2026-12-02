@@ -3247,7 +3247,7 @@ class TestNeighborhoodAttentionDoubleBackward(unittest.TestCase):
         inputs = [t.clone().requires_grad_(True) for t in (q, k, v)]
         out = layer(*inputs)
         grad = torch.randn_like(out)
-        plain = torch.autograd.grad(layer(*inputs), inputs, grad)
+        plain = torch.autograd.grad(out, inputs, grad)
         graphed = torch.autograd.grad(layer(*inputs), inputs, grad, create_graph=True)
         for n, g, p in zip("qkv", graphed, plain):
             with self.subTest(gradient=n):
@@ -3316,7 +3316,9 @@ class TestNeighborhoodAttentionDoubleBackward(unittest.TestCase):
         self.assertTrue(bool((counts == 0).any()) and bool((counts >= 2).any()), f"{name}: {int((counts == 0).sum())} empty, {int((counts >= 2).sum())} multi-neighbour rows")
         q, k, v, mix = self._inputs(layer, grid_in, grid_out, torch.float32)
 
-        got = self._penalty_grads(layer, *(t.clone().requires_grad_(True) for t in (q, k, v)), mix)
+        # anomaly detection rejects a NaN in any intermediate gradient, also one masked out later
+        with torch.autograd.detect_anomaly():
+            got = self._penalty_grads(layer, *(t.clone().requires_grad_(True) for t in (q, k, v)), mix)
         expected = self._oracle_grads(oracle, q, k, v, mix)
 
         names = ["q", "k", "v"] + [n for n, _ in layer.named_parameters()]
