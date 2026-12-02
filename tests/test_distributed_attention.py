@@ -803,12 +803,15 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
             # fp16/bf16: a float32 layer whose forward runs under maybe_autocast
             ["healpix", (8,), "healpix", (8,), torch.float32, True],
             ["healpix", (8,), "healpix", (4,), torch.float32, True],  # downsampling
+            ["healpix", (4,), "healpix", (8,), torch.float32, True],  # upsampling
             ["healpix", (8,), "healpix", (8,), torch.float64, False],  # the halo reference, in float64
             ["healpix", (8,), "healpix", (8,), torch.float32, True, 8, 6],  # queries/keys, values and input of different widths
             ["healpix", (8,), "healpix", (8,), torch.float16, True],
             ["healpix", (8,), "healpix", (8,), torch.bfloat16, True],
             ["healpix", (8,), "healpix", (4,), torch.float16, True],  # downsampling
             ["healpix", (8,), "healpix", (4,), torch.bfloat16, True],  # downsampling
+            ["healpix", (4,), "healpix", (8,), torch.float16, True],  # upsampling
+            ["healpix", (4,), "healpix", (8,), torch.bfloat16, True],  # upsampling
         ],
         skip_on_empty=True,
     )
@@ -861,7 +864,11 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
                 out = layer(q, k, v)
             loss = torch.tanh(torch.einsum("bc...,cd->bd...", out.to(mix.dtype), mix)).sum()
             grads = torch.autograd.grad(loss, (q, k, v), create_graph=True)
-            return torch.autograd.grad(sum((g * g).sum() for g in grads), [q, k, v] + params)
+            # scaled by a global constant, so every rank's share still adds up to the serial
+            # penalty: unscaled, the upsampling's value-projection gradient sums enough terms
+            # (measured: 3.3e4 in float32) to overflow fp16 under autocast, in the serial layer
+            # as in the distributed one
+            return torch.autograd.grad(sum((g * g).sum() for g in grads) / gout.npoints, [q, k, v] + params)
 
         expected = penalty_grads(oracle, *(full[n].clone().requires_grad_(True) for n in "qkv"), autocast_dtype=autocast_dtype)
         local = {n: self.split_field(full[n], shards[n]).to(param_dtype).requires_grad_(True) for n in "qkv"}
