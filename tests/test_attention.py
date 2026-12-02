@@ -795,6 +795,36 @@ class TestNeighborhoodAttentionRegularS2(unittest.TestCase):
         self.assertTrue(compare_tensors("eval disables SDPA dropout", out_a, out_b, atol=0.0, rtol=0.0, verbose=verbose))
 
     @parameterized.expand(
+        [[grid, dtype] for grid in ["equiangular", "legendre-gauss", "lobatto"] for dtype in [torch.float16, torch.bfloat16]],
+        skip_on_empty=True,
+    )
+    def test_attention_mask_survives_autocast(self, grid, dtype):
+        """Autocast casts the log-weight mask to fp16/bf16 along with the query, and the
+        softmax then sees the quadrature weights exp(mask) as they survived that rounding.
+        Unshifted, the log weights sit near log(4 pi / npoints), -8 to -9 on this 1-degree
+        grid, where bf16 rounds them in steps of 1/32 to 1/16 and fp16 in steps of 1/256 to
+        1/128. Weighted by the quadrature weights themselves, since that is how a weight's
+        error enters the attention integral, that is a quadrature error of 1.8-2.1 ULPs of
+        the autocast dtype, measured on all three grids at 1 and 0.25 degrees. Shifted to a
+        maximum of 0 it is 0.05-0.06 ULPs; the bound of 0.5 sits well clear of both.
+
+        Checked on the mask rather than through the layer's output: there the rounding of
+        q, k, v and the output to the autocast dtype is ~1 ULP on its own and hides the
+        mask's share (measured: 1.5-2.9 ULPs unshifted against 0.8-1.9 shifted)."""
+        g = as_grid(grid, nlat=181, nlon=360)
+        model = AttentionS2(grid_in=g, grid_out=g, in_channels=4, num_heads=1).to(self.device)
+        mask = model.log_point_weights.reshape(-1)
+        self.assertEqual(mask.max().item(), 0.0)
+
+        weights = g.point_weights(torch.float64).to(self.device)
+        weights = weights / weights.sum()
+        survived = torch.exp(mask.to(dtype).double())
+        survived = survived / survived.sum()
+        weighted_rel_err = (survived - weights).abs().sum().item()
+        ulps = weighted_rel_err / torch.finfo(dtype).eps
+        self.assertLess(ulps, 0.5, f"{grid}, {dtype}: quadrature error {ulps:.2f} ULPs")
+
+    @parameterized.expand(
         [
             # Format: [batch_size, channels_in, channels_out, shape, grid, atol, rtol]
             [2, 4, 4, (4, 8), "equiangular", 1e-5, 1e-4],
