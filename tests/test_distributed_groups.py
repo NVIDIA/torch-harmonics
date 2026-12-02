@@ -86,14 +86,17 @@ class TestSpatialGroup(unittest.TestCase):
     def test_rank_grid_names_the_chunk_holders(self):
         """Entry [p][a] is the spatial rank of the rank holding polar chunk p and azimuth chunk a, on every rank."""
         grid = thd.spatial_rank_grid()
+        # all communication first and every check after it, so that a failure on one rank
+        # fails there instead of leaving the others waiting in a collective it skipped
+        chunks, flat_grids = [[thd.polar_group_rank(), thd.azimuth_group_rank()]], [[r for row in grid for r in row]]
+        if self.block_size > 1:
+            chunks = self._all_gather(chunks[0], thd.spatial_group())
+            flat_grids = self._all_gather(flat_grids[0], thd.spatial_group())
+
         self.assertEqual((len(grid), len(grid[0])), (self.grid_size_h, self.grid_size_w))
         self.assertEqual(grid[thd.polar_group_rank()][thd.azimuth_group_rank()], thd.spatial_group_rank())
-        if self.block_size == 1:
-            return
-        chunks = self._all_gather([thd.polar_group_rank(), thd.azimuth_group_rank()], thd.spatial_group())
         for spatial_rank, (p, a) in enumerate(chunks):
             self.assertEqual(grid[p][a], spatial_rank)
-        flat_grids = self._all_gather([r for row in grid for r in row], thd.spatial_group())
         self.assertTrue(all(g == flat_grids[0] for g in flat_grids), "ranks disagree on the rank grid")
 
     def test_all_reduce_matches_polar_then_azimuth(self):
@@ -121,8 +124,10 @@ class TestSpatialGroup(unittest.TestCase):
         chunk_of = {r: (p, a) for p, row in enumerate(thd.spatial_rank_grid()) for a, r in enumerate(row)}
 
         held = torch.tensor([thd.polar_group_rank(), thd.azimuth_group_rank()], device=self.device, dtype=torch.int64)
+        # the whole turn first and the checks after it, so that a mismatch on one rank cannot
+        # stop it halfway and leave its neighbours waiting on a send or receive
         seen = [tuple(held.tolist())]
-        for step in range(1, size):
+        for _ in range(1, size):
             received = torch.empty_like(held)
             ops = [
                 dist.P2POp(dist.isend, held, group=group, group_peer=(rank + 1) % size),
@@ -131,9 +136,10 @@ class TestSpatialGroup(unittest.TestCase):
             for req in dist.batch_isend_irecv(ops):
                 req.wait()
             held = received
-            # what arrives at step k left rank - k; the grid says which chunk that rank holds
-            self.assertEqual(tuple(held.tolist()), chunk_of[(rank - step) % size])
             seen.append(tuple(held.tolist()))
+
+        # what arrives at step k left rank - k; the grid says which chunk that rank holds
+        self.assertEqual(seen, [chunk_of[(rank - step) % size] for step in range(size)])
         self.assertEqual(sorted(seen), sorted(chunk_of.values()))
 
     def test_passed_group_is_used(self):
