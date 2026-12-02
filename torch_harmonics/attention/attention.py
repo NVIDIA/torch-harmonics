@@ -29,6 +29,8 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+import contextlib
+import inspect
 import math
 import numbers
 import warnings
@@ -38,6 +40,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from attention_helpers import optimized_kernels_is_available
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from torch_harmonics._backend import BackendSelectionMixin
 from torch_harmonics._field_contract import check_field
@@ -97,7 +100,7 @@ def _drop_inert_key_bias(module, state_dict, prefix, local_metadata, strict, mis
 def _log_point_weights(grid: GridS2) -> torch.Tensor:
     """
     The log of the input grid's quadrature weights, shifted so that the largest is 0,
-    ``(1, 1, npoints)`` float32, shared between layers on that grid.
+    ``(1, 1, 1, npoints)`` float32, shared between layers on that grid.
 
     The shift is exact, since a constant added to every logit of a row cancels in the
     softmax, and it is what keeps the mask accurate under autocast, which casts it to the
@@ -107,7 +110,50 @@ def _log_point_weights(grid: GridS2) -> torch.Tensor:
     the near-pole weights, which are small anyway, keep a sizeable absolute rounding.
     """
     log_weights = torch.log(grid.point_weights(torch.float32))
-    return (log_weights - log_weights.max()).reshape(1, 1, -1)
+    # 4-d, (1, 1, 1, npoints): cuDNN's fused attention takes a mask only with the batch,
+    # head and query axes present, broadcast or not; the other backends take either
+    return (log_weights - log_weights.max()).reshape(1, 1, 1, -1)
+
+
+# The order in which SDPA should try its CUDA backends when there is a mask. Its own default
+# tries FlashAttention, then the memory-efficient kernel, then the math fallback, and cuDNN
+# only after those, so with a mask, which FlashAttention does not accept, it ends up in the
+# memory-efficient kernel. cuDNN's fused attention takes an additive mask, and on GB10 the
+# layer's forward plus backward under bf16 autocast is 1.5-1.6x faster with it. Where it
+# cannot run (float32, dropout in training, on GB10 head dims above 128) SDPA moves on down
+# this list to the memory-efficient kernel, as before.
+_MASKED_SDPA_PRIORITY = (
+    (SDPBackend.CUDNN_ATTENTION, torch.backends.cuda.cudnn_sdp_enabled),
+    (SDPBackend.FLASH_ATTENTION, torch.backends.cuda.flash_sdp_enabled),
+    (SDPBackend.EFFICIENT_ATTENTION, torch.backends.cuda.mem_efficient_sdp_enabled),
+    (SDPBackend.MATH, torch.backends.cuda.math_sdp_enabled),
+)
+
+# sdpa_kernel(..., set_priority=True) reorders the backends; where it is missing, the layer
+# leaves SDPA's dispatch alone, since without it the only way to prefer cuDNN would be to
+# allow nothing else
+_SDPA_HAS_SET_PRIORITY = "set_priority" in inspect.signature(sdpa_kernel).parameters
+
+
+@torch.compiler.assume_constant_result
+def _enabled_sdpa_backends() -> tuple:
+    """
+    The CUDA SDPA backends currently enabled, in :data:`_MASKED_SDPA_PRIORITY` order.
+
+    Read from the global flags so that a caller's own ``sdpa_kernel`` restriction holds: the
+    layer reorders the backends it is allowed, never enables one it is not. Under
+    ``torch.compile`` the flags are not traceable; they are read once at trace time, which
+    is also when the compiled graph settles on its SDPA kernel, just as it does for an
+    SDPA call without this.
+    """
+    return tuple(backend for backend, enabled in _MASKED_SDPA_PRIORITY if enabled())
+
+
+def _masked_sdpa_dispatch(query: torch.Tensor):
+    """Context for a masked SDPA call: cuDNN first on CUDA where it can be asked for, a no-op otherwise."""
+    if not _SDPA_HAS_SET_PRIORITY or query.device.type != "cuda":
+        return contextlib.nullcontext()
+    return sdpa_kernel(list(_enabled_sdpa_backends()), set_priority=True)
 
 
 class AttentionS2(SharedBufferMixin, nn.Module):
@@ -402,11 +448,16 @@ class AttentionS2(SharedBufferMixin, nn.Module):
         # apply scale — if scale is a tensor (e.g. learnable), multiply into query
         # directly since SDPA only accepts a float scale
         dropout_p = self.drop_rate if self.training else 0.0
-        if isinstance(self.scale, torch.Tensor):
-            query = query * self.scale
-            out = F.scaled_dot_product_attention(query, key, value, attn_mask=self.log_point_weights, dropout_p=dropout_p, scale=1.0)
-        else:
-            out = F.scaled_dot_product_attention(query, key, value, attn_mask=self.log_point_weights, dropout_p=dropout_p, scale=self.scale)
+        scale = self.scale
+        if isinstance(scale, torch.Tensor):
+            query = query * scale
+            scale = 1.0
+        # with a mask, steer SDPA to cuDNN rather than the memory-efficient kernel (see
+        # _MASKED_SDPA_PRIORITY); without one, as on an equal-area grid, its default
+        # dispatch already takes FlashAttention, which beats cuDNN there
+        dispatch = contextlib.nullcontext() if self.log_point_weights is None else _masked_sdpa_dispatch(query)
+        with dispatch:
+            out = F.scaled_dot_product_attention(query, key, value, attn_mask=self.log_point_weights, dropout_p=dropout_p, scale=scale)
 
         # (batch, heads, npoints, C) -> (batch, npoints, heads * C), heads outermost in the
         # channel axis as they were split

@@ -54,8 +54,10 @@ from testutils import (
     set_seed,
 )
 from torch.library import opcheck
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from torch_harmonics import AttentionS2, HealpixGrid, NeighborhoodAttentionS2, as_grid
+from torch_harmonics.attention import attention as attention_module
 from torch_harmonics.attention import backends as attention_backends
 from torch_harmonics.attention import cuda_kernels_is_available, optimized_kernels_is_available
 from torch_harmonics.attention._layout import to_nhwc
@@ -2635,7 +2637,6 @@ class TestAttentionS2RingGrids(unittest.TestCase):
             raise unittest.SkipTest("FlashAttention is a CUDA kernel")
         if torch.cuda.get_device_capability(self.device) < (8, 0):
             raise unittest.SkipTest("FlashAttention needs sm_80 or newer")
-        from torch.nn.attention import SDPBackend, sdpa_kernel
 
         def run(grid):
             # fp16 and a head dim of 8: what the flash kernel accepts
@@ -2669,6 +2670,195 @@ class TestAttentionS2RingGrids(unittest.TestCase):
             model(q, q, q)  # key/value carry the output grid's shape
         with self.assertRaises(RuntimeError):
             model(k, k, k)  # query carries the input grid's shape
+
+
+# the SDPA backend ops, forward and backward, as the profiler names them
+_SDPA_OPS = {
+    "aten::_scaled_dot_product_cudnn_attention": "cudnn",
+    "aten::_scaled_dot_product_flash_attention": "flash",
+    "aten::_scaled_dot_product_efficient_attention": "efficient",
+    "aten::_scaled_dot_product_attention_math": "math",
+}
+
+
+def _sdpa_kernels(fn):
+    """The SDPA backends ``fn`` ran, as ``(forward, backward)`` sets of names from ``_SDPA_OPS``."""
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+        fn()
+    names = {event.name for event in prof.events()}
+    forward = {kind for op, kind in _SDPA_OPS.items() if op in names}
+    backward = {kind for op, kind in _SDPA_OPS.items() if op + "_backward" in names}
+    return forward, backward
+
+
+class TestAttentionS2SdpaDispatch(unittest.TestCase):
+    """
+    With a log-weight mask, AttentionS2 asks SDPA for cuDNN's fused attention ahead of the
+    memory-efficient kernel SDPA would otherwise pick, and falls back to it wherever cuDNN
+    cannot run. Which kernel ran is read off the profiler, forward and backward.
+    """
+
+    def setUp(self):
+        if not torch.cuda.is_available():
+            raise unittest.SkipTest("the dispatch is to CUDA kernels")
+        self.device = torch.device("cuda", torch.cuda.current_device())
+        if not attention_module._SDPA_HAS_SET_PRIORITY:
+            raise unittest.SkipTest("this PyTorch's sdpa_kernel cannot set a priority, so the layer leaves SDPA's dispatch alone")
+        # whether cuDNN attention runs here at all (it needs sm_80 and cuDNN 9) is SDPA's to
+        # decide; ask it with a masked call of the layer's shape rather than duplicating its checks
+        q = torch.randn(1, 1, 8, 16, device=self.device, dtype=torch.bfloat16)
+        try:
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                F.scaled_dot_product_attention(q, q, q, attn_mask=torch.zeros(1, 1, 1, 8, device=self.device, dtype=torch.bfloat16))
+        except RuntimeError:
+            raise unittest.SkipTest("cuDNN attention is not available on this device")
+
+    def _model(self, grid=None, **kwargs):
+        set_seed(333)
+        grid = as_grid("equiangular", nlat=16, nlon=32) if grid is None else grid
+        kwargs = {"in_channels": 32, "num_heads": 2, **kwargs}
+        return AttentionS2(grid_in=grid, grid_out=grid, **kwargs).to(self.device)
+
+    def _run(self, model, dtype, autocast=True):
+        grid = model.grid_in
+        x = torch.randn(2, model.in_channels, *grid.shape, device=self.device, requires_grad=True)
+        if not autocast:
+            x = x.detach().to(dtype).requires_grad_()
+        with maybe_autocast(self.device.type, dtype if autocast else torch.float32):
+            out = model(x)
+        out.float().square().sum().backward()
+
+    @parameterized.expand(
+        [
+            # [name, layer kwargs, dtype, autocast, train, expected backend]
+            ["autocast bf16", {}, torch.bfloat16, True, False, "cudnn"],
+            ["autocast fp16", {}, torch.float16, True, False, "cudnn"],
+            ["half layer", {}, torch.float16, False, False, "cudnn"],
+            ["head dim 128", dict(in_channels=128, num_heads=1), torch.bfloat16, True, False, "cudnn"],
+            ["dropout, in eval", dict(drop_rate=0.1), torch.bfloat16, True, False, "cudnn"],
+            # cuDNN attention is fp16/bf16 only and has no dropout: the memory-efficient kernel, as before
+            ["fp32", {}, torch.float32, False, False, "efficient"],
+            ["dropout, training", dict(drop_rate=0.1), torch.bfloat16, True, True, "efficient"],
+        ],
+        skip_on_empty=True,
+    )
+    def test_masked_dispatch(self, name, kwargs, dtype, autocast, train, expected):
+        """The masked call runs ``expected`` forward and backward, and leaves SDPA's flags and priority as it found them."""
+        model = self._model(**kwargs)
+        if not autocast:
+            model = model.to(dtype)
+        model.train(train)
+        flags = attention_module._enabled_sdpa_backends()
+        priority = torch._C._get_sdp_priority_order()
+
+        forward, backward = _sdpa_kernels(lambda: self._run(model, dtype, autocast))
+
+        self.assertEqual((forward, backward), ({expected}, {expected}), name)
+        self.assertEqual(attention_module._enabled_sdpa_backends(), flags, f"{name}: enabled backends changed")
+        self.assertEqual(torch._C._get_sdp_priority_order(), priority, f"{name}: priority order changed")
+
+    def test_unmasked_keeps_default_dispatch(self):
+        """
+        On an equal-area grid there is no mask, and SDPA's own choice stands: the layer does
+        not reorder anything, since without a mask FlashAttention, which SDPA tries first, is
+        eligible and beats cuDNN (2.2x on GB10 at head dim 32).
+        """
+        model = self._model(grid=HealpixGrid(nside=4))
+        self.assertIsNone(model.log_point_weights)
+        with mock.patch.object(attention_module, "_masked_sdpa_dispatch", side_effect=AssertionError("dispatch reordered without a mask")):
+            self._run(model, torch.bfloat16)
+
+    def test_caller_restriction_holds(self):
+        """The layer reorders the backends it is allowed and never enables one the caller disabled."""
+        model = self._model()
+        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+            forward, backward = _sdpa_kernels(lambda: self._run(model, torch.bfloat16))
+            self.assertEqual(attention_module._enabled_sdpa_backends(), (SDPBackend.EFFICIENT_ATTENTION,))
+        self.assertEqual((forward, backward), ({"efficient"}, {"efficient"}))
+
+        # nothing to fall back to: the call fails rather than quietly taking cuDNN
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION), self.assertRaises(RuntimeError):
+            self._run(model, torch.bfloat16)
+
+    def test_without_set_priority_dispatch_is_untouched(self):
+        """Where sdpa_kernel cannot set a priority, the layer leaves SDPA's default dispatch alone."""
+        model = self._model()
+        with mock.patch.object(attention_module, "_SDPA_HAS_SET_PRIORITY", False):
+            forward, backward = _sdpa_kernels(lambda: self._run(model, torch.bfloat16))
+        self.assertEqual((forward, backward), ({"efficient"}, {"efficient"}))
+
+    @parameterized.expand(
+        [
+            [grid_kind, dtype, kwargs]
+            for grid_kind in ["equiangular", "legendre-gauss"]
+            for dtype in [torch.float16, torch.bfloat16]
+            for kwargs in [{}, dict(k_channels=16, out_channels=48, use_qknorm=True)]
+        ],
+        skip_on_empty=True,
+    )
+    def test_cudnn_matches_memory_efficient(self, grid_kind, dtype, kwargs, verbose=False):
+        """
+        cuDNN and the memory-efficient kernel compute the same masked attention under the same
+        autocast, so they agree to the autocast convention, amp_ulps, on the output and on the
+        input and parameter gradients. Encoding onto a different output grid, so the query and
+        key lengths differ.
+        """
+        grid_in = as_grid(grid_kind, nlat=16, nlon=32)
+        grid_out = as_grid(grid_kind, nlat=12, nlon=24)
+        set_seed(333)
+        model = AttentionS2(grid_in=grid_in, grid_out=grid_out, in_channels=32, num_heads=2, **kwargs).to(self.device)
+        q = torch.randn(2, 32, *grid_out.shape, device=self.device)
+        kv = torch.randn(2, 32, *grid_in.shape, device=self.device)
+        ograd = torch.randn(2, model.out_channels, *grid_out.shape, device=self.device)
+
+        def run():
+            inputs = [t.clone().requires_grad_() for t in (q, kv, kv)]
+            model.zero_grad()
+            with maybe_autocast(self.device.type, dtype):
+                out = model(*inputs)
+            out.backward(ograd.to(out.dtype))
+            return out, [t.grad for t in inputs], {n: p.grad.clone() for n, p in model.named_parameters()}
+
+        forward, _ = _sdpa_kernels(run)
+        self.assertEqual(forward, {"cudnn"})
+        out, input_grads, param_grads = run()
+        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+            out_ref, input_grads_ref, param_grads_ref = run()
+
+        ulps = amp_ulps(dtype)
+        self.assertTrue(compare_tensors("output", out, out_ref, atol=0, rtol=0, ulps=ulps, eps_dtype=dtype, verbose=verbose))
+        for name, grad, grad_ref in zip(("q", "k", "v"), input_grads, input_grads_ref):
+            self.assertTrue(compare_tensors(f"input grad {name}", grad, grad_ref, atol=0, rtol=0, ulps=ulps, eps_dtype=dtype, verbose=verbose))
+        pg_ulps = param_grad_ulps(2 * max(grid_in.npoints, grid_out.npoints), dtype)
+        for name, grad in param_grads.items():
+            self.assertTrue(compare_tensors(f"parameter grad {name}", grad, param_grads_ref[name], atol=0, rtol=0, ulps=pg_ulps, eps_dtype=dtype, verbose=verbose))
+
+    @requires_torch_compile
+    def test_compiled_dispatch(self):
+        """
+        Under torch.compile the backend flags are read when the graph is traced, which is also
+        when the compiled graph settles on its SDPA kernel: cuDNN, or the caller's restriction
+        if the graph is traced inside one.
+
+        ``fullgraph=True``, so that the dispatch context is part of the graph: reading the
+        flags is not traceable (dynamo rejects a torch.* call returning a bool), and a graph
+        break there would still show the expected kernel to the profiler, run eagerly.
+        """
+        model = self._model()
+        x = torch.randn(2, 32, 16, 32, device=self.device)
+
+        def run(compiled):
+            with maybe_autocast(self.device.type, torch.bfloat16):
+                compiled(x).float().sum().backward()
+
+        forward, backward = _sdpa_kernels(lambda: run(torch.compile(model, dynamic=False, fullgraph=True)))
+        self.assertEqual((forward, backward), ({"cudnn"}, {"cudnn"}))
+
+        # a second trace of the same module, which would otherwise reuse the first graph
+        torch._dynamo.reset()
+        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+            forward, backward = _sdpa_kernels(lambda: run(torch.compile(model, dynamic=False, fullgraph=True)))
+        self.assertEqual((forward, backward), ({"efficient"}, {"efficient"}))
 
 
 @parameterized_class(("device"), _devices)
