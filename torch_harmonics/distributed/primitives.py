@@ -1027,6 +1027,62 @@ class _ReduceFromScatterToAzimuthRegion(torch.autograd.Function):
             return grad_output, None, None
 
 
+class _ReduceFromScatterToSpatialRegion(torch.autograd.Function):
+    """Fused reduce_scatter on the spatial group: forward sums partial values across all
+    spatial ranks and scatters chunks of ``shapes_`` along ``dim_``; backward is all_gather."""
+
+    @staticmethod
+    @_custom_fwd(device_type="cuda")
+    def forward(input_, dim_, shapes_):
+        if is_distributed_spatial():
+            return _reduce_scatter(input_, dim_, group=spatial_group(), shapes=shapes_)
+        else:
+            return input_
+
+    @staticmethod
+    @_custom_setup_context(device_type="cuda")
+    def setup_context(ctx, inputs, output):
+        _, dim_, shapes_ = inputs
+        ctx.dim = dim_
+        ctx.shapes = list(shapes_)
+
+    @staticmethod
+    @torch.amp.custom_bwd(device_type="cuda")
+    def backward(ctx, grad_output):
+        if is_distributed_spatial():
+            return _GatherFromCopyToSpatialRegion.apply(grad_output, ctx.dim, ctx.shapes), None, None
+        else:
+            return grad_output, None, None
+
+
+class _GatherFromCopyToSpatialRegion(torch.autograd.Function):
+    """All-gather along ``dim_`` across all spatial ranks; reduce-scatter in the backward pass."""
+
+    @staticmethod
+    @_custom_fwd(device_type="cuda")
+    def forward(input_, dim_, shapes_):
+        if is_distributed_spatial():
+            return _gather(input_, dim_, shapes_, group=spatial_group())
+        else:
+            return input_
+
+    @staticmethod
+    @_custom_setup_context(device_type="cuda")
+    def setup_context(ctx, inputs, output):
+        _, dim_, shapes_ = inputs
+        ctx.dim = dim_
+        ctx.shapes = list(shapes_)
+
+    @staticmethod
+    @torch.amp.custom_bwd(device_type="cuda")
+    def backward(ctx, grad_output):
+        if is_distributed_spatial():
+            # the adjoint scatters back the chunks the forward gathered, whatever their sizes
+            return _ReduceFromScatterToSpatialRegion.apply(grad_output, ctx.dim, ctx.shapes), None, None
+        else:
+            return grad_output, None, None
+
+
 class _GatherFromCopyToPolarRegion(torch.autograd.Function):
 
     @staticmethod
@@ -1411,6 +1467,62 @@ def gather_from_copy_to_azimuth_region(input_, dim_, shapes_):
         Fully gathered tensor.
     """
     return _GatherFromCopyToAzimuthRegion.apply(input_, dim_, shapes_)
+
+
+@torch.compiler.disable()
+def gather_from_copy_to_spatial_region(input_, dim_, shapes_):
+    """All-gather along ``dim_`` across all spatial ranks; reduce-scatter in the backward pass.
+
+    Counterpart of :func:`gather_from_copy_to_polar_region` and
+    :func:`gather_from_copy_to_azimuth_region` over the whole polar x azimuth block, see
+    :func:`~torch_harmonics.distributed.spatial_group`. The chunks are concatenated in the
+    order of the spatial group's ranks, which need not be the order of the blocks they hold;
+    :func:`~torch_harmonics.distributed.spatial_rank_grid` maps between the two. Every rank
+    ends up with the whole tensor and uses it differently, so the gradient of every chunk
+    is the sum over the ranks: a reduce-scatter, not a split.
+
+    Parameters
+    ----------
+    input_ : torch.Tensor
+        This rank's chunk.
+    dim_ : int
+        Dimension along which to gather.
+    shapes_ : list[int]
+        The size of every spatial rank's chunk along ``dim_``, in the order of the spatial
+        group's ranks.
+
+    Returns
+    -------
+    torch.Tensor
+        Fully gathered tensor.
+    """
+    return _GatherFromCopyToSpatialRegion.apply(input_, dim_, shapes_)
+
+
+@torch.compiler.disable()
+def reduce_from_scatter_to_spatial_region(input_, dim_, shapes_):
+    """Fused reduce-scatter across all spatial ranks along ``dim_``; all-gather in the backward pass.
+
+    Counterpart of :func:`reduce_from_scatter_to_polar_region` and
+    :func:`reduce_from_scatter_to_azimuth_region` over the whole polar x azimuth block, and
+    the adjoint of :func:`gather_from_copy_to_spatial_region`.
+
+    Parameters
+    ----------
+    input_ : torch.Tensor
+        Tensor with partial contributions from the local rank.
+    dim_ : int
+        Dimension along which to scatter after reducing.
+    shapes_ : list[int]
+        The size of every spatial rank's chunk along ``dim_``, in the order of the spatial
+        group's ranks.
+
+    Returns
+    -------
+    torch.Tensor
+        Reduced and scattered tensor (local chunk only).
+    """
+    return _ReduceFromScatterToSpatialRegion.apply(input_, dim_, shapes_)
 
 
 # ---------------------------------------------------------------------------

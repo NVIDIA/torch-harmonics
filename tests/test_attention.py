@@ -57,9 +57,9 @@ from torch.library import opcheck
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from torch_harmonics import AttentionS2, HealpixGrid, NeighborhoodAttentionS2, as_grid
-from torch_harmonics.attention import attention as attention_module
 from torch_harmonics.attention import backends as attention_backends
 from torch_harmonics.attention import cuda_kernels_is_available, optimized_kernels_is_available
+from torch_harmonics.attention import global_attention as global_attention_module
 from torch_harmonics.attention._layout import to_nhwc
 from torch_harmonics.attention.backends import RaggedOptimizedBackend, RaggedReferenceBackend, RegularOptimizedBackend, RegularReferenceBackend, _point_weights
 from torch_harmonics.attention.kernels_torch.attention_ragged_torch import _neighborhood_s2_attention_ragged_torch
@@ -2702,7 +2702,7 @@ class TestAttentionS2SdpaDispatch(unittest.TestCase):
         if not torch.cuda.is_available():
             raise unittest.SkipTest("the dispatch is to CUDA kernels")
         self.device = torch.device("cuda", torch.cuda.current_device())
-        if not attention_module._SDPA_HAS_SET_PRIORITY:
+        if not global_attention_module._SDPA_HAS_SET_PRIORITY:
             raise unittest.SkipTest("this PyTorch's sdpa_kernel cannot set a priority, so the layer leaves SDPA's dispatch alone")
         # whether cuDNN attention runs here at all (it needs sm_80 and cuDNN 9) is SDPA's to
         # decide; ask it with a masked call of the layer's shape rather than duplicating its checks
@@ -2748,13 +2748,13 @@ class TestAttentionS2SdpaDispatch(unittest.TestCase):
         if not autocast:
             model = model.to(dtype)
         model.train(train)
-        flags = attention_module._enabled_sdpa_backends()
+        flags = global_attention_module._enabled_sdpa_backends()
         priority = torch._C._get_sdp_priority_order()
 
         forward, backward = _sdpa_kernels(lambda: self._run(model, dtype, autocast))
 
         self.assertEqual((forward, backward), ({expected}, {expected}), name)
-        self.assertEqual(attention_module._enabled_sdpa_backends(), flags, f"{name}: enabled backends changed")
+        self.assertEqual(global_attention_module._enabled_sdpa_backends(), flags, f"{name}: enabled backends changed")
         self.assertEqual(torch._C._get_sdp_priority_order(), priority, f"{name}: priority order changed")
 
     def test_unmasked_keeps_default_dispatch(self):
@@ -2765,7 +2765,7 @@ class TestAttentionS2SdpaDispatch(unittest.TestCase):
         """
         model = self._model(grid=HealpixGrid(nside=4))
         self.assertIsNone(model.log_point_weights)
-        with mock.patch.object(attention_module, "_masked_sdpa_dispatch", side_effect=AssertionError("dispatch reordered without a mask")):
+        with mock.patch.object(global_attention_module, "_masked_sdpa_dispatch", side_effect=AssertionError("dispatch reordered without a mask")):
             self._run(model, torch.bfloat16)
 
     def test_caller_restriction_holds(self):
@@ -2773,7 +2773,7 @@ class TestAttentionS2SdpaDispatch(unittest.TestCase):
         model = self._model()
         with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
             forward, backward = _sdpa_kernels(lambda: self._run(model, torch.bfloat16))
-            self.assertEqual(attention_module._enabled_sdpa_backends(), (SDPBackend.EFFICIENT_ATTENTION,))
+            self.assertEqual(global_attention_module._enabled_sdpa_backends(), (SDPBackend.EFFICIENT_ATTENTION,))
         self.assertEqual((forward, backward), ({"efficient"}, {"efficient"}))
 
         # nothing to fall back to: the call fails rather than quietly taking cuDNN
@@ -2783,7 +2783,7 @@ class TestAttentionS2SdpaDispatch(unittest.TestCase):
     def test_without_set_priority_dispatch_is_untouched(self):
         """Where sdpa_kernel cannot set a priority, the layer leaves SDPA's default dispatch alone."""
         model = self._model()
-        with mock.patch.object(attention_module, "_SDPA_HAS_SET_PRIORITY", False):
+        with mock.patch.object(global_attention_module, "_SDPA_HAS_SET_PRIORITY", False):
             forward, backward = _sdpa_kernels(lambda: self._run(model, torch.bfloat16))
         self.assertEqual((forward, backward), ({"efficient"}, {"efficient"}))
 

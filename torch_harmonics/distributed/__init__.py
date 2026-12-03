@@ -30,7 +30,7 @@
 #
 
 # we need this in order to enable distributed
-from .distributed_attention import DistributedNeighborhoodAttentionS2
+from .distributed_attention import DistributedAttentionS2, DistributedNeighborhoodAttentionS2
 from .distributed_convolution import DistributedDiscreteContinuousConvS2, DistributedDiscreteContinuousConvTransposeS2
 from .distributed_quadrature import DistributedQuadratureS2, DistributedQuadratureVolume
 from .distributed_resample import DistributedResampleS2
@@ -49,6 +49,7 @@ from .primitives import (
     flatten_and_pad_leading_dims,
     gather_from_copy_to_azimuth_region,
     gather_from_copy_to_polar_region,
+    gather_from_copy_to_spatial_region,
     gather_from_polar_region,
     get_group_neighbors,
     polar_halo_exchange,
@@ -57,6 +58,7 @@ from .primitives import (
     reduce_from_polar_region,
     reduce_from_scatter_to_azimuth_region,
     reduce_from_scatter_to_polar_region,
+    reduce_from_scatter_to_spatial_region,
     reduce_from_spatial_region,
     ring_chunks,
     ring_shift,
