@@ -311,6 +311,33 @@ class AttentionS2(SharedBufferMixin, nn.Module):
         """
         return key, value
 
+    def _scaled_query(self, query: torch.Tensor):
+        """
+        The query and the float scale to hand SDPA: a tensor scale (trainable) is multiplied
+        into the query, since SDPA takes only a float, and the float is then 1.
+        """
+        if isinstance(self.scale, torch.Tensor):
+            return query * self.scale, 1.0
+        return query, self.scale
+
+    def _attend(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+        """
+        Attention of the (projected, normalized) queries to the keys and values,
+        ``(batch, heads, npoints, C)`` each, the keys and values of this rank's points only
+        in the distributed layer, which overrides this to bring in the others.
+        """
+        # the keys and values of every point the queries attend to; all of them already here
+        key, value = self._exchange_kv(key, value)
+
+        dropout_p = self.drop_rate if self.training else 0.0
+        query, scale = self._scaled_query(query)
+        # with a mask, steer SDPA to cuDNN rather than the memory-efficient kernel (see
+        # _MASKED_SDPA_PRIORITY); without one, as on an equal-area grid, its default
+        # dispatch already takes FlashAttention, which beats cuDNN there
+        dispatch = contextlib.nullcontext() if self.log_point_weights is None else _masked_sdpa_dispatch(query)
+        with dispatch:
+            return F.scaled_dot_product_attention(query, key, value, attn_mask=self.log_point_weights, dropout_p=dropout_p, scale=scale)
+
     @staticmethod
     def _to_points_last(tensor: torch.Tensor, grid: GridS2) -> torch.Tensor:
         """``(batch, channels, *grid.shape)`` to ``(batch, npoints, channels)``, contiguous."""
@@ -411,22 +438,7 @@ class AttentionS2(SharedBufferMixin, nn.Module):
         if self.k_norm_weights is not None:
             key = F.rms_norm(key, normalized_shape=self.k_norm_weights.shape, weight=1 + self.k_norm_weights)
 
-        # the keys and values of every point the queries attend to; all of them already here
-        key, value = self._exchange_kv(key, value)
-
-        # apply scale — if scale is a tensor (e.g. learnable), multiply into query
-        # directly since SDPA only accepts a float scale
-        dropout_p = self.drop_rate if self.training else 0.0
-        scale = self.scale
-        if isinstance(scale, torch.Tensor):
-            query = query * scale
-            scale = 1.0
-        # with a mask, steer SDPA to cuDNN rather than the memory-efficient kernel (see
-        # _MASKED_SDPA_PRIORITY); without one, as on an equal-area grid, its default
-        # dispatch already takes FlashAttention, which beats cuDNN there
-        dispatch = contextlib.nullcontext() if self.log_point_weights is None else _masked_sdpa_dispatch(query)
-        with dispatch:
-            out = F.scaled_dot_product_attention(query, key, value, attn_mask=self.log_point_weights, dropout_p=dropout_p, scale=scale)
+        out = self._attend(query, key, value)
 
         # (batch, heads, npoints, C) -> (batch, npoints, heads * C), heads outermost in the
         # channel axis as they were split
