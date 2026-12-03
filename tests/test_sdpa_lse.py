@@ -140,10 +140,9 @@ class TestSdpaLse(unittest.TestCase):
             dvs.append(dv_block)
 
         ulps = _ulps(dtype)
-        ok = compare_tensors("output", out.double(), ref.detach(), atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype)
+        self.assertTrue(compare_tensors("output", out.double(), ref.detach(), atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype), "output")
         for name, x, r in (("dq", dq, refs[0].grad), ("dk", torch.cat(dks, dim=2), refs[1].grad), ("dv", torch.cat(dvs, dim=2), refs[2].grad)):
-            ok &= compare_tensors(name, x.double(), r, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype)
-        self.assertTrue(ok)
+            self.assertTrue(compare_tensors(name, x.double(), r, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype), name)
 
     def test_merge_of_one_block_is_that_block(self):
         """The first block is taken as it is, in float32."""

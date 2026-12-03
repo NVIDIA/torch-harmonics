@@ -839,13 +839,16 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
 
         verbose = verbose and self.world_rank == 0
         ulps = _ulps(dtype)
+        # each checked on its own, so that a failure names what differs (see reduce_success)
         ok = compare_tensors("output", out_gathered, out_ring, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "output: the all-gather backend does not match the ring backend")
         for name, grad, ref in zip("qkv", igrads_gathered, igrads_ring):
-            ok &= compare_tensors(f"input grad {name}", grad, ref, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, verbose=verbose)
+            ok = compare_tensors(f"input grad {name}", grad, ref, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, verbose=verbose)
+            self.assertTrue(reduce_success(ok, self.device), f"input grad {name}: the all-gather backend does not match the ring backend")
         n_reduce = 2 * max(gin.npoints, gout.npoints)
         for name, grad in pgrads_gathered.items():
-            ok &= compare_tensors(f"parameter grad {name}", grad, pgrads_ring[name], atol=0.0, rtol=0.0, ulps=param_grad_ulps(n_reduce, dtype), eps_dtype=dtype, verbose=verbose)
-        self.assertTrue(reduce_success(ok, self.device), "the all-gather backend does not match the ring backend")
+            ok = compare_tensors(f"parameter grad {name}", grad, pgrads_ring[name], atol=0.0, rtol=0.0, ulps=param_grad_ulps(n_reduce, dtype), eps_dtype=dtype, verbose=verbose)
+            self.assertTrue(reduce_success(ok, self.device), f"parameter grad {name}: the all-gather backend does not match the ring backend")
 
     # -----------------------------------------------------------------------
     # HEALPix-only behaviour: the halo plan and the decompositions it refuses. The
