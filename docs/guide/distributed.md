@@ -304,6 +304,32 @@ coeffs  = sht(x_local)           # (4, 16, lmax_local, mmax_local), complex
 x_recon = isht(coeffs)           # (4, 16, nlat_local, nlon_local), real
 ```
 
+### Choosing the K/V exchange of neighborhood attention
+
+On a pair of regular grids, `DistributedNeighborhoodAttentionS2` borrows the
+latitudes it needs from its polar neighbours with a halo, and gets the keys and
+values of the other azimuth ranks in one of two ways, chosen by `kv_exchange`:
+
+```python
+attn = thd.DistributedNeighborhoodAttentionS2(grid_in, grid_out, in_channels, kv_exchange="all-gather")
+```
+
+|                               | `"ring"` (default)                         | `"all-gather"`      |
+| ----------------------------- | ------------------------------------------ | ------------------- |
+| K/V held per rank             | its own chunk and the one in flight        | the full-width band |
+| backward dK/dV buffers (fp32) | chunk-sized                                | full-width          |
+| communication, forward        | `q - 1` hops, each overlapped with a chunk | 1 all-gather        |
+| communication, backward       | `q - 1` hops, then a ring reduce-scatter   | 1 reduce-scatter    |
+| kernel launches per pass      | `q`                                        | 1                   |
+
+with `q` the number of azimuth ranks. Both run the same kernels and agree up to
+the order of summation. The ring keeps memory flat as the azimuth group grows
+and hides its hops behind the attention on each chunk; the all-gather replaces
+the chain of dependent hops by one bulk collective, which pays off where the
+hops' latency dominates: small grids, few azimuth ranks, or fast interconnects
+within a node. With a single azimuth rank the two are the same. On HEALPix
+there is no exchange along longitude, and `"all-gather"` is refused.
+
 ## 6. How the distributed SHT works internally
 
 Along the azimuth the distributed SHT uses **all-to-all transposes** that trade

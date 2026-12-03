@@ -46,7 +46,7 @@ from torch_harmonics.quadrature import effective_theta_cutoff
 from torch_harmonics.radial import split_radial
 from torch_harmonics.utils import check
 
-from .primitives import PolarHaloPlan, _plan_ring_band_halo, compute_polar_halo_radius, polar_halo_exchange, ring_chunks, ring_shift
+from .primitives import PolarHaloPlan, _plan_ring_band_halo, compute_polar_halo_radius, gather_from_copy_to_azimuth_region, polar_halo_exchange, ring_chunks, ring_shift
 from .utils import _point_shapes, _shard_grid_pair, azimuth_group
 
 # ---------------------------------------------------------------------------
@@ -604,10 +604,46 @@ class RingExchangeBackend(_AzimuthSplitBackend):
 
     name = "ring"
 
+    @classmethod
+    def available(cls, layer: "DistributedNeighborhoodAttentionS2", device: torch.device) -> bool:
+        return super().available(layer, device) and layer.kv_exchange == "ring"
+
     def __call__(self, layer, key, value, query_scaled):
         _check_ring_inputs(key)
         key, value, query_scaled = _cast_and_halo(layer, key, value, query_scaled)
         return self._attend(layer, key, value, query_scaled, layer.lon_in_starts, layer.lon_in_shapes, azimuth_group(), layer.comm_rank_azimuth, layer.comm_size_azimuth)
+
+
+class AllGatherBackend(_AzimuthSplitBackend):
+    """
+    K/V gathered over the azimuth group, then attended to in one step.
+
+    After the latitude halo every rank all-gathers the K/V band along longitude, and runs the
+    ring kernels once, as a ring of one whose only chunk covers all longitudes from 0: the
+    arcs are in global longitudes and the kernels place a chunk by its first one, so that
+    chunk is the union of the ring's. The gather's backward reduce-scatters the full-width
+    dK/dV back to the ranks owning them (:func:`~torch_harmonics.distributed.gather_from_copy_to_azimuth_region`).
+
+    Against :class:`RingExchangeBackend` it trades memory for latency: one bulk all-gather
+    and one kernel launch per pass instead of a chain of hops, each overlapped with one
+    chunk, but every rank holds the full-width K/V band, and in the backward the full-width
+    float32 dK/dV, which the ring's reduce-scatter keeps chunk-sized.
+    """
+
+    name = "all-gather"
+
+    @classmethod
+    def available(cls, layer: "DistributedNeighborhoodAttentionS2", device: torch.device) -> bool:
+        return super().available(layer, device) and layer.kv_exchange == "all-gather"
+
+    def __call__(self, layer, key, value, query_scaled):
+        _check_ring_inputs(key)
+        key, value, query_scaled = _cast_and_halo(layer, key, value, query_scaled)
+        if layer.comm_size_azimuth > 1:
+            # [B, H_halo, W_in_local, C] -> [B, H_halo, nlon_in, C], in global longitude order
+            key = gather_from_copy_to_azimuth_region(key, 2, layer.lon_in_shapes)
+            value = gather_from_copy_to_azimuth_region(value, 2, layer.lon_in_shapes)
+        return self._attend(layer, key, value, query_scaled, [0], [layer.nlon_in], None, 0, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -668,7 +704,14 @@ class DistributedNeighborhoodAttentionS2(NeighborhoodAttentionS2):
     same as for the serial layer.
 
     On a pair of regular grids this requires the compiled kernels; ``optimized_kernel``
-    must be ``True``.
+    must be ``True``. How the other azimuth ranks' keys and values reach a rank is chosen
+    by ``kv_exchange``: ``"ring"`` (the default) rotates them around the azimuth ring, one
+    rank's longitudes at a time, so that each rank holds only its own chunk and the one in
+    flight and every hop overlaps the attention on a chunk. ``"all-gather"`` gathers them
+    over the azimuth group and attends to all of them in one step: one bulk collective and
+    one kernel launch per pass, but every rank holds the full-width K/V band, and in the
+    backward the full-width float32 gradients of both. The two agree up to the order of
+    summation. With a single azimuth rank they compute the same thing.
 
     A :class:`~torch_harmonics.healpix.HealpixGrid` on either side makes the layer ragged,
     as in the serial layer. A ragged grid is split along latitude only, into bands of whole
@@ -676,14 +719,21 @@ class DistributedNeighborhoodAttentionS2(NeighborhoodAttentionS2):
     whole input rings its output points reach from its polar neighbours, through a
     :class:`~torch_harmonics.distributed.PolarHaloPlan` built from those ranges, and runs
     the serial ragged backends on its band: the compiled kernels, on CPU or CUDA, or the
-    torch reference with ``optimized_kernel=False`` or a float64 layer.
+    torch reference with ``optimized_kernel=False`` or a float64 layer. ``kv_exchange`` does
+    not apply there; ``"all-gather"`` is refused.
 
     .. seealso::
         :class:`torch_harmonics.NeighborhoodAttentionS2`
             Serial counterpart with full parameter documentation.
+
+    Parameters
+    ----------
+    kv_exchange : str, optional
+        ``"ring"`` (default) or ``"all-gather"``, on a pair of regular grids; see above.
+        Every other parameter is the serial layer's.
     """
 
-    _backends = (RaggedHaloOptimizedBackend, RaggedHaloReferenceBackend, RingExchangeBackend)
+    _backends = (RaggedHaloOptimizedBackend, RaggedHaloReferenceBackend, RingExchangeBackend, AllGatherBackend)
 
     @_rejects_legacy_signature(
         'in_channels, in_shape, out_shape, grid_in="equiangular", grid_out="equiangular", num_heads=1, scale=None, '
@@ -704,6 +754,7 @@ class DistributedNeighborhoodAttentionS2(NeighborhoodAttentionS2):
         k_channels: Optional[int] = None,
         out_channels: Optional[int] = None,
         optimized_kernel: Optional[bool] = True,
+        kv_exchange: str = "ring",
     ):
         # On a pair of regular grids the longitude-split backends re-shift arc starts by pscale * lon_lo,
         # and the ring kernels shift them by pscale * wo, which is the p-shift of a regular
@@ -711,6 +762,15 @@ class DistributedNeighborhoodAttentionS2(NeighborhoodAttentionS2):
         # serial layer does, and that has a reference, so only the regular pair needs the
         # compiled kernels. Decided on the angular grids, on a product.
         ragged = not all(isinstance(split_radial(grid)[0], RegularGridS2) for grid in (grid_in, grid_out))
+        if kv_exchange not in ("ring", "all-gather"):
+            raise ValueError(f"DistributedNeighborhoodAttentionS2: kv_exchange must be 'ring' or 'all-gather', got {kv_exchange!r}")
+        if ragged and kv_exchange == "all-gather":
+            raise ValueError(
+                "DistributedNeighborhoodAttentionS2: kv_exchange='all-gather' applies to a pair of regular grids only. A ragged pair "
+                "is split along latitude alone, into whole rings that the halo backends read without any exchange along longitude."
+            )
+        # read by the backends' available(), during the selection at the end of super().__init__
+        self.kv_exchange = kv_exchange
         if not ragged:
             # the ring exchange is implemented only in the compiled kernels; refuse a request for
             # the reference path rather than silently running the optimized one instead
@@ -734,6 +794,9 @@ class DistributedNeighborhoodAttentionS2(NeighborhoodAttentionS2):
             out_channels=out_channels,
             optimized_kernel=optimized_kernel if ragged else True,
         )
+
+    def extra_repr(self):
+        return f"{super().extra_repr()}, kv_exchange={self.kv_exchange!r}"
 
     def _shard_key(self):
         # this rank's block: its place in the process grid and the halo it borrows
