@@ -30,7 +30,9 @@
 #
 
 import contextlib
+import gc
 import unittest
+import weakref
 from unittest import mock
 
 import torch
@@ -733,6 +735,30 @@ class TestRingExchange(unittest.TestCase):
         self.assertIsNone(empty)
         ok = compare_tensors("reduce-scattered accumulator", acc, expected, atol=0.0, rtol=0.0, ulps=_REDUCE_ULPS)
         self.assertTrue(reduce_success(ok, self.device), "an accumulator did not come back with every rank's share")
+
+    def test_handle_releases_its_buffers(self):
+        """
+        Once waited for, a handle holds nothing: the raw receive buffers are freed as soon as
+        the caller drops its own references, rather than living on as a second copy of every
+        received chunk for as long as the handle does. It cannot be waited for twice.
+        """
+        group, size = thd.spatial_group(), thd.spatial_group_size()
+        x = torch.randn(4, 5, device=self.device)
+        handle = ring_shift((x, None), group, ((4, 5), None), async_op=True)
+        raw = [weakref.ref(buf) for buf in handle._received if buf is not None]
+        received, empty = handle.wait()
+        gc.collect()
+
+        self.assertIsNone(empty)
+        self.assertEqual(received.shape, x.shape)
+        if size > 1:
+            self.assertEqual(len(raw), 1)
+            self.assertIsNone(raw[0](), "the handle kept its raw receive buffer alive after wait()")
+        else:
+            # a ring of one hands the tensors back as they are, so there is no buffer of its own
+            self.assertIs(received, x)
+        with self.assertRaisesRegex(RuntimeError, "already waited for"):
+            handle.wait()
 
     def test_a_ring_of_one_exchanges_nothing(self):
         """With no group there is no one to exchange with: the tensors come back as they are, and the walk is one step."""

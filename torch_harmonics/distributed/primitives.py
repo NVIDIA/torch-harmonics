@@ -98,17 +98,27 @@ class RingHandle:
     :meth:`wait` completes it and returns the received tensors, cloned: until the
     exchange is waited for, the receive buffers belong to the collective, and whoever
     gets them next -- a kernel, an accumulating ``add_`` -- writes into them.
+
+    The handle holds the receive buffers only until :meth:`wait`: it drops them once it has
+    cloned them, so that a handle kept around after it is done, as :func:`ring_chunks`
+    keeps one until the next hop, does not hold a second copy of every received chunk. It
+    can therefore be waited for only once.
     """
 
     def __init__(self, received: Tuple[Optional[torch.Tensor], ...], requests: list):
         self._received = received
         self._requests = requests
+        self._done = False
 
     def wait(self) -> Tuple[Optional[torch.Tensor], ...]:
+        if self._done:
+            raise RuntimeError("this ring shift was already waited for, and its received tensors handed out")
         for request in self._requests:
             request.wait()
-        self._requests = []
-        return tuple(None if buf is None else buf.clone() for buf in self._received)
+        received = tuple(None if buf is None else buf.clone() for buf in self._received)
+        # the raw receive buffers go now, and the requests, which may reference them too
+        self._received, self._requests, self._done = (), [], True
+        return received
 
 
 class _DoneRing(RingHandle):
@@ -118,7 +128,10 @@ class _DoneRing(RingHandle):
         super().__init__(tensors, [])
 
     def wait(self) -> Tuple[Optional[torch.Tensor], ...]:
-        return self._received
+        if self._done:
+            raise RuntimeError("this ring shift was already waited for, and its received tensors handed out")
+        received, self._received, self._done = self._received, (), True
+        return received
 
 
 @torch.compiler.disable()
@@ -225,6 +238,7 @@ def ring_chunks(tensors: Sequence[torch.Tensor], group, shapes: Sequence[Sequenc
 
         if not last:
             chunks = pending.wait()
+            del pending
 
 
 def _check_shapes(msg, shapes_gather, shapes_expected):
