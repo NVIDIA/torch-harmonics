@@ -33,7 +33,7 @@ from typing import Optional, Tuple, Union
 
 import torch
 
-from torch_harmonics.attention.attention import AttentionS2, _log_point_weights
+from torch_harmonics.attention.global_attention import AttentionS2, _log_point_weights
 from torch_harmonics.cache import shared_table
 from torch_harmonics.grid import GridS2, RegularGridS2, _rejects_legacy_signature
 

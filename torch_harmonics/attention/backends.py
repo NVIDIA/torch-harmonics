@@ -67,7 +67,7 @@ from torch_harmonics.attention.kernels_torch.attention_regular_torch import _nei
 from torch_harmonics.attention.optimized.attention_optimized import _neighborhood_s2_attention_ragged_optimized, _neighborhood_s2_attention_regular_optimized
 
 if TYPE_CHECKING:  # pragma: no cover
-    from torch_harmonics.attention.attention import NeighborhoodAttentionS2
+    from torch_harmonics.attention.neighborhood_attention import NeighborhoodAttentionS2
 
 # the device types each compiled forward has a kernel for: CPU, and CUDA when built with it
 _RAGGED_DEVICES = _kernel_device_types("attention_kernels::forward_ragged")

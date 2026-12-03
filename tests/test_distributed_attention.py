@@ -52,7 +52,7 @@ from testutils import (
 
 import torch_harmonics as th
 import torch_harmonics.distributed as thd
-from torch_harmonics.distributed.distributed_attention import _RING_DEVICES
+from torch_harmonics.distributed.distributed_neighborhood_attention import _RING_DEVICES
 
 # Opt-in gate for slow / large-grid parameterized cases (e.g. 721x1440 ERA5-like
 # shapes, whose polar rows have the longest neighbourhoods).
