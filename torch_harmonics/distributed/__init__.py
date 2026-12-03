@@ -38,6 +38,7 @@ from .distributed_sht import DistributedInverseRealSHT, DistributedInverseRealVe
 from .distributed_spectral_convolution import DistributedSpectralConvS2
 from .primitives import (
     PolarHaloPlan,
+    RingHandle,
     compute_polar_halo_radius,
     compute_split_shapes,
     copy_to_azimuth_region,
@@ -56,6 +57,8 @@ from .primitives import (
     reduce_from_scatter_to_azimuth_region,
     reduce_from_scatter_to_polar_region,
     reduce_from_spatial_region,
+    ring_chunks,
+    ring_shift,
     scatter_to_polar_region,
     split_tensor_along_dim,
     unpad_and_unflatten_leading_dims,

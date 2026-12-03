@@ -4,9 +4,10 @@ Low-level communication primitives used internally by the distributed
 layers. They are documented here so that advanced users can build custom
 distributed operators on top of the same infrastructure.
 
-All primitives are autograd-compatible: each one defines both a forward
-and backward communication pattern so that gradients flow correctly
-through distributed computations.
+The communication primitives under *Transpose*, *Copy / Reduce*, *Scatter /
+Gather* and *Halo exchange* are autograd-compatible: each one defines both a
+forward and a backward communication pattern, so that gradients flow correctly
+through distributed computations. The *Ring exchange* helpers are not: see there.
 
 ## Transpose (all-to-all)
 
@@ -68,6 +69,30 @@ through distributed computations.
    polar_halo_reduce
    compute_polar_halo_radius
    get_group_neighbors
+```
+
+## Ring exchange
+
+Transport only, with no backward: what a rank receives has no gradient connection
+to what the other ranks sent. They are meant for use inside a custom
+`torch.autograd.Function` that runs its own backward ring, as the ring backend of
+`DistributedNeighborhoodAttentionS2` does, and refuse tensors that require grad while
+grad mode is enabled rather than silently drop the remote gradients.
+
+The tensors a rank sends are read by the exchange until it completes: they must not be
+written to before `RingHandle.wait()` returns, and the chunks `ring_chunks` yields,
+which are sent on before they are yielded, have to be treated as read-only.
+
+```{eval-rst}
+.. currentmodule:: torch_harmonics.distributed
+
+.. autosummary::
+   :toctree: generated
+   :nosignatures:
+
+   ring_shift
+   ring_chunks
+   RingHandle
 ```
 
 ## Tensor reshaping

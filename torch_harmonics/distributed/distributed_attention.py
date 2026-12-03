@@ -32,7 +32,6 @@ from itertools import accumulate
 from typing import Dict, Optional, Union
 
 import torch
-import torch.distributed as dist
 from attention_helpers import optimized_kernels_is_available
 
 from torch_harmonics._backend import _create_graph_requested, _kernel_device_types
@@ -47,7 +46,7 @@ from torch_harmonics.quadrature import effective_theta_cutoff
 from torch_harmonics.radial import split_radial
 from torch_harmonics.utils import check
 
-from .primitives import PolarHaloPlan, _plan_ring_band_halo, compute_polar_halo_radius, get_group_neighbors, polar_halo_exchange
+from .primitives import PolarHaloPlan, _plan_ring_band_halo, compute_polar_halo_radius, polar_halo_exchange, ring_chunks, ring_shift
 from .utils import _point_shapes, _shard_grid_pair, azimuth_group
 
 # ---------------------------------------------------------------------------
@@ -55,68 +54,32 @@ from .utils import _point_shapes, _shard_grid_pair, azimuth_group
 # ---------------------------------------------------------------------------
 
 
-@torch.compiler.disable()
-def _ring_kv(kw_chunk, vw_chunk, az_group, next_nlon):
-    """
-    Async send current chunks, receive next chunks with known shapes.
-
-    Chunks are physical NHWC ``[B, H, W, C]``. The ring carries them in the layout
-    the kernels consume, so a received chunk is usable directly and no step pays a
-    conversion; only the local chunk is converted, once, before the loop. The sent
-    tensors have to be contiguous for NCCL, which is why the ring exchanges the NHWC
-    tensors themselves rather than channels-first views of them.
-    """
-    send_to, recv_from = get_group_neighbors(az_group)
-    B, H, _, C_k = kw_chunk.shape
-    B, H, _, C_v = vw_chunk.shape
-    recv_kw = torch.empty(B, H, next_nlon, C_k, device=kw_chunk.device, dtype=kw_chunk.dtype)
-    recv_vw = torch.empty(B, H, next_nlon, C_v, device=vw_chunk.device, dtype=vw_chunk.dtype)
-    ops = [
-        dist.P2POp(dist.isend, kw_chunk, send_to, az_group),
-        dist.P2POp(dist.irecv, recv_kw, recv_from, az_group),
-        dist.P2POp(dist.isend, vw_chunk, send_to, az_group),
-        dist.P2POp(dist.irecv, recv_vw, recv_from, az_group),
-    ]
-    reqs = dist.batch_isend_irecv(ops)
-    return recv_kw, recv_vw, reqs
-
-
-def _ring_chunks(kw, vw, az_group, az_rank: int, az_size: int, lon_chunk_starts: list, nlon_kx_list: list):
+def _ring_chunks(kw, vw, az_group, lon_chunk_starts: list, nlon_kx_list: list):
     """
     Walk the K/V chunks of the azimuth ring, yielding ``(step, lon_lo, kw_chunk, vw_chunk)``.
 
-    At step ``s`` this rank holds the chunk of rank ``(az_rank + s) % az_size``, whose first
-    global longitude is ``lon_lo``. The exchange of the next chunk is posted before the
-    current one is yielded and waited for after, so it overlaps whatever the caller does
-    with the chunk. The received chunks are cloned, so that no kernel is ever handed a
-    buffer a pending collective still owns.
+    :func:`~torch_harmonics.distributed.ring_chunks` over the azimuth group: at step ``s``
+    this rank holds the chunk of azimuth rank ``(az_rank + s) % az_size``, whose first
+    global longitude is ``lon_lo``, and the exchange of the next one overlaps whatever the
+    caller does with it. Chunks are physical NHWC ``[B, H, W, C]``, the layout the kernels
+    consume, so a received chunk is usable directly; only their width differs by rank.
     """
-    kw_chunk, vw_chunk = kw, vw
-    for step in range(az_size):
-        src_rank = (az_rank + step) % az_size
-        last = step == az_size - 1
-        if not last:
-            recv_kw, recv_vw, reqs = _ring_kv(kw_chunk, vw_chunk, az_group, nlon_kx_list[(src_rank + 1) % az_size])
-
-        yield step, lon_chunk_starts[src_rank], kw_chunk, vw_chunk
-
-        if not last:
-            for req in reqs:
-                req.wait()
-            kw_chunk = recv_kw.clone()
-            vw_chunk = recv_vw.clone()
+    B, H, _, C_k = kw.shape
+    C_v = vw.shape[-1]
+    shapes = [((B, H, nlon, C_k), (B, H, nlon, C_v)) for nlon in nlon_kx_list]
+    for step, source, (kw_chunk, vw_chunk) in ring_chunks((kw, vw), az_group, shapes):
+        yield step, lon_chunk_starts[source], kw_chunk, vw_chunk
 
 
-@torch.compiler.disable()
 def _ring_grad(dkw_acc, dvw_acc, az_group, next_nlon):
     """
-    Rotate the dkw/dvw accumulators one hop along the same ring as :func:`_ring_kv`, and return them.
+    Rotate the dkw/dvw accumulators one hop along the same ring as :func:`_ring_chunks`, and return them.
 
     Each accumulator travels *with* the lon chunk it belongs to. At step ``s`` rank ``r``
     holds chunk ``(r + s) % P`` and adds its contribution to the accumulator it currently
-    carries; the next hop goes to ``send_to == r - 1``, which holds that same chunk at step
-    ``s + 1``. So after the ``P - 1`` in-loop hops plus one final hop, every accumulator is
-    back at the rank owning its chunk, fully reduced.
+    carries; the next hop goes to ``r - 1``, which holds that same chunk at step ``s + 1``.
+    So after the ``P - 1`` in-loop hops plus one final hop, every accumulator is back at the
+    rank owning its chunk, fully reduced.
 
     This is a ring reduce-scatter, and it replaces accumulating into a buffer spanning the
     *whole global longitude axis* and all-reducing that. The buffer was the one allocation
@@ -127,27 +90,11 @@ def _ring_grad(dkw_acc, dvw_acc, az_group, next_nlon):
 
     A ``None`` accumulator (that branch needs no gradient) is skipped, so the rotation costs
     nothing for branches that were pruned by the autograd contract. ``next_nlon`` is the
-    width of the chunk the received accumulator belongs to.
-
-    The received accumulators are cloned: the next step's kernel, or the ``add_`` of the
-    scatter direction, writes *into* them, which must not touch a buffer the collective
-    owns, and after the final hop the ``.to()`` of the caller is a no-op for fp32, so the
-    returned gradient would otherwise alias it.
+    width of the chunk the received accumulator belongs to. :func:`~torch_harmonics.distributed.ring_shift`
+    returns the received accumulators cloned, since the next step's kernel or ``add_`` writes into them.
     """
-    send_to, recv_from = get_group_neighbors(az_group)
-    ops = []
-    recv = []
-    for acc in (dkw_acc, dvw_acc):
-        if acc is None:
-            recv.append(None)
-        else:
-            B, H, _, C = acc.shape
-            buf = torch.empty(B, H, next_nlon, C, device=acc.device, dtype=acc.dtype)
-            ops += [dist.P2POp(dist.isend, acc, send_to, az_group), dist.P2POp(dist.irecv, buf, recv_from, az_group)]
-            recv.append(buf)
-    for req in dist.batch_isend_irecv(ops) if ops else []:
-        req.wait()
-    return tuple(None if buf is None else buf.clone() for buf in recv)
+    shapes = [None if acc is None else (*acc.shape[:2], next_nlon, acc.shape[3]) for acc in (dkw_acc, dvw_acc)]
+    return ring_shift((dkw_acc, dvw_acc), az_group, shapes)
 
 
 def _per_head(packed: torch.Tensor, num_heads: int) -> torch.Tensor:
@@ -239,7 +186,7 @@ class _RingNeighborhoodAttentionFn(torch.autograd.Function):
         psi = (ring_weights, psi_seg, psi_seg_off, num_heads, nlon_in, nlon_out_global)
         local = (lat_halo_start, nlat_out_local, nlon_out_local)
 
-        for _, lon_lo, kw_chunk, vw_chunk in _ring_chunks(kw, vw, az_group, az_rank, az_size, lon_chunk_starts, nlon_kx_list):
+        for _, lon_lo, kw_chunk, vw_chunk in _ring_chunks(kw, vw, az_group, lon_chunk_starts, nlon_kx_list):
             step_kernel.default(kw_chunk, vw_chunk, qw, y_acc, alpha_sum, qdotk_max, *psi, lon_lo, *local)
 
         # Finalize: y = y_acc / alpha_sum, per head. Cast back to the input dtype
@@ -308,7 +255,7 @@ class _RingNeighborhoodAttentionFn(torch.autograd.Function):
 
         psi = (ring_weights, psi_seg, psi_seg_off, num_heads, nlon_in, nlon_out_global)
         local = (lat_halo_start, nlat_out_local, nlon_out_local)
-        ring = (az_group, az_rank, az_size, lon_chunk_starts, nlon_kx_list)
+        ring = (az_group, lon_chunk_starts, nlon_kx_list)
 
         # ----------------------------------------------------------------
         # Backward pass 1: re-accumulate {integral, alpha_k, alpha_kvw} via ring.
