@@ -162,8 +162,10 @@ class DistributedAttentionS2(AttentionS2):
         block_of = {rank: (p, a) for p, row in enumerate(grid) for a, rank in enumerate(row)}
         polar_size, azimuth_size = len(grid), len(grid[0])
         layout = tuple(block_of[r] for r in range(spatial_group_size()))
-        # the number of input points every spatial rank holds, the chunks of the gather
-        self.kv_point_shapes = [len(block) for block in _gather_order(self.grid_in, layout, polar_size, azimuth_size)]
+        # the number of input points every spatial rank holds, the chunks of the gather; read off
+        # the shards, which know it, rather than by listing the points, which only the cached mask
+        # builder needs to do, and only for a grid with a mask
+        self.kv_point_shapes = [self.grid_in.shard(polar=(p, polar_size), azimuth=(a, azimuth_size)).npoints for p, a in layout]
 
         # the serial mask, in that order; None on an equal-area input grid stays None
         if self.log_point_weights is not None:

@@ -36,8 +36,9 @@ Each lives in a module of its own,
 :mod:`~torch_harmonics.distributed.distributed_global_attention` and
 :mod:`~torch_harmonics.distributed.distributed_neighborhood_attention`; their private helpers
 are imported from there, and so are the names a test patches, since patching one here would
-not reach the code that uses it. This module stays so that the established import path, and
-models pickled with it, keep working.
+not reach the code that uses it. This module stays so that the established import path keeps
+working. Models pickled whole (``torch.save(model)``) before the split refer to the old
+locations and do not load; checkpoints of their ``state_dict`` do.
 """
 
 from torch_harmonics.distributed.distributed_global_attention import DistributedAttentionS2
