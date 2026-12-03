@@ -68,6 +68,8 @@ from torch_harmonics.distributed import (
     reduce_from_scatter_to_azimuth_region,
     reduce_from_scatter_to_polar_region,
     reduce_from_spatial_region,
+    ring_chunks,
+    ring_shift,
     scatter_to_polar_region,
     split_tensor_along_dim,
 )
@@ -618,28 +620,25 @@ class TestReduceScatter(unittest.TestCase):
         self.assertTrue(reduce_success(ok, self.device), "input gradient does not match the all-gathered upstream gradient")
 
 
-class TestRingExchange(unittest.TestCase):
-    """Ring exchange across the azimuth group, as used by
-    DistributedNeighborhoodAttentionS2.
+def _block_shapes(B, H, W, C, polar_size, azimuth_size):
+    """The (lat, lon) block shapes of a ``[B, H, W, C]`` field on a polar x azimuth decomposition, ``[p][a]``."""
+    lats, lons = compute_split_shapes(H, polar_size), compute_split_shapes(W, azimuth_size)
+    return [[(B, nlat, nlon, C) for nlon in lons] for nlat in lats]
 
-    Strategy:
-      1. Build a global tensor that is identical on every rank (fixed seed)
-         and split it deterministically into `az_size` chunks along its last
-         dimension.
-      2. Each rank starts holding its own chunk (`az_rank`).
-      3. Walk the ring for `az_size` steps. At step t, every rank should be
-         holding the chunk that originally belonged to rank
-         `(az_rank + t) mod az_size`. We compare against the corresponding
-         slice of the global tensor before each exchange.
-      4. After verifying, post a non-blocking ring exchange (send to prev,
-         recv from next) and continue.
+
+class TestRingExchange(unittest.TestCase):
+    """
+    ring_chunks and ring_shift, over the azimuth group as DistributedNeighborhoodAttentionS2
+    uses them and over the spatial group, whose chunks differ along two axes.
+
+    Every rank finishes all its communication before checking anything, so that a
+    mismatch on one rank fails every rank instead of leaving the others waiting on a
+    send or receive.
     """
 
     @classmethod
     def setUpClass(cls):
         setup_class_from_context(cls, _DIST_CTX)
-        if not torch.cuda.is_available():
-            raise unittest.SkipTest("Ring exchange uses dist.batch_isend_irecv which currently " "requires the NCCL backend (CUDA)")
 
     @parameterized.expand(
         [
@@ -651,71 +650,108 @@ class TestRingExchange(unittest.TestCase):
         ],
         skip_on_empty=True,
     )
-    def test_ring_kv_full_cycle(self, B, C, H, nlon_global):
-        # _ring_kv lives in distributed_attention because it's the only caller;
-        # the function itself is a generic ring-exchange primitive.
-        from torch_harmonics.distributed.distributed_attention import _ring_kv
+    def test_ring_chunks_full_cycle_azimuth(self, B, C, H, nlon_global):
+        """At step s every rank holds the chunks of azimuth rank (rank + s) % size, its own at step 0."""
+        group, size, rank = thd.azimuth_group(), thd.azimuth_group_size(), thd.azimuth_group_rank()
 
-        az_group = thd.azimuth_group()
-        az_size = thd.azimuth_group_size()
-        az_rank = thd.azimuth_group_rank()
-
-        # az_size == 1 is intentionally not skipped: the ring is then a no-op
-        # (the loop runs once, verifies the local chunk equals the reference,
-        # and exits without posting any P2POp). That is itself worth confirming.
-
-        # Same seed everywhere → every rank reconstructs the identical global
-        # tensor and so the per-source reference chunks all agree.
+        # Same seed everywhere: every rank builds the same global tensors. Different channel
+        # counts for the two catch any cross-tensor bleed. The chunks are NHWC [B, H, W, C],
+        # split along W (dim 2), as the attention ring carries them.
         set_seed(333)
-        # Use different channel counts for kw and vw to catch any accidental
-        # cross-tensor bleed (e.g. wrong send/recv ordering inside _ring_kv).
-        #
-        # _ring_kv exchanges the tensors in the NHWC layout the kernels consume,
-        # so the chunks here are [B, H, W, C] and the ring splits along W (dim 2),
-        # not along the last axis. Feeding it channels-first instead sizes the
-        # receive buffer from the wrong axes, and the resulting send/recv element
-        # count mismatch hangs the p2p exchange rather than failing.
-        kw_full = torch.randn(B, H, nlon_global, C, device=self.device, dtype=torch.float32)
-        vw_full = torch.randn(B, H, nlon_global, C + 1, device=self.device, dtype=torch.float32)
+        kw_full = torch.randn(B, H, nlon_global, C, device=self.device)
+        vw_full = torch.randn(B, H, nlon_global, C + 1, device=self.device)
+        kw_ref = split_tensor_along_dim(kw_full, dim=2, num_chunks=size)
+        vw_ref = split_tensor_along_dim(vw_full, dim=2, num_chunks=size)
+        shapes = [(tuple(k.shape), tuple(v.shape)) for k, v in zip(kw_ref, vw_ref)]
 
-        kw_ref = split_tensor_along_dim(kw_full, dim=2, num_chunks=az_size)
-        vw_ref = split_tensor_along_dim(vw_full, dim=2, num_chunks=az_size)
+        # a single rank is not skipped: the ring then runs one step and exchanges nothing
+        seen = [(step, source, kw.clone(), vw.clone()) for step, source, (kw, vw) in ring_chunks((kw_ref[rank].contiguous(), vw_ref[rank].contiguous()), group, shapes)]
 
-        # Each rank starts holding its own chunk.
-        kw_chunk = kw_ref[az_rank].clone()
-        vw_chunk = vw_ref[az_rank].clone()
+        self.assertEqual([(step, source) for step, source, _, _ in seen], [(step, (rank + step) % size) for step in range(size)])
+        ok = all(torch.equal(kw, kw_ref[source]) and torch.equal(vw, vw_ref[source]) for _, source, kw, vw in seen)
+        self.assertTrue(reduce_success(ok, self.device), "a chunk does not match the one its source rank started with")
 
-        for step in range(az_size):
-            src_rank = (az_rank + step) % az_size
+    @parameterized.expand(
+        [
+            # B, C, H, W
+            [2, 4, 8, 16],
+            [1, 3, 7, 13],  # uneven along both axes
+        ],
+        skip_on_empty=True,
+    )
+    def test_ring_chunks_full_cycle_spatial(self, B, C, H, W):
+        """
+        Over the spatial group the chunks are (lat, lon) blocks of different shapes along two
+        axes; spatial_rank_grid says which block each rank holds, and so which arrives.
+        """
+        group, size, rank = thd.spatial_group(), thd.spatial_group_size(), thd.spatial_group_rank()
+        grid = thd.spatial_rank_grid()
+        block_of = {r: (p, a) for p, row in enumerate(grid) for a, r in enumerate(row)}
 
-            # All-reduce each verdict so a mismatch on any rank fails every rank in
-            # lockstep -- otherwise a lone failing rank would bail out of the loop and
-            # hang the others on the next ring p2p exchange (see reduce_success).
-            kw_ok = torch.equal(kw_chunk, kw_ref[src_rank])
-            vw_ok = torch.equal(vw_chunk, vw_ref[src_rank])
-            self.assertTrue(
-                reduce_success(kw_ok, self.device),
-                f"step {step} on rank {az_rank}: kw_chunk does not match " f"reference chunk from source rank {src_rank}",
-            )
-            self.assertTrue(
-                reduce_success(vw_ok, self.device),
-                f"step {step} on rank {az_rank}: vw_chunk does not match " f"reference chunk from source rank {src_rank}",
-            )
+        set_seed(333)
+        full = torch.randn(B, H, W, C, device=self.device)
+        lats = split_tensor_along_dim(full, dim=1, num_chunks=len(grid))
+        blocks = [split_tensor_along_dim(lat, dim=2, num_chunks=len(grid[0])) for lat in lats]
+        shapes = [(tuple(blocks[block_of[r][0]][block_of[r][1]].shape),) for r in range(size)]
+        p, a = block_of[rank]
 
-            # No exchange after the last verification.
-            if step == az_size - 1:
-                break
+        seen = [(source, chunk.clone()) for _, source, (chunk,) in ring_chunks((blocks[p][a].contiguous(),), group, shapes)]
 
-            # Next source rank determines the receive-buffer width because
-            # the global split can be uneven. W is dim 2 in NHWC; the last axis
-            # is the channel count, which is not what the ring is sizing.
-            next_src = (az_rank + step + 1) % az_size
-            next_nlon = kw_ref[next_src].shape[2]
-            recv_kw, recv_vw, reqs = _ring_kv(kw_chunk, vw_chunk, az_group, next_nlon)
-            for req in reqs:
-                req.wait()
-            kw_chunk = recv_kw.clone()
-            vw_chunk = recv_vw.clone()
+        self.assertEqual([source for source, _ in seen], [(rank + step) % size for step in range(size)])
+        ok = all(torch.equal(chunk, blocks[block_of[source][0]][block_of[source][1]]) for source, chunk in seen)
+        self.assertTrue(reduce_success(ok, self.device), "a block does not match the one its source rank started with")
+        self.assertEqual(sorted(block_of[source] for source, _ in seen), sorted(block_of.values()))
+
+    def test_ring_shift_reduce_scatter(self):
+        """
+        Accumulators that travel with their chunk, as the attention backward's dK/dV do:
+        at step s every rank adds its share for the chunk it holds and shifts the
+        accumulator on; one final shift returns each to its owner with every rank's share
+        summed. A ``None`` slot is carried along and stays ``None``.
+        """
+        group, size, rank = thd.spatial_group(), thd.spatial_group_size(), thd.spatial_group_rank()
+        grid = thd.spatial_rank_grid()
+        block_of = {r: (p, a) for p, row in enumerate(grid) for a, r in enumerate(row)}
+        full_shapes = _block_shapes(2, 7, 13, 3, len(grid), len(grid[0]))
+        shape_of = [full_shapes[block_of[r][0]][block_of[r][1]] for r in range(size)]
+
+        def share(contributor, chunk):
+            # what rank `contributor` adds to chunk `chunk`; the same function on every rank
+            gen = torch.Generator().manual_seed(1000 * contributor + chunk)
+            return torch.randn(shape_of[chunk], generator=gen, dtype=torch.float64).to(self.device)
+
+        acc, empty = torch.zeros(shape_of[rank], device=self.device, dtype=torch.float64), None
+        for step in range(size):
+            held = (rank + step) % size
+            acc = acc + share(rank, held)
+            if step < size - 1:
+                acc, empty = ring_shift((acc, empty), group, (shape_of[(rank + step + 1) % size], None))
+        if size > 1:
+            acc, empty = ring_shift((acc, empty), group, (shape_of[rank], None))
+
+        expected = sum(share(r, rank) for r in range(size))
+        self.assertIsNone(empty)
+        ok = compare_tensors("reduce-scattered accumulator", acc, expected, atol=0.0, rtol=0.0, ulps=_REDUCE_ULPS)
+        self.assertTrue(reduce_success(ok, self.device), "an accumulator did not come back with every rank's share")
+
+    def test_a_ring_of_one_exchanges_nothing(self):
+        """With no group there is no one to exchange with: the tensors come back as they are, and the walk is one step."""
+        x = torch.randn(2, 3, device=self.device)
+        self.assertIs(ring_shift((x, None), None, ((2, 3), None))[0], x)
+        self.assertIs(ring_shift((x,), None, ((2, 3),), async_op=True).wait()[0], x)
+        self.assertEqual([(step, source) for step, source, _ in ring_chunks((x,), None, [((2, 3),)])], [(0, 0)])
+
+    def test_inconsistent_shapes_are_refused(self):
+        """Shapes that do not match the chunks, or the ring, raise before anything is sent, where a mismatch would hang."""
+        size = thd.spatial_group_size()
+        x = torch.randn(2, 3, device=self.device)
+        wrong = [((2, 4),)] * size
+        with self.assertRaisesRegex(ValueError, "have shapes"):
+            next(ring_chunks((x,), thd.spatial_group(), wrong))
+        with self.assertRaisesRegex(ValueError, "ranks for a ring of"):
+            next(ring_chunks((x,), thd.spatial_group(), [((2, 3),)] * (size + 1)))
+        with self.assertRaisesRegex(ValueError, "receive shapes"):
+            ring_shift((x, x), thd.spatial_group(), [(2, 3)])
 
 
 def _symmetric_halo(r_lat):

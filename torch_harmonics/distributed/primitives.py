@@ -31,7 +31,7 @@
 
 from dataclasses import dataclass
 from itertools import accumulate
-from typing import List, Optional, Tuple
+from typing import Iterator, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -82,6 +82,149 @@ def get_group_neighbors(group):
     next_rank = group_ranks[(my_rank_id + 1) % group_size]
 
     return prev_rank, next_rank
+
+
+def _ring_size_and_rank(group) -> Tuple[int, int]:
+    """Size of ``group`` and this rank's index in it; ``(1, 0)`` for ``None``, a group of one."""
+    if group is None:
+        return 1, 0
+    return dist.get_world_size(group=group), dist.get_rank(group=group)
+
+
+class RingHandle:
+    """
+    A ring shift in flight, see :func:`ring_shift`.
+
+    :meth:`wait` completes it and returns the received tensors, cloned: until the
+    exchange is waited for, the receive buffers belong to the collective, and whoever
+    gets them next -- a kernel, an accumulating ``add_`` -- writes into them.
+    """
+
+    def __init__(self, received: Tuple[Optional[torch.Tensor], ...], requests: list):
+        self._received = received
+        self._requests = requests
+
+    def wait(self) -> Tuple[Optional[torch.Tensor], ...]:
+        for request in self._requests:
+            request.wait()
+        self._requests = []
+        return tuple(None if buf is None else buf.clone() for buf in self._received)
+
+
+class _DoneRing(RingHandle):
+    """The handle of a shift with nobody to exchange with: :meth:`wait` returns the tensors as they were."""
+
+    def __init__(self, tensors: Tuple[Optional[torch.Tensor], ...]):
+        super().__init__(tensors, [])
+
+    def wait(self) -> Tuple[Optional[torch.Tensor], ...]:
+        return self._received
+
+
+@torch.compiler.disable()
+def ring_shift(tensors: Sequence[Optional[torch.Tensor]], group, recv_shapes: Sequence[Optional[Sequence[int]]], async_op: bool = False):
+    """
+    Move every tensor one hop around the ring of ``group``.
+
+    Each rank sends its ``tensors`` to the previous rank of the group and receives the
+    next rank's, so that after ``k`` shifts it holds what rank ``rank + k`` started with.
+    The tensors travel as they are, in one batched exchange; a ``None`` entry is skipped
+    and comes back as ``None``, so a caller can carry a fixed set of slots of which some
+    are not needed. The received tensors take the dtype and device of the sent ones and
+    the shapes ``recv_shapes``, which have to be those of what the next rank sends: the
+    two ranks are not checked against each other, and a mismatch hangs the exchange.
+
+    On a group of one, or ``group=None``, there is no one to exchange with, and the
+    tensors come back unchanged.
+
+    Parameters
+    ----------
+    tensors : Sequence[Optional[torch.Tensor]]
+        What this rank sends, each contiguous (NCCL requires it).
+    group : torch.distributed.ProcessGroup or None
+        The ring, in the order of the group's ranks.
+    recv_shapes : Sequence[Optional[Sequence[int]]]
+        For each tensor, the shape of the one received in its place.
+    async_op : bool, optional
+        If ``True``, post the exchange and return a :class:`RingHandle` at once, so that
+        it overlaps whatever the caller does next; :meth:`RingHandle.wait` returns the
+        received tensors. By default ``False``: wait and return them.
+
+    Returns
+    -------
+    tuple of Optional[torch.Tensor], or RingHandle
+        The received tensors, or the handle that returns them.
+    """
+    if len(recv_shapes) != len(tensors):
+        raise ValueError(f"ring_shift got {len(tensors)} tensors but {len(recv_shapes)} receive shapes")
+    size, _ = _ring_size_and_rank(group)
+    if size == 1:
+        # nothing is exchanged, so nothing is owned by a collective or needs a clone
+        return _DoneRing(tuple(tensors)) if async_op else tuple(tensors)
+
+    send_to, recv_from = get_group_neighbors(group)
+    ops, received = [], []
+    for tensor, shape in zip(tensors, recv_shapes):
+        if tensor is None:
+            received.append(None)
+            continue
+        buf = torch.empty(tuple(shape), device=tensor.device, dtype=tensor.dtype)
+        ops += [dist.P2POp(dist.isend, tensor, send_to, group), dist.P2POp(dist.irecv, buf, recv_from, group)]
+        received.append(buf)
+    handle = RingHandle(tuple(received), dist.batch_isend_irecv(ops) if ops else [])
+    return handle if async_op else handle.wait()
+
+
+def ring_chunks(tensors: Sequence[torch.Tensor], group, shapes: Sequence[Sequence[Sequence[int]]]) -> Iterator[Tuple[int, int, Tuple[torch.Tensor, ...]]]:
+    """
+    Walk the chunks of every rank of ``group`` around its ring, yielding ``(step, source, chunks)``.
+
+    At step ``s`` this rank holds the ``chunks`` that rank ``source = (rank + s) % size``
+    of the group started with, its own at step 0. The shift to the next chunks is posted
+    before the current ones are yielded and waited for after, so it overlaps whatever the
+    caller does with them; no shift follows the last step. This is the K/V rotation of
+    ring attention, and with :func:`ring_shift` of accumulators that travel with their
+    chunk, the backward's ring reduce-scatter.
+
+    The chunks of different ranks may differ in shape along any axis, such as the blocks
+    of a polar x azimuth decomposition over :func:`~torch_harmonics.distributed.spatial_group`;
+    ``shapes`` gives every rank's.
+
+    Parameters
+    ----------
+    tensors : Sequence[torch.Tensor]
+        This rank's chunks, each contiguous.
+    group : torch.distributed.ProcessGroup or None
+        The ring, in the order of the group's ranks; ``None`` is a ring of one.
+    shapes : Sequence[Sequence[Sequence[int]]]
+        ``shapes[g][i]`` is the shape of chunk ``i`` of group rank ``g``, the same list on
+        every rank. This rank's entry must match ``tensors``.
+
+    Yields
+    ------
+    Tuple[int, int, Tuple[torch.Tensor, ...]]
+        The step, the group rank the chunks came from, and the chunks.
+    """
+    size, rank = _ring_size_and_rank(group)
+    if len(shapes) != size:
+        raise ValueError(f"ring_chunks got the chunk shapes of {len(shapes)} ranks for a ring of {size}")
+    # checked locally, against this rank's own entry: with the same list on every rank,
+    # every receive then matches its send, where a mismatch would hang the exchange
+    own = tuple(tuple(t.shape) for t in tensors)
+    if own != tuple(tuple(shape) for shape in shapes[rank]):
+        raise ValueError(f"ring_chunks: the chunks of group rank {rank} have shapes {own}, but shapes[{rank}] says {tuple(shapes[rank])}")
+
+    chunks = tuple(tensors)
+    for step in range(size):
+        source = (rank + step) % size
+        last = step == size - 1
+        if not last:
+            pending = ring_shift(chunks, group, shapes[(source + 1) % size], async_op=True)
+
+        yield step, source, chunks
+
+        if not last:
+            chunks = pending.wait()
 
 
 def _check_shapes(msg, shapes_gather, shapes_expected):

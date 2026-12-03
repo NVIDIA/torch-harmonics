@@ -70,6 +70,20 @@ through distributed computations.
    get_group_neighbors
 ```
 
+## Ring exchange
+
+```{eval-rst}
+.. currentmodule:: torch_harmonics.distributed
+
+.. autosummary::
+   :toctree: generated
+   :nosignatures:
+
+   ring_shift
+   ring_chunks
+   RingHandle
+```
+
 ## Tensor reshaping
 
 ```{eval-rst}
