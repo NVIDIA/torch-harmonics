@@ -624,10 +624,11 @@ class AllGatherBackend(_AzimuthSplitBackend):
     chunk is the union of the ring's. The gather's backward reduce-scatters the full-width
     dK/dV back to the ranks owning them (:func:`~torch_harmonics.distributed.gather_from_copy_to_azimuth_region`).
 
-    Against :class:`RingExchangeBackend` it trades memory for latency: one bulk all-gather
-    and one kernel launch per pass instead of a chain of hops, each overlapped with one
-    chunk, but every rank holds the full-width K/V band, and in the backward the full-width
-    float32 dK/dV, which the ring's reduce-scatter keeps chunk-sized.
+    Against :class:`RingExchangeBackend` it trades memory for latency: two all-gathers in the
+    forward (K and V) and two reduce-scatters in the backward (dK and dV), with one kernel
+    launch per pass, instead of chains of hops, each overlapped with one chunk. But every
+    rank holds the full-width K/V band, and in the backward the full-width float32 dK/dV,
+    which the ring's reduce-scatter keeps chunk-sized.
     """
 
     name = "all-gather"
@@ -708,8 +709,9 @@ class DistributedNeighborhoodAttentionS2(NeighborhoodAttentionS2):
     by ``kv_exchange``: ``"ring"`` (the default) rotates them around the azimuth ring, one
     rank's longitudes at a time, so that each rank holds only its own chunk and the one in
     flight and every hop overlaps the attention on a chunk. ``"all-gather"`` gathers them
-    over the azimuth group and attends to all of them in one step: one bulk collective and
-    one kernel launch per pass, but every rank holds the full-width K/V band, and in the
+    over the azimuth group and attends to all of them in one step: an all-gather each for K
+    and V in the forward, a reduce-scatter each for dK and dV in the backward, and one
+    kernel launch per pass, but every rank holds the full-width K/V band, and in the
     backward the full-width float32 gradients of both. The two agree up to the order of
     summation. With a single azimuth rank they compute the same thing.
 

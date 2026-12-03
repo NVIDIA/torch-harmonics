@@ -314,21 +314,24 @@ values of the other azimuth ranks in one of two ways, chosen by `kv_exchange`:
 attn = thd.DistributedNeighborhoodAttentionS2(grid_in, grid_out, in_channels, kv_exchange="all-gather")
 ```
 
-|                               | `"ring"` (default)                         | `"all-gather"`      |
-| ----------------------------- | ------------------------------------------ | ------------------- |
-| K/V held per rank             | its own chunk and the one in flight        | the full-width band |
-| backward dK/dV buffers (fp32) | chunk-sized                                | full-width          |
-| communication, forward        | `q - 1` hops, each overlapped with a chunk | 1 all-gather        |
-| communication, backward       | `q - 1` hops, then a ring reduce-scatter   | 1 reduce-scatter    |
-| kernel launches per pass      | `q`                                        | 1                   |
+|                               | `"ring"` (default)                                  | `"all-gather"`                      |
+| ----------------------------- | --------------------------------------------------- | ----------------------------------- |
+| K/V held per rank             | its own chunk and the one in flight                 | the full-width band                 |
+| backward dK/dV buffers (fp32) | chunk-sized                                         | full-width                          |
+| communication, forward        | `q - 1` hops, each overlapped with a chunk          | 2 all-gathers, one each for K and V |
+| communication, backward       | `2 (q - 1)` K/V hops and `q` hops of the dK/dV sums | 2 reduce-scatters, dK and dV        |
+| kernel launches, forward      | `q`                                                 | 1                                   |
+| kernel launches, backward     | `2 q` (two passes)                                  | 2 (two passes)                      |
 
-with `q` the number of azimuth ranks. Both run the same kernels and agree up to
-the order of summation. The ring keeps memory flat as the azimuth group grows
-and hides its hops behind the attention on each chunk; the all-gather replaces
-the chain of dependent hops by one bulk collective, which pays off where the
-hops' latency dominates: small grids, few azimuth ranks, or fast interconnects
-within a node. With a single azimuth rank the two are the same. On HEALPix
-there is no exchange along longitude, and `"all-gather"` is refused.
+with `q` the number of azimuth ranks. Every ring hop moves K and V, or dK and
+dV, together, in one batched point-to-point exchange. Both run the same kernels
+and agree up to the order of summation. The ring keeps memory flat as the
+azimuth group grows and hides its hops behind the attention on each chunk; the
+all-gather replaces the chains of dependent hops by a few bulk collectives,
+which pays off where the hops' latency dominates: small grids, few azimuth
+ranks, or fast interconnects within a node. With a single azimuth rank the two
+are the same, and neither communicates along longitude. On HEALPix there is no
+exchange along longitude, and `"all-gather"` is refused.
 
 ## 6. How the distributed SHT works internally
 
