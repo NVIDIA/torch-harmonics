@@ -67,7 +67,7 @@ from torch_harmonics.distributed import compute_split_shapes
 from torch_harmonics.quadrature import compute_theta_cutoff
 
 # Opt-in gate for slow / large-grid parameterized cases (e.g. 721x1440 ERA5-like
-# shapes), as in tests/test_distributed_attention.py.
+# shapes), as in tests/test_distributed_neighborhood_attention.py.
 _run_slow_tests = os.getenv("TORCH_HARMONICS_RUN_SLOW_TESTS", "0") == "1"
 
 # (*in_shape, *out_shape) of the parameterized cases that are
