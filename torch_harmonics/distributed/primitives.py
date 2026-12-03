@@ -91,6 +91,18 @@ def _ring_size_and_rank(group) -> Tuple[int, int]:
     return dist.get_world_size(group=group), dist.get_rank(group=group)
 
 
+def _refuse_autograd(tensors, name: str) -> None:
+    """
+    Raise for a tensor that requires grad while grad mode is on: the ring helpers have no
+    backward, so its remote gradients would be dropped without a word.
+    """
+    if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in tensors):
+        raise RuntimeError(
+            f"{name} is transport only and has no backward: what a rank receives has no gradient connection to what the others sent. "
+            "Call it inside a torch.autograd.Function that runs its own backward ring, or under torch.no_grad()."
+        )
+
+
 class RingHandle:
     """
     A ring shift in flight, see :func:`ring_shift`.
@@ -150,6 +162,14 @@ def ring_shift(tensors: Sequence[Optional[torch.Tensor]], group, recv_shapes: Se
     On a group of one, or ``group=None``, there is no one to exchange with, and the
     tensors come back unchanged.
 
+    Transport only: there is no backward, and the received tensors have no gradient
+    connection to the sent ones. Use it inside a :class:`torch.autograd.Function` that runs
+    its own backward ring; a tensor that requires grad while grad mode is enabled is
+    refused.
+
+    The sent tensors are read until the exchange completes: with ``async_op=True`` they
+    must not be written to before :meth:`RingHandle.wait` returns.
+
     Parameters
     ----------
     tensors : Sequence[Optional[torch.Tensor]]
@@ -170,6 +190,7 @@ def ring_shift(tensors: Sequence[Optional[torch.Tensor]], group, recv_shapes: Se
     """
     if len(recv_shapes) != len(tensors):
         raise ValueError(f"ring_shift got {len(tensors)} tensors but {len(recv_shapes)} receive shapes")
+    _refuse_autograd(tensors, "ring_shift")
     size, _ = _ring_size_and_rank(group)
     if size == 1:
         # nothing is exchanged, so nothing is owned by a collective or needs a clone
@@ -203,6 +224,11 @@ def ring_chunks(tensors: Sequence[torch.Tensor], group, shapes: Sequence[Sequenc
     of a polar x azimuth decomposition over :func:`~torch_harmonics.distributed.spatial_group`;
     ``shapes`` gives every rank's.
 
+    The yielded chunks are read-only: each is sent on to the previous rank before it is
+    yielded, and the send reads it until the next step begins, so writing into one can
+    change what that rank receives. Transport only, like :func:`ring_shift`: there is no
+    backward, and chunks that require grad while grad mode is enabled are refused.
+
     Parameters
     ----------
     tensors : Sequence[torch.Tensor]
@@ -219,6 +245,7 @@ def ring_chunks(tensors: Sequence[torch.Tensor], group, shapes: Sequence[Sequenc
         The step, the group rank the chunks came from, and the chunks.
     """
     size, rank = _ring_size_and_rank(group)
+    _refuse_autograd(tensors, "ring_chunks")
     if len(shapes) != size:
         raise ValueError(f"ring_chunks got the chunk shapes of {len(shapes)} ranks for a ring of {size}")
     # checked locally, against this rank's own entry: with the same list on every rank,

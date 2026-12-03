@@ -767,6 +767,22 @@ class TestRingExchange(unittest.TestCase):
         self.assertIs(ring_shift((x,), None, ((2, 3),), async_op=True).wait()[0], x)
         self.assertEqual([(step, source) for step, source, _ in ring_chunks((x,), None, [((2, 3),)])], [(0, 0)])
 
+    def test_tensors_that_require_grad_are_refused(self):
+        """
+        The ring helpers have no backward. A tensor that requires grad while grad mode is on
+        is refused, before anything is sent, rather than having its remote gradients dropped;
+        under no_grad, as inside a custom autograd.Function, it travels.
+        """
+        group, size = thd.spatial_group(), thd.spatial_group_size()
+        x = torch.randn(2, 3, device=self.device, requires_grad=True)
+        with self.assertRaisesRegex(RuntimeError, "transport only"):
+            ring_shift((x,), group, ((2, 3),))
+        with self.assertRaisesRegex(RuntimeError, "transport only"):
+            next(ring_chunks((x,), group, [((2, 3),)] * size))
+        with torch.no_grad():
+            (received,) = ring_shift((x,), group, ((2, 3),))
+        self.assertFalse(received.requires_grad and size > 1)
+
     def test_inconsistent_shapes_are_refused(self):
         """Shapes that do not match the chunks, or the ring, raise before anything is sent, where a mismatch would hang."""
         size = thd.spatial_group_size()
