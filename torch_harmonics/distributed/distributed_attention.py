@@ -46,6 +46,9 @@ from torch_harmonics.quadrature import effective_theta_cutoff
 from torch_harmonics.radial import split_radial
 from torch_harmonics.utils import check
 
+# The global attention lives in its own module and is re-exported here, so that both
+# distributed attention layers import from one place.
+from .distributed_global_attention import DistributedAttentionS2  # noqa: F401
 from .primitives import PolarHaloPlan, _plan_ring_band_halo, compute_polar_halo_radius, gather_from_copy_to_azimuth_region, polar_halo_exchange, ring_chunks, ring_shift
 from .utils import _point_shapes, _shard_grid_pair, azimuth_group
 

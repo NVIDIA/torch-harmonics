@@ -48,7 +48,7 @@ from torch_harmonics.attention._attention_utils import _check_batches_match, _ch
 from torch_harmonics.attention._layout import to_nchw, to_nhwc
 from torch_harmonics.attention.backends import BACKENDS
 from torch_harmonics.cache import SharedBufferMixin, shared_table
-from torch_harmonics.grid import GridS2, RegularGridS2, _rejects_legacy_signature, require_grid
+from torch_harmonics.grid import GridS2, RegularGridS2, RegularGridShardS2, _rejects_legacy_signature, require_grid
 from torch_harmonics.neighborhood import precompute_neighborhood_arcs_s2, precompute_neighborhood_csr_s2
 from torch_harmonics.radial import split_radial_pair, unfold_radius
 from torch_harmonics.truncation import truncate_support
@@ -330,6 +330,10 @@ class AttentionS2(SharedBufferMixin, nn.Module):
 
         self.register_load_state_dict_pre_hook(_drop_inert_key_bias)
 
+        # what the fields are checked and laid out against: the grids here, this rank's
+        # shards of them in the distributed layer
+        self._field_in, self._field_out = self.grid_in, self.grid_out
+
     def extra_repr(self):
         radial = "" if self.radial is None else f",\nradial={self.radial!r}"
         return f"grid_in={self.grid_in!r},\ngrid_out={self.grid_out!r}{radial},\nin_channels={self.in_channels}, out_channels={self.out_channels}, k_channels={self.k_channels}"
@@ -340,18 +344,28 @@ class AttentionS2(SharedBufferMixin, nn.Module):
         query on the output grid and key/value on the input grid, each checked against
         its own grid since a mixed pair gives the two sides different ranks.
         """
-        check_field(query, self.grid_out, leading=(None, self.in_channels), name="query", radial=self.radial)
-        check_field(key, self.grid_in, leading=(None, self.in_channels), name="key", radial=self.radial)
-        check_field(value, self.grid_in, leading=(None, self.in_channels), name="value", radial=self.radial)
+        check_field(query, self._field_out, leading=(None, self.in_channels), name="query", radial=self.radial)
+        check_field(key, self._field_in, leading=(None, self.in_channels), name="key", radial=self.radial)
+        check_field(value, self._field_in, leading=(None, self.in_channels), name="value", radial=self.radial)
         _check_batches_match(query, key, value)
         _check_dtypes_match((query, key, value))
+
+    def _exchange_kv(self, key: torch.Tensor, value: torch.Tensor):
+        """
+        Bring together the keys and values of every input point, ``(batch, heads, npoints, C)``.
+
+        The identity here, where they are all local. The distributed layer gathers them from
+        the other spatial ranks, in an order that ``log_point_weights`` follows.
+        """
+        return key, value
 
     @staticmethod
     def _to_points_last(tensor: torch.Tensor, grid: GridS2) -> torch.Tensor:
         """``(batch, channels, *grid.shape)`` to ``(batch, npoints, channels)``, contiguous."""
-        # the type, not is_regular: only a RegularGridS2 lays a field out as (nlat, nlon); a
-        # GridS2 whose rings happen to be equal is still stored flat
-        if isinstance(grid, RegularGridS2):
+        # the type, not is_regular: only a RegularGridS2 lays a field out as (nlat, nlon), and
+        # a shard of one its block of it; a GridS2 whose rings happen to be equal is still
+        # stored flat
+        if isinstance(grid, (RegularGridS2, RegularGridShardS2)):
             # the tiled NHWC kernel, then merging (nlat, nlon), which is a free view
             return to_nhwc(tensor).flatten(1, 2)
         # a ragged field has a single spatial axis, for which a transpose is the whole of it
@@ -360,7 +374,7 @@ class AttentionS2(SharedBufferMixin, nn.Module):
     @staticmethod
     def _to_channels_first(tensor: torch.Tensor, grid: GridS2) -> torch.Tensor:
         """Inverse of :meth:`_to_points_last`."""
-        if isinstance(grid, RegularGridS2):
+        if isinstance(grid, (RegularGridS2, RegularGridShardS2)):
             return to_nchw(tensor.unflatten(1, grid.shape))
         return tensor.transpose(1, 2).contiguous()
 
@@ -418,14 +432,14 @@ class AttentionS2(SharedBufferMixin, nn.Module):
         value_is_query = value is query
         value_is_key = value is key
 
-        query = self._to_points_last(query, self.grid_out)
-        key = query if key_is_query else self._to_points_last(key, self.grid_in)
+        query = self._to_points_last(query, self._field_out)
+        key = query if key_is_query else self._to_points_last(key, self._field_in)
         if value_is_query:
             value = query
         elif value_is_key:
             value = key
         else:
-            value = self._to_points_last(value, self.grid_in)
+            value = self._to_points_last(value, self._field_in)
 
         # QKV projections. The stored weights keep their (C_out, C_in, 1, 1) convolution
         # shape so checkpoints stay loadable; the view to (C_out, C_in) is free.
@@ -444,6 +458,9 @@ class AttentionS2(SharedBufferMixin, nn.Module):
             query = F.rms_norm(query, normalized_shape=self.q_norm_weights.shape, weight=1 + self.q_norm_weights)
         if self.k_norm_weights is not None:
             key = F.rms_norm(key, normalized_shape=self.k_norm_weights.shape, weight=1 + self.k_norm_weights)
+
+        # the keys and values of every point the queries attend to; all of them already here
+        key, value = self._exchange_kv(key, value)
 
         # apply scale — if scale is a tensor (e.g. learnable), multiply into query
         # directly since SDPA only accepts a float scale
@@ -467,7 +484,7 @@ class AttentionS2(SharedBufferMixin, nn.Module):
         # only then back to channels-first
         out = F.linear(out, self.proj_weights.reshape(self.proj_weights.shape[0], -1), self.proj_bias)
 
-        out = self._to_channels_first(out, self.grid_out)
+        out = self._to_channels_first(out, self._field_out)
 
         if self.radial is not None:
             out = unfold_radius(out, self.radial.nr)

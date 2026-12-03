@@ -52,8 +52,10 @@ through distributed computations. The *Ring exchange* helpers are not: see there
    gather_from_polar_region
    gather_from_copy_to_polar_region
    gather_from_copy_to_azimuth_region
+   gather_from_copy_to_spatial_region
    reduce_from_scatter_to_polar_region
    reduce_from_scatter_to_azimuth_region
+   reduce_from_scatter_to_spatial_region
 ```
 
 ## Halo exchange

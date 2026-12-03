@@ -63,6 +63,7 @@ from torch_harmonics.distributed import (
     distributed_transpose_polar,
     gather_from_copy_to_azimuth_region,
     gather_from_copy_to_polar_region,
+    gather_from_copy_to_spatial_region,
     gather_from_polar_region,
     polar_halo_exchange,
     polar_halo_reduce,
@@ -70,6 +71,7 @@ from torch_harmonics.distributed import (
     reduce_from_polar_region,
     reduce_from_scatter_to_azimuth_region,
     reduce_from_scatter_to_polar_region,
+    reduce_from_scatter_to_spatial_region,
     reduce_from_spatial_region,
     ring_chunks,
     ring_shift,
@@ -1426,6 +1428,51 @@ class TestDoubleBackward(unittest.TestCase):
 
         local = lambda t: t[..., start : start + shapes[rank]]
         self._check(f"gather_from_copy_to_azimuth_region ({split})", x, local, loss_serial, loss_dist, reduce_from_azimuth_region, dtype, size, verbose)
+
+    def _spatial_chunks(self, W, split):
+        """Chunk sizes along W for every spatial rank, the natural split or a skewed one, and this rank's start."""
+        size, rank = thd.spatial_group_size(), thd.spatial_group_rank()
+        shapes = compute_split_shapes(W, size) if split == "natural" else [1] * (size - 1) + [W - (size - 1)]
+        return size, rank, shapes, sum(shapes[:rank])
+
+    @parameterized.expand([case + [split] for case in _DOUBLE_BACKWARD_CASES for split in ("natural", "skewed")], skip_on_empty=True)
+    def test_gather_from_copy_to_spatial_region(self, B, C, H, W, dtype, split, verbose=False):
+        """
+        Every spatial rank holds a chunk of W, gathered in the order of the spatial group's
+        ranks, and a differently weighted partial loss on every rank; uneven chunks too.
+        """
+        set_seed(333)
+        size, rank, shapes, start = self._spatial_chunks(W, split)
+        x = self._randn(B, C, H, W, case_dtype=dtype)
+        p = self._randn(W, W, case_dtype=dtype) / W**0.5
+        m = self._randn(H, H, case_dtype=dtype) / H**0.5
+        c = torch.rand(size, device=self.device, dtype=x.dtype) + 0.5
+
+        def loss_serial(x):
+            return c.sum() * torch.sum(torch.tanh(_mix_lat(m, x) @ p))
+
+        def loss_dist(x):
+            return reduce_from_spatial_region(c[rank] * torch.sum(torch.tanh(gather_from_copy_to_spatial_region(_mix_lat(m, x), -1, shapes) @ p)))
+
+        local = lambda t: t[..., start : start + shapes[rank]]
+        self._check(f"gather_from_copy_to_spatial_region ({split})", x, local, loss_serial, loss_dist, reduce_from_spatial_region, dtype, size, verbose)
+
+    @parameterized.expand([case + [split] for case in _DOUBLE_BACKWARD_CASES for split in ("natural", "skewed")], skip_on_empty=True)
+    def test_reduce_from_scatter_to_spatial_region(self, B, C, H, W, dtype, split, verbose=False):
+        """Every spatial rank holds one term of a sum, reduce-scattered into uneven chunks of W and mixed in latitude."""
+        set_seed(333)
+        size, rank, shapes, _ = self._spatial_chunks(W, split)
+        x = self._randn(size, B, C, H, W, case_dtype=dtype)
+        p = self._randn(W, W, case_dtype=dtype) / W**0.5
+        m = self._randn(H, H, case_dtype=dtype) / H**0.5
+
+        def loss_serial(x):
+            return torch.sum(torch.tanh(_mix_lat(m, (x @ p).sum(dim=0))))
+
+        def loss_dist(x):
+            return reduce_from_spatial_region(torch.sum(torch.tanh(_mix_lat(m, reduce_from_scatter_to_spatial_region(x @ p, -1, shapes)))))
+
+        self._check(f"reduce_from_scatter_to_spatial_region ({split})", x, lambda t: t[rank], loss_serial, loss_dist, reduce_from_spatial_region, dtype, size, verbose)
 
     @parameterized.expand(_DOUBLE_BACKWARD_CASES, skip_on_empty=True)
     def test_reduce_from_scatter_to_polar_region(self, B, C, H, W, dtype, verbose=False):

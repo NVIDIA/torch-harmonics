@@ -333,6 +333,20 @@ ranks, or fast interconnects within a node. With a single azimuth rank the two
 are the same, and neither communicates along longitude. On HEALPix there is no
 exchange along longitude, and `"all-gather"` is refused.
 
+### Global attention
+
+`DistributedAttentionS2` computes the query, key and value projections on every
+rank's own points, then brings the keys and values of all ranks together over the
+spatial group, {func}`~torch_harmonics.distributed.spatial_group`, and attends with
+its own queries to all of them, so its output is split like its queries. With
+`kv_exchange="all-gather"`, so far the only exchange, keys and values are gathered
+in one collective and attention is one ordinary call of
+`scaled_dot_product_attention`, with everything the serial layer offers: the fused
+kernels, cuDNN for the log-weight mask, dropout, autocast. Every rank then holds
+the keys and values of the whole input grid, though never the attention scores
+beyond what the fused kernels hold. The log-weight mask is assembled once, in the
+order in which the gathered keys arrive.
+
 ## 6. How the distributed SHT works internally
 
 Along the azimuth the distributed SHT uses **all-to-all transposes** that trade
