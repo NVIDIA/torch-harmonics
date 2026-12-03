@@ -39,7 +39,6 @@ from torch_harmonics.attention.global_attention import AttentionS2, _log_point_w
 from torch_harmonics.cache import shared_table
 from torch_harmonics.grid import GridS2, RegularGridS2, _rejects_legacy_signature
 
-from ._amp_utils import _cast_to_autocast_dtype
 from ._sdpa_lse import SdpaStep, _acc_dtype, merge_partial
 from .primitives import gather_from_copy_to_spatial_region, ring_chunks, ring_shift
 from .utils import _shard_grid_pair, is_distributed_spatial, spatial_group, spatial_group_rank, spatial_group_size, spatial_rank_grid
@@ -299,8 +298,13 @@ class DistributedAttentionS2(AttentionS2):
         """Ring attention over the spatial group, see the class docstring and :class:`_RingAttentionFn`."""
         query, scale = self._scaled_query(query)
         # what SDPA does under autocast, which the ring's kernels are not covered by: all
-        # three in the autocast dtype; outside autocast they share one dtype already
-        query, key, value = _cast_to_autocast_dtype(query, key, value, device_type=query.device.type)
+        # three in the autocast dtype, except float64, which autocast leaves alone, so that a
+        # float64 layer stays float64 as the serial one does; outside autocast they share
+        # one dtype already
+        device_type = query.device.type
+        if torch.is_autocast_enabled(device_type):
+            autocast_dtype = torch.get_autocast_dtype(device_type)
+            query, key, value = (t if t.dtype == torch.float64 else t.to(autocast_dtype) for t in (query, key, value))
 
         biases = None
         if self.log_point_weights is not None:

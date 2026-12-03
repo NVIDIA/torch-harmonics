@@ -222,6 +222,26 @@ class TestDistributedAttentionS2(ShardedFieldMixin, unittest.TestCase):
             ok = compare_tensors("eval output", self.gather_field(layer(self.split_field(x, layer.shard_in)), layer.shard_in), serial(x), atol=0.0, rtol=0.0, ulps=_FP32_ULPS)
         self.assertTrue(reduce_success(ok, self.device))
 
+    @parameterized.expand([["all-gather"], ["ring"]], skip_on_empty=True)
+    def test_float64_survives_autocast(self, kv_exchange):
+        """
+        A float64 layer under autocast stays float64, as the serial one does: autocast leaves
+        float64 alone, and so do the exchanges.
+        """
+        g = make_grid("equiangular", (8, 16))
+        set_seed(333)
+        serial = th.AttentionS2(g, g, in_channels=4, num_heads=2).to(self.device, torch.float64)
+        layer = thd.DistributedAttentionS2(g, g, in_channels=4, num_heads=2, kv_exchange=kv_exchange).to(self.device, torch.float64)
+        layer.load_state_dict(serial.state_dict())
+        x = torch.randn(2, 4, *g.shape, device=self.device, dtype=torch.float64)
+        with torch.autocast(self.device.type, dtype=torch.bfloat16):
+            out = serial(x)
+            out_local = layer(self.split_field(x, layer.shard_in))
+        self.assertEqual(out.dtype, torch.float64)
+        self.assertEqual(out_local.dtype, torch.float64)
+        ok = compare_tensors("float64 output", self.gather_field(out_local, layer.shard_in), out, atol=0.0, rtol=0.0, ulps=_ulps(torch.float64, kv_exchange))
+        self.assertTrue(reduce_success(ok, self.device))
+
     def test_kv_exchange_is_validated(self):
         """An unknown exchange is refused, and the choice shows in the repr."""
         g = make_grid("equiangular", (8, 16))
