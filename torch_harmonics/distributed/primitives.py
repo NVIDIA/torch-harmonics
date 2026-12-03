@@ -123,6 +123,20 @@ class RingHandle:
         self._done = False
 
     def wait(self) -> Tuple[Optional[torch.Tensor], ...]:
+        """
+        Complete the shift and return the received tensors.
+
+        With NCCL this orders the current CUDA stream after the exchange, without blocking
+        the host: kernels launched on it afterwards see the received data, and the sent
+        tensors may be written to again. A shift can be waited for once; the handle holds
+        nothing afterwards.
+
+        Returns
+        -------
+        tuple of Optional[torch.Tensor]
+            The received tensors, cloned, in the order they were sent, with ``None`` for
+            the slots that were ``None``.
+        """
         if self._done:
             raise RuntimeError("this ring shift was already waited for, and its received tensors handed out")
         for request in self._requests:
