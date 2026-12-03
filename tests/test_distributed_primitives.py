@@ -1101,8 +1101,21 @@ class TestPolarHaloPlan(unittest.TestCase):
 # Error budget in ULPs of the largest reference entry, in the dtype of the case, for the
 # double-backward tests: small matmuls, stencils and cross-rank sums, reassociated against the
 # serial reference and carried through two derivatives (measured: 5.2 in float64 and 4.6 under
-# fp16/bf16 autocast, on grids up to 4x2).
+# fp16/bf16 autocast, on grids up to 4x2, where no group has more than 4 ranks).
 _DOUBLE_BACKWARD_ULPS = 16
+
+# ... for a primitive whose sums span at most this many ranks. The rounding of a reassociated
+# sum grows with its number of terms, so the budget grows in proportion beyond it: the spatial
+# primitives sum over every rank of the process grid, 8 on the 2x4 and 4x2 CI grids, where
+# the float64 second-order gradient of reduce_from_scatter_to_spatial_region measured 7.4 ULPs
+# on aarch64 and exceeded 16 on the x86 CI runners, whose BLAS sums the matmuls in another order.
+_DOUBLE_BACKWARD_RANKS = 4
+
+
+def _double_backward_ulps(group_size: int) -> float:
+    """The double-backward budget for a primitive that reduces over ``group_size`` ranks, see _DOUBLE_BACKWARD_RANKS."""
+    return _DOUBLE_BACKWARD_ULPS * max(1.0, group_size / _DOUBLE_BACKWARD_RANKS)
+
 
 _DOUBLE_BACKWARD_SHAPES = [
     # B, C, H,  W   ── H=9 and W=13 split unevenly over 2 and 4 ranks, W=10 over 4
@@ -1245,9 +1258,10 @@ class TestDoubleBackward(unittest.TestCase):
             self.assertIn(dtype, seen, f"{name}: no primitive call in the {phase} pass ran in {dtype}")
 
         verbose = verbose and self.world_rank == 0
-        ok = compare_tensors(f"{name} grad", g, local(g_ref), atol=0.0, rtol=0.0, ulps=_DOUBLE_BACKWARD_ULPS, eps_dtype=dtype, verbose=verbose)
+        ulps = _double_backward_ulps(group_size)
+        ok = compare_tensors(f"{name} grad", g, local(g_ref), atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), f"{name}: first-order gradient does not match the serial one")
-        ok = compare_tensors(f"{name} penalty grad", h, local(h_ref), atol=0.0, rtol=0.0, ulps=_DOUBLE_BACKWARD_ULPS, eps_dtype=dtype, verbose=verbose)
+        ok = compare_tensors(f"{name} penalty grad", h, local(h_ref), atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), f"{name}: second-order gradient does not match the serial one")
 
     @parameterized.expand(_DOUBLE_BACKWARD_CASES, skip_on_empty=True)
