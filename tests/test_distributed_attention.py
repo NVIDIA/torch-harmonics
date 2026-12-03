@@ -745,7 +745,7 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
 
         # first order is unaffected
         torch.autograd.grad(torch.sum(out**2), (q, k), retain_graph=True)
-        with self.assertRaisesRegex(RuntimeError, "does not support double backward"):
+        with self.assertRaisesRegex(RuntimeError, "do not support double backward"):
             torch.autograd.grad(torch.sum(out**2), (q, k), create_graph=True)
 
     # -----------------------------------------------------------------------

@@ -108,10 +108,11 @@ def _stat_per_head(stat: torch.Tensor) -> torch.Tensor:
 
 
 def _refuse_double_backward():
-    """Raise under ``create_graph=True``: the ring backward runs attention kernels that autograd cannot differentiate."""
+    """Raise under ``create_graph=True``: the backward of the ring kernels is itself kernels that autograd cannot differentiate."""
     if _create_graph_requested():
         raise RuntimeError(
-            "The ring backend of DistributedNeighborhoodAttentionS2 does not support double backward (create_graph=True): its backward runs the ring attention kernels, "
+            "The longitude-split backends of DistributedNeighborhoodAttentionS2 (ring, all-gather) do not support double backward (create_graph=True): "
+            "their backward runs the ring attention kernels, "
             "whose own gradients autograd cannot compute."
         )
 
@@ -124,7 +125,7 @@ class _RingNeighborhoodAttentionFn(torch.autograd.Function):
     ring; Q and the output live on the output grid and stay local. ``upsample`` picks the
     kernels: the gather kernels for self-attention and downsampling, whose psi rows are
     this rank's output latitudes, and the scatter kernels for upsampling, whose psi rows are
-    its halo-padded input latitudes (see :class:`RingBackend`). Everything else, the ring,
+    its halo-padded input latitudes (see :class:`_AzimuthSplitBackend`). Everything else, the ring,
     the state and the finalization, is the same in both.
 
     Channels-last with the heads packed along the channel dim, as in the serial
@@ -535,18 +536,19 @@ def _scatter_arcs(layer: "DistributedNeighborhoodAttentionS2"):
     return seg, seg_off
 
 
-class RingBackend(AttentionBackendS2):
+class _AzimuthSplitBackend(AttentionBackendS2):
     """
-    The ring kernels, on a pair of regular grids, in either direction.
+    The ring kernels on a pair of regular grids split along longitude, in either direction.
 
-    K/V rotate around the azimuth ring while Q and the softmax state stay local. The
-    direction only decides the kernels and how this rank's arcs are cut from the serial
-    ones: by output latitude when gathering (self-attention and downsampling, see
-    :func:`_gather_arcs`), by halo-padded input latitude when scattering (upsampling, see
-    :func:`_scatter_arcs`). The state is the same three buffers either way.
+    What every backend of a longitude-split regular pair shares: this rank's arcs, cut from
+    the serial ones by output latitude when gathering (self-attention and downsampling, see
+    :func:`_gather_arcs`) or by halo-padded input latitude when scattering (upsampling, see
+    :func:`_scatter_arcs`), the ring quadrature weights, and the attention itself, run by
+    :class:`_RingNeighborhoodAttentionFn` over a walk of K/V chunks that each cover a range
+    of longitudes. Q and the softmax state stay local. How the other ranks' longitudes reach
+    this rank is what the subclasses differ in: :class:`RingExchangeBackend` rotates the
+    chunks around the azimuth ring, :class:`AllGatherBackend` gathers them into one.
     """
-
-    name = "ring"
 
     # No device test: the ring ops exist only for CUDA, but a layer built on CPU is
     # normally moved there before it runs, so construction must not refuse. There is no
@@ -559,10 +561,15 @@ class RingBackend(AttentionBackendS2):
         seg, seg_off = _scatter_arcs(layer) if layer.upsample else _gather_arcs(layer)
         return {"ring_weights": _ring_weights(layer, device), "psi_seg": seg.contiguous().to(device), "psi_seg_off": seg_off.contiguous().to(device)}
 
-    def __call__(self, layer, key, value, query_scaled):
-        _check_ring_inputs(key)
-        key, value, query_scaled = _cast_and_halo(layer, key, value, query_scaled)
+    @staticmethod
+    def _attend(layer, key, value, query_scaled, lon_chunk_starts: list, lon_chunk_shapes: list, group, rank: int, size: int):
+        """
+        Attention over the K/V chunks of the ring of ``group``, chunk ``g`` covering
+        ``lon_chunk_shapes[g]`` longitudes from ``lon_chunk_starts[g]``; with ``group=None``
+        a ring of one, whose only chunk is ``key``/``value`` itself.
 
+        Returns ``[B, H_out_local, W_out_local, nh * C_v]``.
+        """
         out, _, _ = _RingNeighborhoodAttentionFn.apply(
             key,
             value,
@@ -574,18 +581,33 @@ class RingBackend(AttentionBackendS2):
             layer.num_heads,
             layer.nlon_in,
             layer.nlon_out,
-            layer.lon_in_starts,  # lon chunk starts for kv (same as lon_in)
-            layer.lon_in_shapes,  # lon chunk sizes for kv
+            lon_chunk_starts,
+            lon_chunk_shapes,
             layer.lat_halo_start,
             layer.nlat_out_local,
             layer.nlon_out_local,
-            azimuth_group(),
-            layer.comm_rank_azimuth,
-            layer.comm_size_azimuth,
+            group,
+            rank,
+            size,
         )
-
-        # [B, H_out_local, W_out_local, nh * C_v]
         return out
+
+
+class RingExchangeBackend(_AzimuthSplitBackend):
+    """
+    K/V rotate around the azimuth ring, one rank's longitudes at a time.
+
+    Each rank holds only its own K/V chunk and the one in flight, and every hop overlaps
+    the attention on the chunk before it; the backward carries the dK/dV accumulators back
+    around the same ring to the ranks owning them (a ring reduce-scatter, see :func:`_ring_grad`).
+    """
+
+    name = "ring"
+
+    def __call__(self, layer, key, value, query_scaled):
+        _check_ring_inputs(key)
+        key, value, query_scaled = _cast_and_halo(layer, key, value, query_scaled)
+        return self._attend(layer, key, value, query_scaled, layer.lon_in_starts, layer.lon_in_shapes, azimuth_group(), layer.comm_rank_azimuth, layer.comm_size_azimuth)
 
 
 # ---------------------------------------------------------------------------
@@ -661,7 +683,7 @@ class DistributedNeighborhoodAttentionS2(NeighborhoodAttentionS2):
             Serial counterpart with full parameter documentation.
     """
 
-    _backends = (RaggedHaloOptimizedBackend, RaggedHaloReferenceBackend, RingBackend)
+    _backends = (RaggedHaloOptimizedBackend, RaggedHaloReferenceBackend, RingExchangeBackend)
 
     @_rejects_legacy_signature(
         'in_channels, in_shape, out_shape, grid_in="equiangular", grid_out="equiangular", num_heads=1, scale=None, '
@@ -683,7 +705,7 @@ class DistributedNeighborhoodAttentionS2(NeighborhoodAttentionS2):
         out_channels: Optional[int] = None,
         optimized_kernel: Optional[bool] = True,
     ):
-        # On a pair of regular grids the ring backend re-shifts arc starts by pscale * lon_lo,
+        # On a pair of regular grids the longitude-split backends re-shift arc starts by pscale * lon_lo,
         # and the ring kernels shift them by pscale * wo, which is the p-shift of a regular
         # grid. A ragged grid on either side takes the serial ragged path instead, as the
         # serial layer does, and that has a reference, so only the regular pair needs the
@@ -847,7 +869,7 @@ class DistributedNeighborhoodAttentionS2(NeighborhoodAttentionS2):
         Rows are cut to the local output points, which are contiguous in flat order, and
         the ring tables to the band's rings, rebased so that the band's first point is 0.
         That is all the serial ragged backends need to treat the band as their whole input.
-        Only the ragged backends ask for it; the ring backend cuts the global arcs themselves.
+        Only the ragged backends ask for it; the longitude-split backends cut the global arcs themselves.
         """
         arcs = self._neighborhood_arcs()
         p0, p1 = self.point_lo_out, self.point_lo_out + self.npoints_out_local
