@@ -35,7 +35,7 @@ import unittest
 
 import torch
 import torch.distributed as dist
-from parameterized import parameterized
+from parameterized import param, parameterized
 from testutils import (
     ShardedFieldMixin,
     amp_ulps,
@@ -282,6 +282,27 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
             ["healpix+radial", (8,), "healpix+radial", (8,), 2, 8, 2, None, None, False, torch.float32],  # a product grid, shells folded into the batch
             ["healpix", (8,), "healpix", (8,), 2, 16, 4, 32, 16, True, torch.float32, True],  # QK norm, asymmetric channels, a trainable scale
             ["healpix", (8,), "healpix", (4,), 2, 16, 1, None, None, False, torch.bfloat16],  # AMP
+        ]
+        # The all-gather backend on a pair of regular grids, against the serial layer like the
+        # ring: both directions, QK norm, asymmetric channels, a trainable scale, AMP. It runs the
+        # ring kernels over one gathered chunk, so the kernel coverage above holds for it too.
+        + [
+            param(*row, kv_exchange="all-gather")
+            for row in (
+                ["equiangular", (64, 128), "equiangular", (64, 128), 2, 16, 1, None, None, True, torch.float32],  # self-attention, QK norm
+                ["equiangular", (64, 128), "equiangular", (32, 64), 2, 16, 1, None, None, True, torch.float32],  # downsampling
+                ["equiangular", (64, 128), "equiangular", (64, 128), 2, 16, 4, 20, 12, False, torch.float32],  # asymmetric channels
+                ["legendre-gauss", (64, 128), "legendre-gauss", (32, 64), 2, 16, 1, None, None, False, torch.float32],
+                ["equiangular", (32, 64), "equiangular", (64, 128), 2, 16, 1, None, None, False, torch.float32],  # upsampling
+                ["equiangular", (64, 64), "equiangular", (64, 128), 2, 16, 1, None, None, False, torch.float32],  # lon-only upsampling
+                ["equiangular", (32, 32), "equiangular", (64, 96), 2, 16, 1, None, None, False, torch.float32],  # pscale_out=3
+                ["legendre-gauss", (32, 64), "equiangular", (64, 128), 2, 16, 1, None, None, False, torch.float32],  # mixed upsampling
+                ["equiangular", (64, 128), "equiangular", (64, 128), 2, 16, 2, None, None, False, torch.float32, True],  # trainable scale
+                ["equiangular", (32, 64), "equiangular", (64, 128), 2, 16, 1, None, None, False, torch.float32, True],  # ... upsampling
+                ["equiangular", (64, 128), "equiangular", (32, 64), 2, 16, 1, None, None, False, torch.float16],  # AMP
+                ["equiangular", (64, 128), "equiangular", (64, 128), 2, 16, 2, None, None, False, torch.bfloat16],
+                ["equiangular", (32, 64), "equiangular", (64, 128), 2, 16, 1, None, None, False, torch.bfloat16],
+            )
         ],
         skip_on_empty=True,
     )
@@ -302,6 +323,7 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         optimized_kernel=True,
         theta_cutoff=None,
         verbose=True,
+        kv_exchange="ring",
     ):
         if (*in_shape, *out_shape) in _SLOW_ATTN_SHAPES and not _run_slow_tests:
             self.skipTest("slow test; set TORCH_HARMONICS_RUN_SLOW_TESTS=1 to run")
@@ -345,9 +367,11 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
 
         # build serial and distributed modules with identical weights
         attn_serial = th.NeighborhoodAttentionS2(**attn_args, **scale()).to(self.device, param_dtype)
-        attn_dist = thd.DistributedNeighborhoodAttentionS2(**attn_args, **scale()).to(self.device, param_dtype)
+        attn_dist = thd.DistributedNeighborhoodAttentionS2(**attn_args, **scale(), kv_exchange=kv_exchange).to(self.device, param_dtype)
         if self._refuses_device(attn_dist):
             return
+        if not attn_dist.ragged:
+            self.assertEqual(attn_dist.backend.name, kv_exchange)
 
         with torch.no_grad():
             attn_dist.k_weights.copy_(attn_serial.k_weights)
@@ -600,13 +624,14 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         """
         The layer holds exactly the state of ``backend``, sized to this rank's block.
 
-        The ring backend holds the regular arcs: rows are this rank's output latitudes when
-        gathering, its halo-padded input latitudes when scattering. The ragged ones hold the
+        The longitude-split backends (ring, all-gather) hold the regular arcs: rows are this
+        rank's output latitudes when gathering, its halo-padded input latitudes when scattering. The ragged ones hold the
         serial ragged state of the band: arcs for this rank's output points, over ring tables
         cut to the halo-padded input band and rebased to its first point.
         """
         names = {
             "ring": {"ring_weights", "psi_seg", "psi_seg_off"},
+            "all-gather": {"ring_weights", "psi_seg", "psi_seg_off"},
             "ragged-halo-optimized": {"ring_weights", "psi_seg", "psi_seg_off", "psi_ring_base", "psi_ring_size"},
             "ragged-halo-reference": {"point_weights", "psi_col_idx", "psi_roff_idx"},
         }[backend]
@@ -639,6 +664,8 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
             ["equiangular", (64, 128), "equiangular", (64, 128), "ring"],  # self-attention
             ["equiangular", (64, 128), "equiangular", (32, 64), "ring"],  # downsampling
             ["equiangular", (32, 64), "equiangular", (64, 128), "ring"],  # upsampling
+            ["equiangular", (64, 128), "equiangular", (64, 128), "all-gather"],
+            ["equiangular", (32, 64), "equiangular", (64, 128), "all-gather"],  # upsampling
             ["healpix", (8,), "healpix", (8,), "ragged-halo-optimized"],
             ["healpix", (8,), "healpix", (8,), "ragged-halo-reference", False],
             ["healpix", (8,), "equiangular", (17, 32), "ragged-halo-optimized"],  # a regular side takes the ragged path too
@@ -656,7 +683,10 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         """
         gin, gout = make_grid(grid_in, in_shape), make_grid(grid_out, out_shape)
         self.skip_unless_decomposable(gin, gout)
-        attn = thd.DistributedNeighborhoodAttentionS2(grid_in=gin, grid_out=gout, in_channels=8, num_heads=2, bias=False, optimized_kernel=optimized_kernel)
+        kv_exchange = "all-gather" if backend == "all-gather" else "ring"
+        attn = thd.DistributedNeighborhoodAttentionS2(
+            grid_in=gin, grid_out=gout, in_channels=8, num_heads=2, bias=False, optimized_kernel=optimized_kernel, kv_exchange=kv_exchange
+        )
 
         # a build without the compiled ragged kernels falls back to the reference, as the serial layer does
         if backend == "ragged-halo-optimized" and not attn.optimized_kernel:
@@ -720,14 +750,16 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
 
     @parameterized.expand(
         [
-            # nlat_in, nlon_in, nlat_out, nlon_out
-            [32, 64, 32, 64],
-            [16, 32, 32, 64],
+            # nlat_in, nlon_in, nlat_out, nlon_out, kv_exchange
+            [32, 64, 32, 64, "ring"],
+            [16, 32, 32, 64, "ring"],
+            [32, 64, 32, 64, "all-gather"],
+            [16, 32, 32, 64, "all-gather"],
         ],
         skip_on_empty=True,
     )
-    def test_double_backward_raises(self, nlat_in, nlon_in, nlat_out, nlon_out):
-        """Under create_graph=True the ring backward refuses to run, rather than return gradients that cannot be differentiated."""
+    def test_double_backward_raises(self, nlat_in, nlon_in, nlat_out, nlon_out, kv_exchange):
+        """Under create_graph=True the ring kernels' backward refuses to run, rather than return gradients that cannot be differentiated."""
         set_seed(333)
         B, C = 1, 4
         attn = thd.DistributedNeighborhoodAttentionS2(
@@ -735,6 +767,7 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
             grid_in=th.as_grid("equiangular", nlat=nlat_in, nlon=nlon_in),
             grid_out=th.as_grid("equiangular", nlat=nlat_out, nlon=nlon_out),
             num_heads=1,
+            kv_exchange=kv_exchange,
         ).to(self.device)
         if self._refuses_device(attn):
             return
@@ -745,8 +778,74 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
 
         # first order is unaffected
         torch.autograd.grad(torch.sum(out**2), (q, k), retain_graph=True)
-        with self.assertRaisesRegex(RuntimeError, "does not support double backward"):
+        with self.assertRaisesRegex(RuntimeError, "do not support double backward"):
             torch.autograd.grad(torch.sum(out**2), (q, k), create_graph=True)
+
+    def test_kv_exchange_is_validated(self):
+        """An unknown kv_exchange is refused, and so is "all-gather" on a ragged pair, which exchanges nothing along longitude."""
+        grid = th.as_grid("equiangular", nlat=16, nlon=32)
+        # deliberately misspelled: the likely typo of "all-gather" is refused, not silently accepted
+        with self.assertRaisesRegex(ValueError, "kv_exchange must be"):
+            thd.DistributedNeighborhoodAttentionS2(grid_in=grid, grid_out=grid, in_channels=4, kv_exchange="allgather")
+        # refused before the decomposition is looked at, so on any process grid
+        hp = make_grid("healpix", (8,))
+        with self.assertRaisesRegex(ValueError, "pair of regular grids only"):
+            thd.DistributedNeighborhoodAttentionS2(grid_in=hp, grid_out=hp, in_channels=4, kv_exchange="all-gather")
+        attn = thd.DistributedNeighborhoodAttentionS2(grid_in=grid, grid_out=grid, in_channels=4, kv_exchange="all-gather")
+        self.assertIn("kv_exchange='all-gather'", repr(attn))
+
+    @parameterized.expand(
+        [
+            # grid_in, in_shape, grid_out, out_shape, dtype
+            ["equiangular", (64, 128), "equiangular", (64, 128), torch.float32],
+            ["equiangular", (64, 128), "equiangular", (32, 64), torch.float32],
+            ["equiangular", (32, 64), "equiangular", (64, 128), torch.float32],
+            ["equiangular", (64, 128), "equiangular", (64, 128), torch.bfloat16],
+        ],
+        skip_on_empty=True,
+    )
+    def test_all_gather_matches_ring(self, grid_in, in_shape, grid_out, out_shape, dtype, verbose=False):
+        """
+        The two longitude-split backends compute the same attention: outputs, input gradients
+        and parameter gradients agree up to the order of summation, the ring's chunk by chunk
+        and the all-gather's over one chunk. Directly against each other, on the same weights
+        and inputs, rather than each against the serial layer.
+        """
+        set_seed(333)
+        gin, gout = make_grid(grid_in, in_shape), make_grid(grid_out, out_shape)
+        self.skip_unless_decomposable(gin, gout)
+        args = dict(grid_in=gin, grid_out=gout, in_channels=16, num_heads=2, use_qknorm=True)
+        ring = thd.DistributedNeighborhoodAttentionS2(**args, kv_exchange="ring").to(self.device)
+        gathered = thd.DistributedNeighborhoodAttentionS2(**args, kv_exchange="all-gather").to(self.device)
+        if self._refuses_device(ring) or self._refuses_device(gathered):
+            return
+        gathered.load_state_dict(ring.state_dict())
+
+        q = self.split_field(torch.randn(2, 16, *gout.shape, device=self.device), ring.shard_out)
+        k = self.split_field(torch.randn(2, 16, *gin.shape, device=self.device), ring.shard_in)
+        v = self.split_field(torch.randn(2, 16, *gin.shape, device=self.device), ring.shard_in)
+        ograd = torch.randn(2, ring.out_channels, *q.shape[2:], device=self.device)
+
+        def run(layer):
+            inputs = [t.clone().requires_grad_() for t in (q, k, v)]
+            with maybe_autocast(self.device.type, dtype):
+                out = layer(*inputs)
+            out.backward(ograd)
+            grads = {n: self._allreduce_param_grad(p.grad) for n, p in layer.named_parameters()}
+            return out, [t.grad for t in inputs], grads
+
+        out_ring, igrads_ring, pgrads_ring = run(ring)
+        out_gathered, igrads_gathered, pgrads_gathered = run(gathered)
+
+        verbose = verbose and self.world_rank == 0
+        ulps = _ulps(dtype)
+        ok = compare_tensors("output", out_gathered, out_ring, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, verbose=verbose)
+        for name, grad, ref in zip("qkv", igrads_gathered, igrads_ring):
+            ok &= compare_tensors(f"input grad {name}", grad, ref, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, verbose=verbose)
+        n_reduce = 2 * max(gin.npoints, gout.npoints)
+        for name, grad in pgrads_gathered.items():
+            ok &= compare_tensors(f"parameter grad {name}", grad, pgrads_ring[name], atol=0.0, rtol=0.0, ulps=param_grad_ulps(n_reduce, dtype), eps_dtype=dtype, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "the all-gather backend does not match the ring backend")
 
     # -----------------------------------------------------------------------
     # HEALPix-only behaviour: the halo plan and the decompositions it refuses. The

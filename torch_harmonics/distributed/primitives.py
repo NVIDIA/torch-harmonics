@@ -1004,27 +1004,27 @@ class _ReduceFromScatterToAzimuthRegion(torch.autograd.Function):
 
     @staticmethod
     @_custom_fwd(device_type="cuda")
-    def forward(input_, dim_):
+    def forward(input_, dim_, shapes_=None):
         if is_distributed_azimuth():
-            return _reduce_scatter(input_, dim_, group=azimuth_group())
+            return _reduce_scatter(input_, dim_, group=azimuth_group(), shapes=shapes_)
         else:
             return input_
 
     @staticmethod
     @_custom_setup_context(device_type="cuda")
     def setup_context(ctx, inputs, output):
-        input_, dim_ = inputs
+        input_, dim_, shapes_ = inputs
         ctx.dim = dim_
         if is_distributed_azimuth():
-            ctx.split_shapes = compute_split_shapes(input_.shape[dim_], azimuth_group_size())
+            ctx.split_shapes = compute_split_shapes(input_.shape[dim_], azimuth_group_size()) if shapes_ is None else list(shapes_)
 
     @staticmethod
     @torch.amp.custom_bwd(device_type="cuda")
     def backward(ctx, grad_output):
         if is_distributed_azimuth():
-            return _GatherFromCopyToAzimuthRegion.apply(grad_output, ctx.dim, ctx.split_shapes), None
+            return _GatherFromCopyToAzimuthRegion.apply(grad_output, ctx.dim, ctx.split_shapes), None, None
         else:
-            return grad_output, None
+            return grad_output, None, None
 
 
 class _GatherFromCopyToPolarRegion(torch.autograd.Function):
@@ -1071,14 +1071,16 @@ class _GatherFromCopyToAzimuthRegion(torch.autograd.Function):
     @staticmethod
     @_custom_setup_context(device_type="cuda")
     def setup_context(ctx, inputs, output):
-        _, dim_, _ = inputs
+        _, dim_, shapes_ = inputs
         ctx.dim = dim_
+        ctx.shapes = list(shapes_)
 
     @staticmethod
     @torch.amp.custom_bwd(device_type="cuda")
     def backward(ctx, grad_output):
         if is_distributed_azimuth():
-            return _ReduceFromScatterToAzimuthRegion.apply(grad_output, ctx.dim), None, None
+            # the adjoint scatters back the chunks the forward gathered, whatever their sizes
+            return _ReduceFromScatterToAzimuthRegion.apply(grad_output, ctx.dim, ctx.shapes), None, None
         else:
             return grad_output, None, None
 
@@ -1337,7 +1339,7 @@ def reduce_from_scatter_to_polar_region(input_, dim_, shapes_=None):
 
 
 @torch.compiler.disable()
-def reduce_from_scatter_to_azimuth_region(input_, dim_):
+def reduce_from_scatter_to_azimuth_region(input_, dim_, shapes_=None):
     """Fused reduce-scatter across azimuth ranks along ``dim_``.
 
     Azimuth counterpart of :func:`reduce_from_scatter_to_polar_region`.
@@ -1348,13 +1350,16 @@ def reduce_from_scatter_to_azimuth_region(input_, dim_):
         Tensor with partial contributions from the local rank.
     dim_ : int
         Dimension along which to scatter after reducing.
+    shapes_ : list[int], optional
+        Per-rank sizes along ``dim_``, by default the natural split of
+        :func:`compute_split_shapes`.
 
     Returns
     -------
     torch.Tensor
         Reduced and scattered tensor (local chunk only).
     """
-    return _ReduceFromScatterToAzimuthRegion.apply(input_, dim_)
+    return _ReduceFromScatterToAzimuthRegion.apply(input_, dim_, shapes_)
 
 
 @torch.compiler.disable()
@@ -1380,6 +1385,32 @@ def gather_from_copy_to_polar_region(input_, dim_, shapes_):
         Fully gathered tensor.
     """
     return _GatherFromCopyToPolarRegion.apply(input_, dim_, shapes_)
+
+
+@torch.compiler.disable()
+def gather_from_copy_to_azimuth_region(input_, dim_, shapes_):
+    """All-gather along ``dim_`` across azimuth ranks; reduce-scatter in the backward pass.
+
+    Azimuth counterpart of :func:`gather_from_copy_to_polar_region`. Every rank ends up with
+    the whole tensor and computes its own, different use of it, so the gradient of every
+    chunk is the sum over the ranks: a reduce-scatter, not the split that would undo a plain
+    gather.
+
+    Parameters
+    ----------
+    input_ : torch.Tensor
+        Local partition of the tensor.
+    dim_ : int
+        Dimension along which to gather.
+    shapes_ : list[int]
+        Per-rank sizes along ``dim_``.
+
+    Returns
+    -------
+    torch.Tensor
+        Fully gathered tensor.
+    """
+    return _GatherFromCopyToAzimuthRegion.apply(input_, dim_, shapes_)
 
 
 # ---------------------------------------------------------------------------

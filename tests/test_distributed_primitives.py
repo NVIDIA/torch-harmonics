@@ -61,6 +61,7 @@ from torch_harmonics.distributed import (
     copy_to_spatial_region,
     distributed_transpose_azimuth,
     distributed_transpose_polar,
+    gather_from_copy_to_azimuth_region,
     gather_from_copy_to_polar_region,
     gather_from_polar_region,
     polar_halo_exchange,
@@ -1400,6 +1401,31 @@ class TestDoubleBackward(unittest.TestCase):
             return reduce_from_polar_region(c[self.hrank] * torch.sum(torch.tanh(_mix_lat(m, gather_from_copy_to_polar_region(x @ p, -2, shapes)))))
 
         self._check("gather_from_copy_to_polar_region", x, self._shard_lat, loss_serial, loss_dist, reduce_from_polar_region, dtype, thd.polar_group_size(), verbose)
+
+    @parameterized.expand([case + [split] for case in _DOUBLE_BACKWARD_CASES for split in ("natural", "skewed")], skip_on_empty=True)
+    def test_gather_from_copy_to_azimuth_region(self, B, C, H, W, dtype, split, verbose=False):
+        """
+        Longitude-sharded input, gathered, and a differently weighted partial loss on every
+        azimuth rank. "skewed" gathers chunks of other sizes than the natural split, which
+        the backward's reduce-scatter has to return as they came.
+        """
+        set_seed(333)
+        size, rank = thd.azimuth_group_size(), self.wrank
+        shapes = compute_split_shapes(W, size) if split == "natural" else [1] * (size - 1) + [W - (size - 1)]
+        start = sum(shapes[:rank])
+        x = self._randn(B, C, H, W, case_dtype=dtype)
+        p = self._randn(W, W, case_dtype=dtype) / W**0.5
+        m = self._randn(H, H, case_dtype=dtype) / H**0.5
+        c = torch.rand(size, device=self.device, dtype=x.dtype) + 0.5
+
+        def loss_serial(x):
+            return c.sum() * torch.sum(torch.tanh(_mix_lat(m, x) @ p))
+
+        def loss_dist(x):
+            return reduce_from_azimuth_region(c[rank] * torch.sum(torch.tanh(gather_from_copy_to_azimuth_region(_mix_lat(m, x), -1, shapes) @ p)))
+
+        local = lambda t: t[..., start : start + shapes[rank]]
+        self._check(f"gather_from_copy_to_azimuth_region ({split})", x, local, loss_serial, loss_dist, reduce_from_azimuth_region, dtype, size, verbose)
 
     @parameterized.expand(_DOUBLE_BACKWARD_CASES, skip_on_empty=True)
     def test_reduce_from_scatter_to_polar_region(self, B, C, H, W, dtype, verbose=False):

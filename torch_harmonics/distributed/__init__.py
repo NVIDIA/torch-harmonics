@@ -47,6 +47,7 @@ from .primitives import (
     distributed_transpose_azimuth,
     distributed_transpose_polar,
     flatten_and_pad_leading_dims,
+    gather_from_copy_to_azimuth_region,
     gather_from_copy_to_polar_region,
     gather_from_polar_region,
     get_group_neighbors,
