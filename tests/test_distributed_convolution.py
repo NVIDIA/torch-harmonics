@@ -468,13 +468,12 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
         # cancel to ~0 carry the same error as their neighbours. The atol is
         # therefore floored at ULPs of max|ref|, see param_grad_ulps.
         pg_ulps = param_grad_ulps(B * max(grid_in.npoints, grid_out.npoints), dtype)
+        thd.reduce_parameter_gradients(conv_dist)
         if conv_dist.weight.grad is not None:
-            wgrad = self._allreduce_param_grad(conv_dist.weight.grad)
-            ok = compare_tensors("weight grad", wgrad, conv_local.weight.grad, atol=0.0, rtol=0.0, verbose=verbose, ulps=pg_ulps, eps_dtype=dtype)
+            ok = compare_tensors("weight grad", conv_dist.weight.grad, conv_local.weight.grad, atol=0.0, rtol=0.0, verbose=verbose, ulps=pg_ulps, eps_dtype=dtype)
             self.assertTrue(reduce_success(ok, self.device), "weight grad")
         if getattr(conv_dist, "bias", None) is not None and conv_dist.bias.grad is not None:
-            bgrad = self._allreduce_param_grad(conv_dist.bias.grad)
-            ok = compare_tensors("bias grad", bgrad, conv_local.bias.grad, atol=0.0, rtol=0.0, verbose=verbose, ulps=pg_ulps, eps_dtype=dtype)
+            ok = compare_tensors("bias grad", conv_dist.bias.grad, conv_local.bias.grad, atol=0.0, rtol=0.0, verbose=verbose, ulps=pg_ulps, eps_dtype=dtype)
             self.assertTrue(reduce_success(ok, self.device), "bias grad")
 
     def _run_kpacked_fallback(self, fused: bool, dtype: torch.dtype):
@@ -651,8 +650,8 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
 
         # the weight gradient does not go through the scatter
         pg_ulps = param_grad_ulps(B * max(grid_in.npoints, grid_out.npoints), dtype)
-        wgrad = self._allreduce_param_grad(conv_dist.weight.grad)
-        ok = compare_tensors("weight grad", wgrad, conv_local.weight.grad, atol=0.0, rtol=0.0, ulps=pg_ulps, eps_dtype=dtype, verbose=verbose)
+        thd.reduce_parameter_gradients(conv_dist)
+        ok = compare_tensors("weight grad", conv_dist.weight.grad, conv_local.weight.grad, atol=0.0, rtol=0.0, ulps=pg_ulps, eps_dtype=dtype, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "weight grad")
 
     @parameterized.expand(
@@ -752,8 +751,8 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
         self.assertTrue(reduce_success(ok, self.device), "gradients")
 
         pg_ulps = param_grad_ulps(B * max(grid_in.npoints, grid_out.npoints), dtype)
-        wgrad = self._allreduce_param_grad(conv_dist.weight.grad)
-        ok = compare_tensors("weight grad", wgrad, conv_local.weight.grad, atol=0.0, rtol=0.0, ulps=pg_ulps, eps_dtype=dtype, verbose=verbose)
+        thd.reduce_parameter_gradients(conv_dist)
+        ok = compare_tensors("weight grad", conv_dist.weight.grad, conv_local.weight.grad, atol=0.0, rtol=0.0, ulps=pg_ulps, eps_dtype=dtype, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "weight grad")
 
     @parameterized.expand(

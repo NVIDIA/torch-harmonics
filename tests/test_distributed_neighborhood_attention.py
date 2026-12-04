@@ -454,7 +454,7 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
 
         # ---- compare parameter gradients ----
         # summed over the spatial ranks first, which is the caller's job (see
-        # _allreduce_param_grad). A parameter gradient sums over every point, so the two
+        # reduce_parameter_gradients). A parameter gradient sums over every point, so the two
         # sides add the same terms in different orders: atol scales with the gradient's
         # range, see param_grad_ulps.
         pg_ulps = param_grad_ulps(B * max(math.prod(gin.shape), math.prod(gout.shape)), dtype)
@@ -462,9 +462,9 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         named_dist = dict(attn_dist.named_parameters())
         self.assertEqual(sorted(named_serial), sorted(named_dist), "the two layers have different parameters")
         self.assertEqual("scale" in named_dist, trainable_scale)
+        thd.reduce_parameter_gradients(attn_dist)
         for name, p_serial in named_serial.items():
-            pgrad = self._allreduce_param_grad(named_dist[name].grad)
-            ok = compare_tensors(f"parameter gradient {name}", pgrad, p_serial.grad, atol=0.0, rtol=0.0, verbose=verbose, ulps=pg_ulps, eps_dtype=dtype)
+            ok = compare_tensors(f"parameter gradient {name}", named_dist[name].grad, p_serial.grad, atol=0.0, rtol=0.0, verbose=verbose, ulps=pg_ulps, eps_dtype=dtype)
             self.assertTrue(reduce_success(ok, self.device), f"parameter gradient {name}")
 
     @parameterized.expand(
@@ -831,7 +831,8 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
             with maybe_autocast(self.device.type, dtype):
                 out = layer(*inputs)
             out.backward(ograd)
-            grads = {n: self._allreduce_param_grad(p.grad) for n, p in layer.named_parameters()}
+            thd.reduce_parameter_gradients(layer)
+            grads = {n: p.grad for n, p in layer.named_parameters()}
             return out, [t.grad for t in inputs], grads
 
         out_ring, igrads_ring, pgrads_ring = run(ring)

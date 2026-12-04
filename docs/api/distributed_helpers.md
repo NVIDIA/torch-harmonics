@@ -44,6 +44,24 @@ walkthrough.
    spatial_rank_grid
 ```
 
+## Parameters
+
+Parameters that several spatial ranks share have to start alike on them, which
+`broadcast_parameters` ensures once after the model is built. Each rank's backward
+pass leaves only its own points' contribution in a parameter's gradient, which
+`reduce_parameter_gradients` completes before every optimizer step.
+
+```{eval-rst}
+.. currentmodule:: torch_harmonics.distributed
+
+.. autosummary::
+   :toctree: generated
+   :nosignatures:
+
+   broadcast_parameters
+   reduce_parameter_gradients
+```
+
 ## Data partitioning
 
 ```{eval-rst}

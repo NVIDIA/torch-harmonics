@@ -84,10 +84,10 @@ class DistributedSpectralConvS2(nn.Module):
 
     .. note::
         For ``"complex-degree"`` and ``"driscoll-healy"``, each azimuth rank
-        computes a partial weight gradient over its local orders. The user must
-        **all-reduce (sum) the weight gradients across azimuth ranks**, for
-        example using a communication hook. In diagonal mode each rank owns
-        distinct weights for its local orders.
+        computes a partial weight gradient over its local orders, which has to be
+        summed across the azimuth ranks; in diagonal mode each rank owns distinct
+        weights for its local orders. :func:`reduce_parameter_gradients` does
+        this, with the gradients of the rest of the model.
 
     .. seealso::
         :class:`torch_harmonics.SpectralConvS2`
@@ -217,6 +217,12 @@ class DistributedSpectralConvS2(nn.Module):
         self.weight = nn.Parameter(weight)
         if self.operator_type == "driscoll-healy":
             self.register_load_state_dict_pre_hook(_reject_complex_spectral_weights)
+
+        # the gradient groups of the parameters, see reduce_parameter_gradients: the weights
+        # are split along l across the polar ranks, and the azimuth ranks each contribute the
+        # part of a weight's gradient from their orders, except in diagonal mode, where the
+        # weights, like the spectral bias, are split along m too
+        self._gradient_reduction = {"weight": None if self.operator_type == "diagonal" else "azimuth", "spectral_bias": None}
 
         if bias:
             self.spectral_bias = nn.Parameter(torch.zeros(1, self.in_channels, self.lmax_local, self.mmax_local, dtype=torch.complex64))
