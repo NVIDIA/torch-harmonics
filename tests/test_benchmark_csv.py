@@ -42,6 +42,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "benchmarks"))
 
@@ -104,6 +105,28 @@ class TestSaveCsv(unittest.TestCase):
             f.write("sht,H100,cuda:0,torch.float32,9.0,,\n")
         with self.assertRaisesRegex(ValueError, "more than one row for sht"):
             run._check_outputs(None, self.path, overwrite=False, update=True)
+
+    def test_update_refuses_rows_with_extra_or_missing_cells(self):
+        """Such rows could not be written back: refused before the run, naming the line, not after it."""
+        for line, expected in (("sht,H100,cuda:0,torch.float32,9.0,,,\n", "line 5, has more cells"), ("disco,GB200,cuda:0\n", "line 5, has fewer cells")):
+            with open(self.path, newline="") as f:
+                header_and_rows = f.read()
+            with open(self.path, "a", newline="") as f:
+                f.write(line)
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, expected):
+                run._check_outputs(None, self.path, overwrite=False, update=True)
+            with open(self.path, "w", newline="") as f:
+                f.write(header_and_rows)
+
+    def test_a_failed_write_leaves_no_temporary_file(self):
+        """The temporary file is this run's own and is removed when the write fails."""
+        with open(self.path) as f:
+            before = f.read()
+        with mock.patch.object(run.csv.DictWriter, "writerows", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            run.save_csv([_result("sht", "H100", 2.0)], self.path, update=True)
+        self.assertEqual(sorted(os.listdir(self.directory)), ["results.csv"])
+        with open(self.path) as f:
+            self.assertEqual(f.read(), before)
 
     def test_conflicting_flags(self):
         with self.assertRaisesRegex(ValueError, "exclude each other"):

@@ -39,6 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import argparse
 import csv
 import json
+import tempfile
 from typing import Optional
 
 import attention  # noqa: F401
@@ -309,7 +310,11 @@ def _read_csv_for_update(path: str) -> list[dict]:
             "replace it with this run's results alone."
         )
     seen = set()
-    for row in rows:
+    for line, row in enumerate(rows, start=2):
+        # csv.DictReader keeps extra cells under the key None and fills missing ones with None;
+        # neither can be written back, so refuse them now rather than after the run
+        if None in row or None in row.values():
+            raise ValueError(f"{path}, line {line}, has {'more' if None in row else 'fewer'} cells than its {len(columns)} columns, so it cannot be updated")
         key = (row["name"], row["architecture"])
         if key in seen:
             raise ValueError(f"{path} has more than one row for {row['name']} on {row['architecture']!r}, so it is unclear which to update")
@@ -348,7 +353,8 @@ def save_csv(results: list[BenchmarkResult], path: str, update: bool = False) ->
     A new file, or with ``update`` the existing one updated: the row of every benchmark this run
     measured on this architecture is replaced in place, new ones are appended, and every other
     row, e.g. another architecture's, is kept. The file is replaced atomically, so an interrupted
-    write leaves the old one intact.
+    write leaves the old one intact. Concurrent updates of one file are not merged: the last
+    run to finish replaces the file.
     """
     if not results:
         return
@@ -365,12 +371,18 @@ def save_csv(results: list[BenchmarkResult], path: str, update: bool = False) ->
             index[key] = len(rows)
             rows.append(row)
             added += 1
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
-        w.writeheader()
-        w.writerows(rows)
-    os.replace(tmp, path)
+    # a temporary file of this run's own beside the destination, so that concurrent runs do not
+    # write into each other's, removed if the write fails
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=f".{os.path.basename(path)}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+            w.writeheader()
+            w.writerows(rows)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
     if update:
         print(f"results saved to {path}: {updated} rows updated, {added} added, {len(rows) - updated - added} kept")
     else:

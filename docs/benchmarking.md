@@ -94,3 +94,4 @@ row, such as another architecture's, is kept, so a filtered run (`--name`,
 `--tags`) updates only its own rows. It refuses a file that does not exist, whose
 columns differ from the ones this version writes, or that holds two rows for one
 benchmark on one architecture. Every refusal happens before anything runs.
+Concurrent runs updating one file do not merge: the last to finish replaces it.
