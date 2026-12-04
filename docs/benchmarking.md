@@ -17,14 +17,15 @@ iterations, 20 timed iterations) and prints a summary table.
 
 ### Useful options
 
-| Flag                       | Description                                                                  |
-| -------------------------- | ---------------------------------------------------------------------------- |
-| `--name <substring>`       | Run only benchmarks whose name contains the substring (e.g. `--name disco`). |
-| `--tags <tag> [<tag> ...]` | Filter by tags (e.g. `--tags sht`, `--tags attention`).                      |
-| `--device <spec>`          | Restrict to a device (`cuda`, `cpu`).                                        |
-| `--warmup <N>`             | Number of untimed warm-up iterations (default 3).                            |
-| `--iters <N>`              | Number of timed iterations (default 20).                                     |
-| `--check-outputs`          | Also run a float64/CPU reference and report the $L_\infty$ error.            |
+| Flag                       | Description                                                                                                                       |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `--name <substring>`       | Run only benchmarks whose name contains the substring (e.g. `--name disco`).                                                      |
+| `--tags <tag> [<tag> ...]` | Filter by tags (e.g. `--tags sht`, `--tags attention`).                                                                           |
+| `--device <spec>`          | Restrict to a device (`cuda`, `cpu`).                                                                                             |
+| `--warmup <N>`             | Number of untimed warm-up iterations (default 3).                                                                                 |
+| `--iters <N>`              | Number of timed iterations (default 20).                                                                                          |
+| `--check-outputs`          | Also run a float64/CPU reference and report the $L_\infty$ error.                                                                 |
+| `--compile`                | Wrap each entry's forward in `torch.compile(dynamic=False)`; compilation is untimed, and the results are named `<name>_compiled`. |
 
 ### Example: run only DISCO benchmarks on GPU
 

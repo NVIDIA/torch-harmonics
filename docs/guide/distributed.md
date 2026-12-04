@@ -1,9 +1,10 @@
 # Distributed spherical transforms
 
-This tutorial explains how to set up and use the distributed (multi-GPU)
-modules in `torch_harmonics.distributed`. All distributed operators partition
+This guide explains how to set up and use the distributed modules in
+`torch_harmonics.distributed`. All distributed operators partition
 the sphere across a **2-D process grid** with a *polar* axis (latitudes) and an
-*azimuthal* axis (longitudes). Each GPU owns a contiguous tile of the sphere
+*azimuthal* axis (longitudes). Each rank, a GPU with NCCL or a CPU process with
+gloo, owns a contiguous tile of the sphere
 and the modules handle the necessary communication (all-to-all transposes, halo
 exchanges, reductions) internally.
 
@@ -41,10 +42,14 @@ After initialising PyTorch distributed as usual, build the two groups and pass
 them to {func}`~torch_harmonics.distributed.init`:
 
 ```python
+import os
+
 import torch
 import torch.distributed as dist
 import torch_harmonics.distributed as thd
 
+# with NCCL, bind this rank to its GPU first: init communicates on it
+torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
 dist.init_process_group(backend="nccl")
 world_rank = dist.get_rank()
 world_size = dist.get_world_size()
@@ -56,7 +61,7 @@ assert num_polar * num_azimuth == world_size
 
 # --- build orthogonal groups ---
 # Ranks in the same row share a polar index → they form an azimuth group.
-azimuth_groups, azimuth_group = None, None
+azimuth_group = None
 for p in range(num_polar):
     ranks = list(range(p * num_azimuth, (p + 1) * num_azimuth))
     grp = dist.new_group(ranks=ranks)
@@ -64,7 +69,7 @@ for p in range(num_polar):
         azimuth_group = grp
 
 # Ranks in the same column share an azimuth index → they form a polar group.
-polar_groups, polar_group = None, None
+polar_group = None
 for a in range(num_azimuth):
     ranks = list(range(a, world_size, num_azimuth))
     grp = dist.new_group(ranks=ranks)
@@ -283,8 +288,10 @@ the neighbouring ranks raises a `ValueError` that names `"reduce-scatter"`.
 
 Once the communicator grid is set up and each rank holds its local tile, the
 distributed modules are drop-in replacements for their serial counterparts.
-Note that the input must have at least three dimensions `(N, nlat_local, nlon_local)` where `N = B * C` is the product of all leading (batch and
-channel) dimensions:
+Note that the input must have at least one leading dimension in front of the
+spatial ones, `(N, nlat_local, nlon_local)` on a regular grid and `(N, npix_local)`
+on HEALPix, where `N = B * C` is the product of all leading (batch and channel)
+dimensions:
 
 ```python
 import torch_harmonics as th
@@ -481,15 +488,17 @@ Putting it all together as a script that can be launched with
 ```python
 """Distributed forward + inverse SHT on 8 GPUs (2 polar × 4 azimuth)."""
 
+import os
+
 import torch
 import torch.distributed as dist
 import torch_harmonics as th
 import torch_harmonics.distributed as thd
 
 def main():
+    # bind this rank to its GPU before NCCL communicates on it
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group(backend="nccl")
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
 
     world_rank = dist.get_rank()
     world_size = dist.get_world_size()
@@ -517,20 +526,17 @@ def main():
     # --- 2. Prepare local data ---
     nlat, nlon = 512, 1024
     grid = th.as_grid("equiangular", nlat=nlat, nlon=nlon)
-    shard = grid.shard(
-        polar=(thd.polar_group_rank(), num_polar),
-        azimuth=(thd.azimuth_group_rank(), num_azimuth),
-    )
-    nlat_local, nlon_local = shard.shape
-
-    batch, channels = 4, 16
-    x_local = torch.randn(batch, channels, nlat_local, nlon_local, device="cuda")
-
-    # --- 3. Distributed SHT round-trip ---
-    sht  = thd.DistributedRealSHT(grid).cuda()
+    sht = thd.DistributedRealSHT(grid).cuda()
     isht = thd.DistributedInverseRealSHT(grid).cuda()
 
-    coeffs  = sht(x_local)    # (4, 16, lmax_local, mmax_local)
+    # a band-limited field, which the default truncation represents exactly:
+    # synthesized from random coefficients, this rank's block of them
+    batch, channels = 4, 16
+    coeffs = torch.randn(batch, channels, isht.lmax_local, isht.mmax_local, dtype=torch.complex64, device="cuda")
+    x_local = isht(coeffs)    # (4, 16, nlat_local, nlon_local)
+
+    # --- 3. Distributed SHT round-trip ---
+    coeffs = sht(x_local)     # (4, 16, lmax_local, mmax_local)
     x_recon = isht(coeffs)    # (4, 16, nlat_local, nlon_local)
 
     # --- 4. Check reconstruction error ---
@@ -543,6 +549,5 @@ def main():
     dist.destroy_process_group()
 
 if __name__ == "__main__":
-    import os
     main()
 ```
