@@ -83,14 +83,14 @@ several architectures, one row per benchmark and architecture. To update it afte
 a verified improvement, run on the GPU whose numbers changed:
 
 ```bash
-python benchmarks/run.py --save-csv benchmarks/reference_results.csv
+python benchmarks/run.py --save-csv benchmarks/reference_results.csv --update
 ```
 
-`--save-csv` updates an existing file: the rows of the benchmarks this run
-measured, on this architecture, are replaced in place, new benchmarks are
-appended, and every other row, such as another architecture's, is kept. A
-filtered run (`--name`, `--tags`) therefore updates only its own rows. Pass
-`--overwrite-csv` to replace the file with this run's results alone. A file whose
+`--save-csv` and `--save-json` write new files and refuse a path that exists.
+`--overwrite` replaces an existing file with this run's results alone. `--update`
+updates an existing CSV: the rows of the benchmarks this run measured, on this
+architecture, are replaced in place, new benchmarks are appended, and every other
+row, such as another architecture's, is kept, so a filtered run (`--name`,
+`--tags`) updates only its own rows. It refuses a file that does not exist, whose
 columns differ from the ones this version writes, or that holds two rows for one
-benchmark on one architecture, cannot be updated: the script refuses it before
-running anything.
+benchmark on one architecture. Every refusal happens before anything runs.
