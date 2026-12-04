@@ -39,6 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import argparse
 import csv
 import json
+import stat
 import tempfile
 from typing import Optional
 
@@ -346,6 +347,13 @@ def _check_outputs(save_json: Optional[str], save_csv: Optional[str], overwrite:
             raise ValueError(f"{path} exists; pass --overwrite to replace it" + (", or --update to update its rows" if path == save_csv else ""))
 
 
+def _umask() -> int:
+    """The process umask, which can only be read by setting it."""
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
+
+
 def save_csv(results: list[BenchmarkResult], path: str, update: bool = False) -> None:
     """
     Write ``results`` to the CSV at ``path``.
@@ -375,6 +383,10 @@ def save_csv(results: list[BenchmarkResult], path: str, update: bool = False) ->
     # write into each other's, removed if the write fails
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=f".{os.path.basename(path)}.", suffix=".tmp")
     try:
+        # mkstemp makes the file owner-only, and os.replace installs its mode: keep the mode of
+        # the file it replaces, or give a new one the mode open() would, so that a shared file
+        # stays readable for others
+        os.chmod(tmp, stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else 0o666 & ~_umask())
         with os.fdopen(fd, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
             w.writeheader()

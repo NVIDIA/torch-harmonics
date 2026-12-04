@@ -39,6 +39,7 @@ the file cannot be written as asked.
 
 import csv
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -127,6 +128,16 @@ class TestSaveCsv(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.directory)), ["results.csv"])
         with open(self.path) as f:
             self.assertEqual(f.read(), before)
+
+    @unittest.skipIf(os.name != "posix", "POSIX permissions")
+    def test_permissions_are_kept(self):
+        """An update keeps the mode of a shared file; a new file gets the mode open() would give it, not mkstemp's owner-only one."""
+        os.chmod(self.path, 0o664)
+        run.save_csv([_result("sht", "H100", 2.0)], self.path, update=True)
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o664)
+        new = os.path.join(self.directory, "new.csv")
+        run.save_csv([_result("sht", "H100", 2.0)], new)
+        self.assertEqual(stat.S_IMODE(os.stat(new).st_mode), 0o666 & ~run._umask())
 
     def test_conflicting_flags(self):
         with self.assertRaisesRegex(ValueError, "exclude each other"):
