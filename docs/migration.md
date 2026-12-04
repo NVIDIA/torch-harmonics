@@ -134,10 +134,13 @@ on such a grid a 0.9 checkpoint no longer loads; pass the old bounds, here
 `lmax=33, mmax=33`, to keep them.
 
 **SHT analysis with explicit bounds above the native ones.** On equiangular and Fejér-1
-grids, an `lmax` above `grid.max_exact_degree` now uses folded projection weights, where
-0.9 applied the same direct quadrature as below it. The coefficients have the same shape
-and are more accurate, but they differ: an equiangular 73x144 grid with `lmax = mmax = 72`,
-for example, is folded, its native bound being 37.
+grids, an `lmax` above `grid.max_exact_degree` now uses folded projection weights when
+`lmax <= grid.max_recoverable_degree` and `mmax <= grid.max_azimuthal_order`; otherwise the
+transform keeps direct quadrature, as 0.9 did. Where folded analysis applies, 0.9 used
+direct quadrature: the coefficients keep the same shape and are more accurate, but they
+differ. For example, an equiangular 73x144 grid with `lmax = mmax = 72` is folded, its
+native bound being 37, while a 129x64 grid with `lmax = 70, mmax = 33` is not, since
+`mmax` includes the Nyquist order.
 
 **`GaussianRandomFieldS2`.** Its samples are isotropic: in 0.9 the orders `m > 0` carried
 twice the power of `m = 0`, so the variance depended on the latitude. And `sigma` is the
