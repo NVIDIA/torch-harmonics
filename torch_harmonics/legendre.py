@@ -52,6 +52,18 @@ def _mask_spectral_block(table: torch.Tensor, truncation: SpectralGrid, mmin: in
     return table
 
 
+#: the normalizations of the associated Legendre functions and the SHTs: orthonormal, Schmidt
+#: semi-normalized, and 4π-normalized, by its descriptive name "four-pi" or by "unnorm"
+NORMS = ("ortho", "schmidt", "four-pi", "unnorm")
+
+
+def _validate_norm(norm: str) -> str:
+    """``norm`` if it is one of :data:`NORMS`; a ``ValueError`` naming them otherwise."""
+    if norm not in NORMS:
+        raise ValueError(f"norm must be one of {', '.join(repr(n) for n in NORMS)}, got {norm!r}")
+    return norm
+
+
 @torch.no_grad()
 def legpoly(
     mmax: int,
@@ -133,6 +145,7 @@ def legpoly(
     if nm == 0 or nl == 0:
         return out
 
+    _validate_norm(norm)
     norm_factor = 1.0 if norm == "ortho" else math.sqrt(4 * math.pi)
     norm_factor = 1.0 / norm_factor if inverse else norm_factor
 
@@ -316,6 +329,7 @@ def dlegpoly(
 
     # halo of one order below and above; the degree halo is the extra column at lmax
     pmin = max(0, mmin - 1)
+    _validate_norm(norm)
     pct = legpoly(mmax + 1, lmax + 1, torch.cos(t), norm=norm, inverse=inverse, csphase=False, mmin=pmin, lmin=lmin)
 
     nm = mmax - mmin

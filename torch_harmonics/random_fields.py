@@ -114,7 +114,7 @@ class GaussianRandomFieldS2(torch.nn.Module):
             sigma = tau ** (0.5 * (2 * alpha - 2.0))
 
         # Inverse SHT
-        self.isht = InverseRealSHT(self.grid, norm="backward").to(dtype=dtype)
+        self.isht = InverseRealSHT(self.grid, norm="unnorm").to(dtype=dtype)
 
         lmax = self.isht.lmax
         mmax = self.isht.mmax

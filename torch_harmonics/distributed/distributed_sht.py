@@ -39,12 +39,14 @@ from torch_harmonics._field_contract import check_coeffs, check_field
 from torch_harmonics.cache import SharedBufferMixin
 from torch_harmonics.fft import RingFFT, irfft, rfft
 from torch_harmonics.grid import GridS2, RegularGridS2, SpectralGrid, _rejects_legacy_signature
+from torch_harmonics.legendre import _validate_norm
 from torch_harmonics.radial import split_radial
 from torch_harmonics.sht import (
     BLOCK_SIZE_FROM_ENVIRONMENT,
     _analysis_contraction,
     _analysis_weights,
     _blocks,
+    _complex_dtype_parts,
     _components,
     _dense_table,
     _extended_folded_analysis,
@@ -354,7 +356,7 @@ class DistributedRealSHT(SharedBufferMixin, nn.Module):
         grid, self.radial = split_radial(grid)
         _setup_grid(self, grid)
         _setup_polar_exchange(self, polar_exchange)
-        self.norm = norm
+        self.norm = _validate_norm(norm)
         self.csphase = csphase
         self.iter = _validate_iter(iter)
 
@@ -438,6 +440,7 @@ class DistributedRealSHT(SharedBufferMixin, nn.Module):
         return coeffs
 
     def _analyze(self, x: torch.Tensor) -> torch.Tensor:
+        dtype = x.dtype
 
         # the azimuth transposes below redistribute the leading (channel/batch) axis, so it
         # must be at least as large as the azimuth group. Flatten all leading dims into that
@@ -471,7 +474,12 @@ class DistributedRealSHT(SharedBufferMixin, nn.Module):
         x = _polar_gather(self, x, -3, self.lat_shapes)
 
         # transpose to put the contraction dim (nlat) on the fast axis
+        # back to the input's precision: the FFT may have run in float32 (bfloat16, which has no
+        # complex counterpart, and float16 on HEALPix), but the contraction runs in the precision
+        # of the input, or in the autocast dtype under autocast. An integer input stays promoted.
         x = _real_and_imaginary(x.transpose(-1, -2))
+        if dtype.is_floating_point:
+            x = x.to(dtype)
 
         # Legendre-Gauss quadrature: contraction over this rank's k=nlat chunk, block by block
         out = _analysis_contraction(x, [w.to(x.dtype) for w in _blocks(self)], self._layout, self.lmax)
@@ -483,7 +491,7 @@ class DistributedRealSHT(SharedBufferMixin, nn.Module):
         # reduction to begin with.
         out = torch.stack((out_re, out_im), dim=-1)
         out = _polar_complete(self, out, -4, num_chans, self.l_shapes)
-        x = torch.view_as_complex(out.contiguous())
+        x = torch.view_as_complex(_complex_dtype_parts(out).contiguous())
 
         # drop padding and restore the original leading dims
         x = unpad_and_unflatten_leading_dims(x, lead_shape, lead_size)
@@ -603,7 +611,7 @@ class DistributedInverseRealSHT(SharedBufferMixin, nn.Module):
         grid, self.radial = split_radial(grid)
         _setup_grid(self, grid)
         _setup_polar_exchange(self, polar_exchange)
-        self.norm = norm
+        self.norm = _validate_norm(norm)
         self.csphase = csphase
 
         self._trunc = truncate_sht(self.grid, lmax, mmax, lmmax)
@@ -702,7 +710,7 @@ class DistributedInverseRealSHT(SharedBufferMixin, nn.Module):
         # DistributedRealSHT._analyze for why the collective cannot take complex input)
         out = torch.stack((out_re, out_im), dim=-1)
         out = _polar_complete(self, out, -4, num_chans, self.lat_shapes)
-        x = torch.view_as_complex(out.contiguous())
+        x = torch.view_as_complex(_complex_dtype_parts(out).contiguous())
 
         if self.ring_fft is None:
             # transpose: after this, channels are split and m is local
@@ -817,7 +825,7 @@ class DistributedRealVectorSHT(SharedBufferMixin, nn.Module):
         grid, self.radial = split_radial(grid)
         _setup_grid(self, grid)
         _setup_polar_exchange(self, polar_exchange)
-        self.norm = norm
+        self.norm = _validate_norm(norm)
         self.csphase = csphase
         self.iter = _validate_iter(iter)
 
@@ -894,6 +902,7 @@ class DistributedRealVectorSHT(SharedBufferMixin, nn.Module):
         return coeffs
 
     def _analyze(self, x: torch.Tensor) -> torch.Tensor:
+        dtype = x.dtype
 
         # a product field is (..., 2, nr, *spatial); the radial axis moves in front of the
         # component one, where it is just another leading axis, and back at the end
@@ -930,7 +939,12 @@ class DistributedRealVectorSHT(SharedBufferMixin, nn.Module):
         x = _polar_gather(self, x, -4, self.lat_shapes)
 
         # transpose to put the contraction dim (nlat) on the fast axis
+        # back to the input's precision: the FFT may have run in float32 (bfloat16, which has no
+        # complex counterpart, and float16 on HEALPix), but the contraction runs in the precision
+        # of the input, or in the autocast dtype under autocast. An integer input stays promoted.
         x = _real_and_imaginary(x.transpose(-1, -2))
+        if dtype.is_floating_point:
+            x = x.to(dtype)
 
         # one contraction per block and derivative table; xc_* holds component c contracted
         # with the first derivative table, zc_* with the second
@@ -954,7 +968,7 @@ class DistributedRealVectorSHT(SharedBufferMixin, nn.Module):
         # DistributedRealSHT._analyze for why the collective cannot take complex input)
         out = torch.stack((out_re, out_im), dim=-1)
         out = _polar_complete(self, out, -5, num_chans, self.l_shapes)
-        x = torch.view_as_complex(out.contiguous())
+        x = torch.view_as_complex(_complex_dtype_parts(out).contiguous())
 
         # drop padding and restore the original leading dims
         x = unpad_and_unflatten_leading_dims(x, lead_shape, lead_size, num_trailing_dims=3)
@@ -1045,7 +1059,7 @@ class DistributedInverseRealVectorSHT(SharedBufferMixin, nn.Module):
         grid, self.radial = split_radial(grid)
         _setup_grid(self, grid)
         _setup_polar_exchange(self, polar_exchange)
-        self.norm = norm
+        self.norm = _validate_norm(norm)
         self.csphase = csphase
 
         self._trunc = truncate_sht(self.grid, lmax, mmax, lmmax)
@@ -1158,7 +1172,7 @@ class DistributedInverseRealVectorSHT(SharedBufferMixin, nn.Module):
         # DistributedRealSHT._analyze for why the collective cannot take complex input)
         out = torch.stack((out_re, out_im), dim=-1)
         out = _polar_complete(self, out, -5, num_chans, self.lat_shapes)
-        x = torch.view_as_complex(out.contiguous())
+        x = torch.view_as_complex(_complex_dtype_parts(out).contiguous())
 
         if self.ring_fft is None:
             # transpose: after this, channels are split and m is local

@@ -42,7 +42,7 @@ from torch_harmonics.cache import SharedBufferMixin, shared_table
 from torch_harmonics.fft import RingFFT, irfft, rfft
 from torch_harmonics.grid import EquiangularGrid, Fejer1Grid, GridS2, RegularGridS2, SpectralGrid, _rejects_legacy_signature, require_grid
 from torch_harmonics.healpix import HealpixGrid, healpix_ring_weights
-from torch_harmonics.legendre import _mask_spectral_block, _precompute_dlegpoly, _precompute_legpoly, dlegpoly, legpoly
+from torch_harmonics.legendre import _mask_spectral_block, _precompute_dlegpoly, _precompute_legpoly, _validate_norm, dlegpoly, legpoly
 from torch_harmonics.radial import split_radial
 from torch_harmonics.truncation import _validate_forward_sht_degree, _warn_if_not_spectrally_accurate, truncate_sht
 
@@ -489,6 +489,21 @@ def _components(y: torch.Tensor, cdim: int) -> Tuple[Tuple[torch.Tensor, torch.T
     return tuple((y[0].select(cdim, c), y[1].select(cdim, c)) for c in (0, 1))
 
 
+def _complex_dtype_parts(x: torch.Tensor) -> torch.Tensor:
+    """
+    ``x``, real, in a dtype that has a complex counterpart: bfloat16 has none, so it becomes float32.
+
+    The Legendre contractions run in the precision autocast or the input gives them, bfloat16
+    included; only the complex coefficients they are assembled into, and the FFT, need float32.
+    """
+    return x.float() if x.dtype == torch.bfloat16 else x
+
+
+def _complex(re: torch.Tensor, im: torch.Tensor) -> torch.Tensor:
+    """``torch.complex(re, im)``, in complex64 for bfloat16 parts."""
+    return torch.complex(_complex_dtype_parts(re), _complex_dtype_parts(im))
+
+
 def _real_and_imaginary(x: torch.Tensor) -> torch.Tensor:
     """A complex tensor as a real one, with its real and imaginary parts stacked on a new leading axis."""
     return torch.stack((x.real, x.imag))
@@ -576,7 +591,7 @@ class RealSHT(SharedBufferMixin, nn.Module):
         Non-inclusive upper bound on degree minus order: retain only ``l - m < lmmax``.
         ``None`` leaves this bandwidth unrestricted.
     norm : str
-        Normalization convention (``"ortho"``, ``"schmidt"``, ``"unnorm"``),
+        Normalization convention (``"ortho"``, ``"schmidt"``, or ``"unnorm"``, also called ``"four-pi"``),
         by default ``"ortho"``.
     csphase : bool
         Whether to include the Condon--Shortley phase factor :math:`(-1)^m`,
@@ -615,11 +630,13 @@ class RealSHT(SharedBufferMixin, nn.Module):
 
     .. note::
         This module uses **cuFFT** (via :func:`torch.fft.rfft`) to compute the
-        longitudinal Fourier transform efficiently.  When running in **float16** or
-        **bfloat16** precision, cuFFT requires the transformed dimension (``nlon``)
-        to be a **power of two**.  If your grid does not satisfy this constraint and
-        the module is called inside a :class:`torch.autocast` context, guard it with
-        ``torch.autocast(device_type="cuda", enabled=False)``::
+        longitudinal Fourier transform. In **float16** and **bfloat16** the Legendre
+        contraction runs in the low precision: the autocast dtype under autocast, otherwise
+        the input's. The FFT runs in the input's precision, except that bfloat16, which has
+        no complex counterpart, and float16 on HEALPix are transformed in float32; bfloat16
+        coefficients are complex64 and bfloat16 fields float32. In float16 cuFFT takes only
+        lengths that are a **power of two**; on a regular grid whose ``nlon`` is not one, run
+        the module outside float16 autocast (see :ref:`sht-precision` for every case)::
 
             with torch.autocast(device_type="cuda", dtype=torch.float16):
                 # ... other half-precision work ...
@@ -654,7 +671,7 @@ class RealSHT(SharedBufferMixin, nn.Module):
         # adds its axis to the field shape
         grid, self.radial = split_radial(grid)
         self.grid = _require_sht_grid(grid)
-        self.norm = norm
+        self.norm = _validate_norm(norm)
         self.csphase = csphase
         if isinstance(iter, bool) or not isinstance(iter, int) or iter < 0:
             raise ValueError(f"iter must be a non-negative integer, got {iter!r}")
@@ -753,9 +770,10 @@ class RealSHT(SharedBufferMixin, nn.Module):
         # the ...lm einsum output is non-contiguous (l ends up stride-1, m slow); torch.complex
         # preserves those strides, but inductor's meta kernel for aten.complex predicts a contiguous
         # layout, tripping assert_size_stride under torch.compile(dynamic=False). Force contiguous.
-        return torch.complex(re.contiguous(), im.contiguous())
+        return _complex(re.contiguous(), im.contiguous())
 
     def _analyze(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        dtype = x.dtype
         # Fourier transform in longitude. The 2*pi scale factor is folded into the
         # quadrature weights. The Nyquist bin combines the two signs of that order.
         if self.ring_fft is None:
@@ -766,7 +784,12 @@ class RealSHT(SharedBufferMixin, nn.Module):
 
         # transpose to put the contraction dim (nlat) on the fast axis, real and imaginary
         # parts stacked so that each block is one contraction
+        # back to the input's precision: the FFT may have run in float32 (bfloat16, which has no
+        # complex counterpart, and float16 on HEALPix), but the contraction runs in the precision
+        # of the input, or in the autocast dtype under autocast. An integer input stays promoted.
         x = _real_and_imaginary(x.transpose(-1, -2))
+        if dtype.is_floating_point:
+            x = x.to(dtype)
 
         # Legendre-Gauss quadrature: contract over k=nlat (stride-1 in both operands)
         out = _analysis_contraction(x, [w.to(x.dtype) for w in _blocks(self)], self._layout, self.lmax)
@@ -808,7 +831,7 @@ class InverseRealSHT(SharedBufferMixin, nn.Module):
         Non-inclusive upper bound on degree minus order: retain only ``l - m < lmmax``.
         ``None`` leaves this bandwidth unrestricted.
     norm : str
-        Normalization convention (``"ortho"``, ``"schmidt"``, ``"unnorm"``),
+        Normalization convention (``"ortho"``, ``"schmidt"``, or ``"unnorm"``, also called ``"four-pi"``),
         by default ``"ortho"``.
     csphase : bool
         Whether to include the Condon--Shortley phase factor :math:`(-1)^m`,
@@ -833,12 +856,13 @@ class InverseRealSHT(SharedBufferMixin, nn.Module):
 
     .. note::
         This module uses **cuFFT** (via :func:`torch.fft.irfft`) to compute the
-        longitudinal inverse Fourier transform efficiently.  When running in
-        **float16** or **bfloat16** precision, cuFFT requires the transformed
-        dimension (``nlon``) to be a **power of two**.  If your grid does not
-        satisfy this constraint and the module is called inside a
-        :class:`torch.autocast` context, guard it with
-        ``torch.autocast(device_type="cuda", enabled=False)``::
+        longitudinal Fourier transform. In **float16** and **bfloat16** the Legendre
+        contraction runs in the low precision: the autocast dtype under autocast, otherwise
+        the input's. The FFT runs in the input's precision, except that bfloat16, which has
+        no complex counterpart, and float16 on HEALPix are transformed in float32; bfloat16
+        coefficients are complex64 and bfloat16 fields float32. In float16 cuFFT takes only
+        lengths that are a **power of two**; on a regular grid whose ``nlon`` is not one, run
+        the module outside float16 autocast (see :ref:`sht-precision` for every case)::
 
             with torch.autocast(device_type="cuda", dtype=torch.float16):
                 # ... other half-precision work ...
@@ -889,7 +913,7 @@ class InverseRealSHT(SharedBufferMixin, nn.Module):
         # adds its axis to the field shape
         grid, self.radial = split_radial(grid)
         self.grid = _require_sht_grid(grid)
-        self.norm = norm
+        self.norm = _validate_norm(norm)
         self.csphase = csphase
 
         if isinstance(self.grid, RegularGridS2):
@@ -976,7 +1000,7 @@ class InverseRealSHT(SharedBufferMixin, nn.Module):
         out = _synthesis_contraction(x, [p.to(x.dtype) for p in _blocks(self)], self._layout)
         # force contiguous: the einsum output is non-contiguous and inductor's aten.complex meta
         # predicts a contiguous layout, tripping assert_size_stride under torch.compile (see fwd SHT).
-        x = torch.complex(out[0].contiguous(), out[1].contiguous())
+        x = _complex(out[0].contiguous(), out[1].contiguous())
 
         # apply the inverse (real) FFT
         if self.ring_fft is None:
@@ -1031,7 +1055,7 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
         Non-inclusive upper bound on degree minus order: retain only ``l - m < lmmax``.
         ``None`` leaves this bandwidth unrestricted.
     norm : str
-        Normalization convention (``"ortho"``, ``"schmidt"``, ``"unnorm"``),
+        Normalization convention (``"ortho"``, ``"schmidt"``, or ``"unnorm"``, also called ``"four-pi"``),
         by default ``"ortho"``.
     csphase : bool
         Whether to include the Condon--Shortley phase factor :math:`(-1)^m`,
@@ -1059,11 +1083,13 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
 
     .. note::
         This module uses **cuFFT** (via :func:`torch.fft.rfft`) to compute the
-        longitudinal Fourier transform efficiently.  When running in **float16** or
-        **bfloat16** precision, cuFFT requires the transformed dimension (``nlon``)
-        to be a **power of two**.  If your grid does not satisfy this constraint and
-        the module is called inside a :class:`torch.autocast` context, guard it with
-        ``torch.autocast(device_type="cuda", enabled=False)``::
+        longitudinal Fourier transform. In **float16** and **bfloat16** the Legendre
+        contraction runs in the low precision: the autocast dtype under autocast, otherwise
+        the input's. The FFT runs in the input's precision, except that bfloat16, which has
+        no complex counterpart, and float16 on HEALPix are transformed in float32; bfloat16
+        coefficients are complex64 and bfloat16 fields float32. In float16 cuFFT takes only
+        lengths that are a **power of two**; on a regular grid whose ``nlon`` is not one, run
+        the module outside float16 autocast (see :ref:`sht-precision` for every case)::
 
             with torch.autocast(device_type="cuda", dtype=torch.float16):
                 # ... other half-precision work ...
@@ -1099,7 +1125,7 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
         full_grid = grid
         grid, self.radial = split_radial(grid)
         self.grid = _require_sht_grid(grid)
-        self.norm = norm
+        self.norm = _validate_norm(norm)
         self.csphase = csphase
         if isinstance(iter, bool) or not isinstance(iter, int) or iter < 0:
             raise ValueError(f"iter must be a non-negative integer, got {iter!r}")
@@ -1193,9 +1219,10 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
             residual = x - self._synthesis._synthesize_parts(re.transpose(-1, -2).contiguous(), im.transpose(-1, -2).contiguous())
             dre, dim = self._analyze(residual)
             re, im = re + dre, im + dim
-        return torch.complex(re, im)
+        return _complex(re, im)
 
     def _analyze(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        dtype = x.dtype
         # Fourier transform in longitude, per component. The 2*pi scale factor is folded
         # into the quadrature weights. The Nyquist bin combines the two signs of that order.
         if self.ring_fft is None:
@@ -1206,7 +1233,12 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
 
         # transpose to put the contraction dim (nlat) on the fast axis, real and imaginary
         # parts stacked so that each block is one contraction per derivative table
+        # back to the input's precision: the FFT may have run in float32 (bfloat16, which has no
+        # complex counterpart, and float16 on HEALPix), but the contraction runs in the precision
+        # of the input, or in the autocast dtype under autocast. An integer input stays promoted.
         x = _real_and_imaginary(x.transpose(-1, -2))
+        if dtype.is_floating_point:
+            x = x.to(dtype)
 
         # the component axis, in front of the radial one on a product grid
         cdim = -3 if self.radial is None else -4
@@ -1266,7 +1298,7 @@ class InverseRealVectorSHT(SharedBufferMixin, nn.Module):
         Non-inclusive upper bound on degree minus order: retain only ``l - m < lmmax``.
         ``None`` leaves this bandwidth unrestricted.
     norm : str
-        Normalization convention (``"ortho"``, ``"schmidt"``, ``"unnorm"``),
+        Normalization convention (``"ortho"``, ``"schmidt"``, or ``"unnorm"``, also called ``"four-pi"``),
         by default ``"ortho"``.
     csphase : bool
         Whether to include the Condon--Shortley phase factor :math:`(-1)^m`,
@@ -1294,12 +1326,13 @@ class InverseRealVectorSHT(SharedBufferMixin, nn.Module):
 
     .. note::
         This module uses **cuFFT** (via :func:`torch.fft.irfft`) to compute the
-        longitudinal inverse Fourier transform efficiently.  When running in
-        **float16** or **bfloat16** precision, cuFFT requires the transformed
-        dimension (``nlon``) to be a **power of two**.  If your grid does not
-        satisfy this constraint and the module is called inside a
-        :class:`torch.autocast` context, guard it with
-        ``torch.autocast(device_type="cuda", enabled=False)``::
+        longitudinal Fourier transform. In **float16** and **bfloat16** the Legendre
+        contraction runs in the low precision: the autocast dtype under autocast, otherwise
+        the input's. The FFT runs in the input's precision, except that bfloat16, which has
+        no complex counterpart, and float16 on HEALPix are transformed in float32; bfloat16
+        coefficients are complex64 and bfloat16 fields float32. In float16 cuFFT takes only
+        lengths that are a **power of two**; on a regular grid whose ``nlon`` is not one, run
+        the module outside float16 autocast (see :ref:`sht-precision` for every case)::
 
             with torch.autocast(device_type="cuda", dtype=torch.float16):
                 # ... other half-precision work ...
@@ -1340,7 +1373,7 @@ class InverseRealVectorSHT(SharedBufferMixin, nn.Module):
         # adds its axis to the field shape
         grid, self.radial = split_radial(grid)
         self.grid = _require_sht_grid(grid)
-        self.norm = norm
+        self.norm = _validate_norm(norm)
         self.csphase = csphase
 
         if isinstance(self.grid, RegularGridS2):
@@ -1445,7 +1478,7 @@ class InverseRealVectorSHT(SharedBufferMixin, nn.Module):
         # reassemble in real space and apply inverse FFT, see RealVectorSHT.forward
         out_re = torch.stack((srl, trl), dim=cdim)
         out_im = torch.stack((sim, tim), dim=cdim)
-        xs = torch.complex(out_re, out_im)
+        xs = _complex(out_re, out_im)
         if self.ring_fft is None:
             xs = _scale_nyquist(xs, self.nlon, 2.0)
             return irfft(xs, n=self.nlon, dim=-1, norm="forward")
