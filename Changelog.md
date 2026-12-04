@@ -86,6 +86,7 @@
 
 #### Tests and documentation
 
+* `benchmarks/run.py --save-csv` updates an existing file instead of overwriting it: the rows this run measured, by benchmark and architecture, are replaced, new ones appended, and the others, e.g. another architecture's, kept. `--overwrite-csv` replaces the file; a file with other columns or duplicate rows is refused before the run.
 * TF32 is switched off once per session in `tests/conftest.py`; the test files have no `unittest.main()` and are run with pytest.
 * The README and the guides describe HEALPix support and its latitude-only decomposition, the SHT's reduce-scatter scheme, and the K/V exchanges of the distributed attention layers.
 
