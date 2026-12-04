@@ -413,7 +413,7 @@ class RegularFftBackend(RegularKpackedBackend):
     """
     The kpacked forward with the frequency-space arc scatter, on H100 and B200 / GB200.
 
-    The scatter is a Kernel Factory candidate (``kernels_cuda/regular/disco_cuda_bwd_fft.cu``), built
+    The scatter (``kernels_cuda/regular/disco_cuda_bwd_fft.cu``) is built
     into both arch-specific extensions, and runs for fp16 and bf16 gradients; see ``FftPlanS2``.
     Available when ``TORCH_HARMONICS_DISCO_ENABLE_FFT_KERNEL=1`` (off by default; the scatter keeps
     scratch of the size of the input gradient's spectra) and wherever the kpacked backend is, which

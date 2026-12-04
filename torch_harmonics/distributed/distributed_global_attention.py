@@ -28,6 +28,10 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+"""
+Spatially distributed global attention on the 2-sphere, :class:`DistributedAttentionS2`,
+with the keys and values exchanged over the spatial group by an all-gather or a ring.
+"""
 
 import contextlib
 from typing import List, Optional, Tuple, Union
@@ -209,6 +213,13 @@ class DistributedAttentionS2(AttentionS2):
     The log-weight mask of the serial layer is assembled once, in the order of the spatial
     group's ranks; on an equal-area input grid there is none, as in the serial layer.
     The result agrees with :class:`~torch_harmonics.AttentionS2` up to the order of summation.
+
+    Shapes: ``grid_in`` and ``grid_out`` describe the global grids, while query, key, value
+    and the output are this rank's local shards. On regular grids the query is
+    ``(batch, in_channels, nlat_out_local, nlon_out_local)``, key and value
+    ``(batch, in_channels, nlat_in_local, nlon_in_local)`` and the output
+    ``(batch, out_channels, nlat_out_local, nlon_out_local)``; on HEALPix the spatial axes
+    are one flat axis of ``npoints_local`` points of this rank's band.
 
     .. seealso::
         :class:`torch_harmonics.AttentionS2`

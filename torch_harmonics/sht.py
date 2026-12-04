@@ -29,6 +29,12 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""Spherical harmonic transforms.
+
+The forward and inverse scalar SHTs (:class:`RealSHT`, :class:`InverseRealSHT`) and vector
+SHTs (:class:`RealVectorSHT`, :class:`InverseRealVectorSHT`) on regular and HEALPix grids.
+"""
+
 import numbers
 import os
 import warnings
@@ -524,7 +530,9 @@ class RealSHT(SharedBufferMixin, nn.Module):
     r"""
     Defines a module for computing the forward (real-valued) SHT.
     Precomputes the associated Legendre polynomials and quadrature weights of the given grid.
-    The SHT is applied to the last two dimensions of the input.
+    The SHT is applied to the trailing ``grid.shape`` axes of the input: ``(nlat, nlon)`` on a
+    regular grid, the single flat axis ``(npix,)`` on HEALPix. On a
+    :class:`~torch_harmonics.radial.SphericalProductGrid` the radial axis precedes them.
 
     The input and output domains are available as ``grid_in`` and ``grid_out``;
     ``grid`` remains the spatial descriptor.
@@ -584,15 +592,31 @@ class RealSHT(SharedBufferMixin, nn.Module):
         :class:`~torch_harmonics.radial.SphericalProductGrid` over one transforms every shell
         alike, with the radial axis in front of the spatial (or spectral) ones.
     lmax : int, optional
-        Non-inclusive maximum spherical harmonic degree.
+        Non-inclusive maximum spherical harmonic degree. With neither ``lmax`` nor ``mmax``
+        given, the truncation is triangular, ``lmax = mmax = min(grid.default_sht_degree,
+        grid.max_azimuthal_order)``; with only ``mmax`` given, ``lmax = mmax``. See
+        :func:`~torch_harmonics.truncate_sht`.
     mmax : int, optional
-        Non-inclusive maximum spherical harmonic order.
+        Non-inclusive maximum spherical harmonic order. With only ``lmax`` given,
+        ``mmax = lmax``, which must then not exceed ``grid.max_azimuthal_order``.
     lmmax : int, optional
         Non-inclusive upper bound on degree minus order: retain only ``l - m < lmmax``.
         ``None`` leaves this bandwidth unrestricted.
     norm : str
-        Normalization convention (``"ortho"``, ``"schmidt"``, or ``"unnorm"``, also called ``"four-pi"``),
-        by default ``"ortho"``.
+        Normalization convention, by default ``"ortho"``. Use the same one for the forward
+        and the inverse transform, so that their round trip carries no extra scale factor;
+        it then recovers band-limited fields within the grid's recovery bounds.
+
+        * ``"ortho"``: orthonormal harmonics, :math:`\int_{S^2} |Y_l^m|^2 \, d\Omega = 1`.
+        * ``"unnorm"``, also called ``"four-pi"``: the analysis uses :math:`4\pi`-normalized harmonics
+          :math:`\sqrt{4\pi}\, Y_l^m`, whose mean square over the sphere is 1, without a
+          :math:`1/(4\pi)`, so a constant field :math:`f = 1` has :math:`\hat{f}_0^0 = 4\pi`;
+          the synthesis divides by :math:`4\pi`.
+        * ``"schmidt"``: as ``"unnorm"``, with the Schmidt semi-normalized harmonics
+          :math:`\sqrt{4\pi / (2l + 1)}\, Y_l^m` in the analysis and a factor
+          :math:`(2l + 1) / (4\pi)` in the synthesis.
+
+        Any other value raises a ``ValueError``.
     csphase : bool
         Whether to include the Condon--Shortley phase factor :math:`(-1)^m`,
         by default ``True``.
@@ -642,6 +666,20 @@ class RealSHT(SharedBufferMixin, nn.Module):
                 # ... other half-precision work ...
                 with torch.autocast(device_type="cuda", enabled=False):
                     coeffs = sht(signal.float())
+
+    Raises
+    ------
+    TypeError
+        If ``grid`` is neither a :class:`~torch_harmonics.grid.RegularGridS2` nor a
+        :class:`~torch_harmonics.healpix.HealpixGrid` (or a product grid over one).
+    ValueError
+        If ``norm`` is not one of the conventions above; if ``iter`` is not a non-negative
+        integer; if a bound is not a non-negative integer
+        (``lmmax`` positive) or ``mmax > lmax``; if ``lmax`` is given alone and exceeds
+        ``grid.max_azimuthal_order``; if ``lmax`` exceeds ``grid.max_recoverable_degree`` on a
+        Gauss--Legendre or Gauss--Lobatto grid (equiangular, Fejér-1 and HEALPix grids warn
+        instead); or if ``block_size`` (or ``$TORCH_HARMONICS_SHT_BLOCK_SIZE``) is not a
+        positive integer or ``None``.
 
     References
     ----------
@@ -715,19 +753,22 @@ class RealSHT(SharedBufferMixin, nn.Module):
 
     @property
     def lmax(self) -> int:
+        """Non-inclusive maximum degree of the resolved truncation."""
         return self._trunc.lmax
 
     @property
     def mmax(self) -> int:
+        """Non-inclusive maximum order of the resolved truncation."""
         return self._trunc.mmax
 
     @property
     def lmmax(self) -> Optional[int]:
+        """Non-inclusive bound on degree minus order, ``None`` if unrestricted."""
         return self._trunc.lmmax
 
     @property
-    def grid_in(self) -> RegularGridS2:
-        """Spatial domain of the input field."""
+    def grid_in(self) -> GridS2:
+        """Spatial domain of the input field, the angular grid (regular or HEALPix)."""
         return self.grid
 
     @property
@@ -824,15 +865,31 @@ class InverseRealSHT(SharedBufferMixin, nn.Module):
         :class:`~torch_harmonics.radial.SphericalProductGrid` over one transforms every shell
         alike, with the radial axis in front of the spatial (or spectral) ones.
     lmax : int, optional
-        Non-inclusive maximum spherical harmonic degree.
+        Non-inclusive maximum spherical harmonic degree. With neither ``lmax`` nor ``mmax``
+        given, the truncation is triangular, ``lmax = mmax = min(grid.default_sht_degree,
+        grid.max_azimuthal_order)``; with only ``mmax`` given, ``lmax = mmax``. See
+        :func:`~torch_harmonics.truncate_sht`.
     mmax : int, optional
-        Non-inclusive maximum spherical harmonic order.
+        Non-inclusive maximum spherical harmonic order. With only ``lmax`` given,
+        ``mmax = lmax``, which must then not exceed ``grid.max_azimuthal_order``.
     lmmax : int, optional
         Non-inclusive upper bound on degree minus order: retain only ``l - m < lmmax``.
         ``None`` leaves this bandwidth unrestricted.
     norm : str
-        Normalization convention (``"ortho"``, ``"schmidt"``, or ``"unnorm"``, also called ``"four-pi"``),
-        by default ``"ortho"``.
+        Normalization convention, by default ``"ortho"``. Use the same one for the forward
+        and the inverse transform, so that their round trip carries no extra scale factor;
+        it then recovers band-limited fields within the grid's recovery bounds.
+
+        * ``"ortho"``: orthonormal harmonics, :math:`\int_{S^2} |Y_l^m|^2 \, d\Omega = 1`.
+        * ``"unnorm"``, also called ``"four-pi"``: the analysis uses :math:`4\pi`-normalized harmonics
+          :math:`\sqrt{4\pi}\, Y_l^m`, whose mean square over the sphere is 1, without a
+          :math:`1/(4\pi)`, so a constant field :math:`f = 1` has :math:`\hat{f}_0^0 = 4\pi`;
+          the synthesis divides by :math:`4\pi`.
+        * ``"schmidt"``: as ``"unnorm"``, with the Schmidt semi-normalized harmonics
+          :math:`\sqrt{4\pi / (2l + 1)}\, Y_l^m` in the analysis and a factor
+          :math:`(2l + 1) / (4\pi)` in the synthesis.
+
+        Any other value raises a ``ValueError``.
     csphase : bool
         Whether to include the Condon--Shortley phase factor :math:`(-1)^m`,
         by default ``True``.
@@ -885,6 +942,8 @@ class InverseRealSHT(SharedBufferMixin, nn.Module):
     TypeError
         If ``grid`` is neither a :class:`~torch_harmonics.grid.RegularGridS2` nor a
         :class:`~torch_harmonics.healpix.HealpixGrid`.
+    ValueError
+        If ``norm`` is not one of the conventions above.
 
     References
     ----------
@@ -943,14 +1002,17 @@ class InverseRealSHT(SharedBufferMixin, nn.Module):
 
     @property
     def lmax(self) -> int:
+        """Non-inclusive maximum degree of the resolved truncation."""
         return self._trunc.lmax
 
     @property
     def mmax(self) -> int:
+        """Non-inclusive maximum order of the resolved truncation."""
         return self._trunc.mmax
 
     @property
     def lmmax(self) -> Optional[int]:
+        """Non-inclusive bound on degree minus order, ``None`` if unrestricted."""
         return self._trunc.lmmax
 
     @property
@@ -959,8 +1021,8 @@ class InverseRealSHT(SharedBufferMixin, nn.Module):
         return self._trunc
 
     @property
-    def grid_out(self) -> RegularGridS2:
-        """Spatial domain of the output field."""
+    def grid_out(self) -> GridS2:
+        """Spatial domain of the output field, the angular grid (regular or HEALPix)."""
         return self.grid
 
     def extra_repr(self):
@@ -1013,7 +1075,10 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
     r"""
     Defines a module for computing the forward (real) vector SHT.
     Precomputes the associated Legendre polynomials and quadrature weights of the given grid.
-    The SHT is applied to the last three dimensions of the input.
+    The SHT is applied to the component axis of size 2 and the trailing ``grid.shape`` axes of
+    the input, ``(2, *grid.shape)``: ``(2, nlat, nlon)`` on a regular grid, ``(2, npix)`` on
+    HEALPix. On a :class:`~torch_harmonics.radial.SphericalProductGrid` the radial axis sits
+    between the component axis and the spatial ones, ``(2, nr, *grid.shape)``.
 
     Decomposes a tangential vector field
     :math:`\mathbf{v} = v_\theta\,\hat{e}_\theta + v_\lambda\,\hat{e}_\lambda`
@@ -1048,15 +1113,31 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
         :class:`~torch_harmonics.radial.SphericalProductGrid` over one transforms every shell
         alike, with the radial axis in front of the spatial (or spectral) ones.
     lmax : int, optional
-        Non-inclusive maximum spherical harmonic degree.
+        Non-inclusive maximum spherical harmonic degree. With neither ``lmax`` nor ``mmax``
+        given, the truncation is triangular, ``lmax = mmax = min(grid.default_sht_degree,
+        grid.max_azimuthal_order)``; with only ``mmax`` given, ``lmax = mmax``. See
+        :func:`~torch_harmonics.truncate_sht`.
     mmax : int, optional
-        Non-inclusive maximum spherical harmonic order.
+        Non-inclusive maximum spherical harmonic order. With only ``lmax`` given,
+        ``mmax = lmax``, which must then not exceed ``grid.max_azimuthal_order``.
     lmmax : int, optional
         Non-inclusive upper bound on degree minus order: retain only ``l - m < lmmax``.
         ``None`` leaves this bandwidth unrestricted.
     norm : str
-        Normalization convention (``"ortho"``, ``"schmidt"``, or ``"unnorm"``, also called ``"four-pi"``),
-        by default ``"ortho"``.
+        Normalization convention, by default ``"ortho"``. Use the same one for the forward
+        and the inverse transform, so that their round trip carries no extra scale factor;
+        it then recovers band-limited fields within the grid's recovery bounds.
+
+        * ``"ortho"``: orthonormal harmonics, :math:`\int_{S^2} |Y_l^m|^2 \, d\Omega = 1`.
+        * ``"unnorm"``, also called ``"four-pi"``: the analysis uses :math:`4\pi`-normalized harmonics
+          :math:`\sqrt{4\pi}\, Y_l^m`, whose mean square over the sphere is 1, without a
+          :math:`1/(4\pi)`, so a constant field :math:`f = 1` has :math:`\hat{f}_0^0 = 4\pi`;
+          the synthesis divides by :math:`4\pi`.
+        * ``"schmidt"``: as ``"unnorm"``, with the Schmidt semi-normalized harmonics
+          :math:`\sqrt{4\pi / (2l + 1)}\, Y_l^m` in the analysis and a factor
+          :math:`(2l + 1) / (4\pi)` in the synthesis.
+
+        Any other value raises a ``ValueError``.
     csphase : bool
         Whether to include the Condon--Shortley phase factor :math:`(-1)^m`,
         by default ``True``.
@@ -1095,6 +1176,20 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
                 # ... other half-precision work ...
                 with torch.autocast(device_type="cuda", enabled=False):
                     coeffs = vsht(vector_field.float())
+
+    Raises
+    ------
+    TypeError
+        If ``grid`` is neither a :class:`~torch_harmonics.grid.RegularGridS2` nor a
+        :class:`~torch_harmonics.healpix.HealpixGrid` (or a product grid over one).
+    ValueError
+        If ``norm`` is not one of the conventions above; if ``iter`` is not a non-negative
+        integer; if a bound is not a non-negative integer
+        (``lmmax`` positive) or ``mmax > lmax``; if ``lmax`` is given alone and exceeds
+        ``grid.max_azimuthal_order``; if ``lmax`` exceeds ``grid.max_recoverable_degree`` on a
+        Gauss--Legendre or Gauss--Lobatto grid (equiangular, Fejér-1 and HEALPix grids warn
+        instead); or if ``block_size`` (or ``$TORCH_HARMONICS_SHT_BLOCK_SIZE``) is not a
+        positive integer or ``None``.
 
     References
     ----------
@@ -1169,19 +1264,22 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
 
     @property
     def lmax(self) -> int:
+        """Non-inclusive maximum degree of the resolved truncation."""
         return self._trunc.lmax
 
     @property
     def mmax(self) -> int:
+        """Non-inclusive maximum order of the resolved truncation."""
         return self._trunc.mmax
 
     @property
     def lmmax(self) -> Optional[int]:
+        """Non-inclusive bound on degree minus order, ``None`` if unrestricted."""
         return self._trunc.lmmax
 
     @property
-    def grid_in(self) -> RegularGridS2:
-        """Spatial domain of the input field."""
+    def grid_in(self) -> GridS2:
+        """Spatial domain of the input field, the angular grid (regular or HEALPix)."""
         return self.grid
 
     @property
@@ -1291,15 +1389,31 @@ class InverseRealVectorSHT(SharedBufferMixin, nn.Module):
         :class:`~torch_harmonics.radial.SphericalProductGrid` over one transforms every shell
         alike, with the radial axis in front of the spatial (or spectral) ones.
     lmax : int, optional
-        Non-inclusive maximum spherical harmonic degree.
+        Non-inclusive maximum spherical harmonic degree. With neither ``lmax`` nor ``mmax``
+        given, the truncation is triangular, ``lmax = mmax = min(grid.default_sht_degree,
+        grid.max_azimuthal_order)``; with only ``mmax`` given, ``lmax = mmax``. See
+        :func:`~torch_harmonics.truncate_sht`.
     mmax : int, optional
-        Non-inclusive maximum spherical harmonic order.
+        Non-inclusive maximum spherical harmonic order. With only ``lmax`` given,
+        ``mmax = lmax``, which must then not exceed ``grid.max_azimuthal_order``.
     lmmax : int, optional
         Non-inclusive upper bound on degree minus order: retain only ``l - m < lmmax``.
         ``None`` leaves this bandwidth unrestricted.
     norm : str
-        Normalization convention (``"ortho"``, ``"schmidt"``, or ``"unnorm"``, also called ``"four-pi"``),
-        by default ``"ortho"``.
+        Normalization convention, by default ``"ortho"``. Use the same one for the forward
+        and the inverse transform, so that their round trip carries no extra scale factor;
+        it then recovers band-limited fields within the grid's recovery bounds.
+
+        * ``"ortho"``: orthonormal harmonics, :math:`\int_{S^2} |Y_l^m|^2 \, d\Omega = 1`.
+        * ``"unnorm"``, also called ``"four-pi"``: the analysis uses :math:`4\pi`-normalized harmonics
+          :math:`\sqrt{4\pi}\, Y_l^m`, whose mean square over the sphere is 1, without a
+          :math:`1/(4\pi)`, so a constant field :math:`f = 1` has :math:`\hat{f}_0^0 = 4\pi`;
+          the synthesis divides by :math:`4\pi`.
+        * ``"schmidt"``: as ``"unnorm"``, with the Schmidt semi-normalized harmonics
+          :math:`\sqrt{4\pi / (2l + 1)}\, Y_l^m` in the analysis and a factor
+          :math:`(2l + 1) / (4\pi)` in the synthesis.
+
+        Any other value raises a ``ValueError``.
     csphase : bool
         Whether to include the Condon--Shortley phase factor :math:`(-1)^m`,
         by default ``True``.
@@ -1403,14 +1517,17 @@ class InverseRealVectorSHT(SharedBufferMixin, nn.Module):
 
     @property
     def lmax(self) -> int:
+        """Non-inclusive maximum degree of the resolved truncation."""
         return self._trunc.lmax
 
     @property
     def mmax(self) -> int:
+        """Non-inclusive maximum order of the resolved truncation."""
         return self._trunc.mmax
 
     @property
     def lmmax(self) -> Optional[int]:
+        """Non-inclusive bound on degree minus order, ``None`` if unrestricted."""
         return self._trunc.lmmax
 
     @property
@@ -1419,8 +1536,8 @@ class InverseRealVectorSHT(SharedBufferMixin, nn.Module):
         return self._trunc
 
     @property
-    def grid_out(self) -> RegularGridS2:
-        """Spatial domain of the output field."""
+    def grid_out(self) -> GridS2:
+        """Spatial domain of the output field, the angular grid (regular or HEALPix)."""
         return self.grid
 
     def extra_repr(self):

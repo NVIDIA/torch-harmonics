@@ -29,6 +29,12 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""One-dimensional quadrature rules and latitude/longitude nodes.
+
+Gauss--Legendre, Gauss--Lobatto, Clenshaw--Curtis, Fejér-1 and trapezoidal rules, and the
+helpers that turn them into the colatitudes, longitudes and weights of the grid descriptors.
+"""
+
 import math
 from typing import Optional, Tuple
 

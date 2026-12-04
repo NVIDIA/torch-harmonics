@@ -394,6 +394,24 @@ def unpad_and_unflatten_leading_dims(tensor: torch.Tensor, lead_shape, lead_size
     The trailing ``num_trailing_dims`` dims are taken from ``tensor`` as-is, so this is
     valid even when the transform changed them (e.g. ``nlat, nlon`` -> ``lmax, mmax``).
     ``num_trailing_dims`` must match the value passed to the flatten call.
+
+    Parameters
+    ----------
+    tensor : torch.Tensor
+        Tensor of shape ``(M_pad, *trailing)``, with the flattened (and possibly padded)
+        leading axis first.
+    lead_shape : torch.Size
+        The original leading dims, as returned by :func:`flatten_and_pad_leading_dims`.
+    lead_size : int
+        The true (pre-pad) flattened leading size, as returned by
+        :func:`flatten_and_pad_leading_dims`.
+    num_trailing_dims : int
+        Number of trailing dims to keep intact; the value passed to the flatten call.
+
+    Returns
+    -------
+    torch.Tensor
+        Contiguous tensor of shape ``(*lead_shape, *trailing)``.
     """
 
     # complex inputs (the forward SHTs call this on their spectral output) are processed as
@@ -1167,7 +1185,7 @@ def distributed_transpose_azimuth(input_, dims_, shapes_, split_shapes_=None):
     Returns
     -------
     torch.Tensor
-        Transposed tensor, now partitioned along ``dims_[1]``.
+        Transposed tensor, now partitioned along ``dims_[0]``.
     """
     return _DistributeTransposeAzimuth.apply(input_, dims_, shapes_, split_shapes_)
 

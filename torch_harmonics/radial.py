@@ -381,11 +381,13 @@ class SphericalProductGrid:
     radial node of ``radial``. A field on it is laid out ``(..., nr, *angular.shape)``, so
     :attr:`shape` is ``(nr, *angular.shape)``.
 
-    Every layer on the sphere accepts a product in place of its angular grid and acts on
+    The layers on the sphere accept a product in place of their angular grid and act on
     each shell alike, treating the radius as one more batch axis: an SHT transforms every
     shell, a DISCO convolution convolves every shell with the same filter. A layer taking
     an input and an output grid needs both on the same radial grid. Layers that couple the
-    shells, such as a radial transform, take the product and use both factors.
+    shells, such as a radial transform, take the product and use both factors. The
+    exception is :class:`~torch_harmonics.GaussianRandomFieldS2`, which
+    rejects a product grid.
 
     Not a :class:`~torch_harmonics.grid.PointSetS2`, deliberately: its points are not on the
     sphere, and a layer that read its :attr:`shape` or :attr:`quad_weights` as those of an

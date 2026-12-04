@@ -29,6 +29,12 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""
+Spatially distributed DISCO convolutions on the 2-sphere: the forward and transpose
+convolutions on fields split across the polar x azimuth process grid, on regular grids and
+HEALPix.
+"""
+
 from itertools import accumulate
 from typing import Optional, Tuple, Union
 
@@ -205,15 +211,18 @@ class DistributedDiscreteContinuousConvS2(DiscreteContinuousConv):
     kernel_shape : Union[int, Tuple[int], Tuple[int, int]]
         Shape of the kernel
     basis_type : Optional[str]
-        Type of basis to use
+        Filter basis, one of ``"piecewise linear"`` (default), ``"harmonic"``, ``"zernike"``
+        or ``"fourier-bessel"``, see :func:`~torch_harmonics.filter_basis.get_filter_basis`.
     basis_norm_mode : Optional[str]
-        Normalization mode for the filter basis
+        Normalization of the basis functions, one of ``"nodal"`` (default), ``"modal"``,
+        ``"mean"``, ``"support"``, ``"geometric"`` or ``"none"``.
     groups : Optional[int]
         Number of groups
     bias : Optional[bool]
         Whether to use bias
     theta_cutoff : Optional[float]
-        Theta cutoff for the filter basis
+        Angular radius of the filter support, in radians. If None (default), one node spacing
+        of ``grid_out``, see :func:`torch_harmonics.truncate_support`.
     optimized_kernel : Optional[bool]
         Whether to use the optimized kernels (if available)
     fused : bool
@@ -368,6 +377,22 @@ class DistributedDiscreteContinuousConvS2(DiscreteContinuousConv):
         return _from_flat(self, out)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Apply the convolution to this rank's shard of a field.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Local input, ``(batch, in_channels, nlat_in_local, nlon_in_local)`` on a regular
+            grid or ``(batch, in_channels, npix_in_local)`` on HEALPix; on a product grid with
+            the radial axis after the channel one.
+
+        Returns
+        -------
+        torch.Tensor
+            Local output, ``(batch, out_channels, nlat_out_local, nlon_out_local)`` or
+            ``(batch, out_channels, npix_out_local)``.
+        """
         # this rank's block, with every channel: the a2a splits the channels itself
         check_field(x, self.shard_in, leading=(None, self.in_channels), radial=self.radial)
 
@@ -427,15 +452,18 @@ class DistributedDiscreteContinuousConvTransposeS2(DiscreteContinuousConv):
     kernel_shape : Union[int, Tuple[int], Tuple[int, int]]
         Shape of the kernel
     basis_type : Optional[str]
-        Type of basis to use
+        Filter basis, one of ``"piecewise linear"`` (default), ``"harmonic"``, ``"zernike"``
+        or ``"fourier-bessel"``, see :func:`~torch_harmonics.filter_basis.get_filter_basis`.
     basis_norm_mode : Optional[str]
-        Normalization mode for the filter basis
+        Normalization of the basis functions, one of ``"nodal"`` (default), ``"modal"``,
+        ``"mean"``, ``"support"``, ``"geometric"`` or ``"none"``.
     groups : Optional[int]
         Number of groups
     bias : Optional[bool]
         Whether to use bias
     theta_cutoff : Optional[float]
-        Theta cutoff for the filter basis
+        Angular radius of the filter support, in radians. If None (default), one node spacing
+        of ``grid_in``, see :func:`torch_harmonics.truncate_support`.
     optimized_kernel : Optional[bool]
         Whether to use the optimized kernel (if available)
     polar_mode : Optional[str]
@@ -551,6 +579,22 @@ class DistributedDiscreteContinuousConvTransposeS2(DiscreteContinuousConv):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Apply the transpose convolution to this rank's shard of a field.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Local input, ``(batch, in_channels, nlat_in_local, nlon_in_local)`` on a regular
+            grid or ``(batch, in_channels, npix_in_local)`` on HEALPix; on a product grid with
+            the radial axis after the channel one.
+
+        Returns
+        -------
+        torch.Tensor
+            Local output, ``(batch, out_channels, nlat_out_local, nlon_out_local)`` or
+            ``(batch, out_channels, npix_out_local)``.
+        """
         check_field(x, self.shard_in, leading=(None, self.in_channels), radial=self.radial)
 
         if self.radial is not None:

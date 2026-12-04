@@ -139,8 +139,8 @@ class DistributedSpectralConvS2(nn.Module):
     Returns
     -------
     torch.Tensor
-        Local output of shape ``(..., out_channels, nlat_out_local, nlon_out_local)``, or
-        ``(..., out_channels, npix_out_local)`` on a HEALPix output grid.
+        Local output of shape ``(batch, out_channels, nlat_out_local, nlon_out_local)``, or
+        ``(batch, out_channels, npix_out_local)`` on a HEALPix output grid.
 
     Notes
     -----
@@ -227,6 +227,22 @@ class DistributedSpectralConvS2(nn.Module):
         return f"grid_in={self.grid_in!r},\ngrid_out={self.grid_out!r}{radial},\nin_channels={self.in_channels}, out_channels={self.out_channels}, lmax={self.lmax}, mmax={self.mmax}, lmmax={self.lmmax}, num_groups={self.num_groups}, bias={hasattr(self, 'spectral_bias')}, operator_type={self.operator_type!r}, polar_exchange={self.polar_exchange!r}"
 
     def forward(self, x):
+        """
+        Apply the spectral convolution to this rank's shard of a field.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Local input, ``(batch, in_channels, nlat_in_local, nlon_in_local)`` on a regular
+            grid or ``(batch, in_channels, npix_in_local)`` on HEALPix; on a product grid with
+            the radial axis after the channel one.
+
+        Returns
+        -------
+        torch.Tensor
+            Local output, ``(batch, out_channels, nlat_out_local, nlon_out_local)`` or
+            ``(batch, out_channels, npix_out_local)``, in the dtype of ``x``.
+        """
         check_field(x, self.sht.shard, leading=(None, self.in_channels), radial=self.radial)
 
         dtype = x.dtype

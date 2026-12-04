@@ -28,6 +28,13 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
+
+"""Balanced partitioning of an axis across ranks.
+
+:func:`compute_split_shapes`, the split of a dimension into near-equal chunks shared by the
+grid shards and the distributed primitives.
+"""
+
 # Balanced partitioning of a dimension across ranks.
 #
 # Deliberately free of any dependency on torch.distributed, so that both the grid

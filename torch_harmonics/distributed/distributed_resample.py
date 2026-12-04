@@ -29,6 +29,11 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""
+Spatially distributed resampling between grids on the 2-sphere, regular or HEALPix, by
+interpolation on fields split across the polar x azimuth process grid.
+"""
+
 import math
 from typing import Optional
 
@@ -92,6 +97,12 @@ class DistributedResampleS2(nn.Module):
         Descriptor of the **global** output grid.
     mode : str, optional
         Interpolation mode (``"bilinear"`` or ``"bilinear-spherical"``), by default ``"bilinear"``
+
+    Returns
+    -------
+    torch.Tensor
+        This rank's shard of the resampled field, ``(..., nlat_out_local, nlon_out_local)``
+        on a regular output grid or ``(..., npix_out_local)`` on HEALPix.
     """
 
     @_rejects_legacy_signature(
@@ -275,6 +286,22 @@ class DistributedResampleS2(nn.Module):
         return x
 
     def forward(self, x: torch.Tensor):
+        """
+        Resample this rank's shard of a field.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Local input, ``(..., channels, nlat_in_local, nlon_in_local)`` on a regular grid
+            or ``(..., channels, npix_in_local)`` on HEALPix; on a product grid with the
+            radial axis before the spatial ones.
+
+        Returns
+        -------
+        torch.Tensor
+            Local output, ``(..., channels, nlat_out_local, nlon_out_local)`` or
+            ``(..., channels, npix_out_local)``.
+        """
         # a channel axis is required, as for the distributed SHTs
         check_field(x, self.shard_in, leading=(..., None), radial=self.radial)
 

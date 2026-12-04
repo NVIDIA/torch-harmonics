@@ -29,6 +29,10 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""
+Global attention on the 2-sphere: :class:`AttentionS2`, multi-head attention whose softmax
+integrates over the whole input grid against its quadrature weights.
+"""
 
 import contextlib
 import inspect
@@ -159,10 +163,12 @@ class AttentionS2(SharedBufferMixin, nn.Module):
         if specified, adds bias to input / output projection layers. The key
         projection gets one only with ``use_qknorm``, since without it a key bias
         shifts all scores of a query equally and cannot change the output
-    k_channels : int
-        number of dimensions for interior inner product in the attention matrix (corresponds to kdim in MHA in PyTorch)
+    k_channels : int, optional
+        number of channels of the queries and keys, i.e. of the inner product in the attention
+        matrix (corresponds to kdim in MHA in PyTorch). Defaults to ``in_channels``.
     out_channels : int, optional
-        number of dimensions for interior inner product in the attention matrix (corresponds to vdim in MHA in PyTorch)
+        number of channels of the values and of the output (corresponds to vdim in MHA in
+        PyTorch). Defaults to ``in_channels``.
     drop_rate : float, optional
         Dropout probability applied to the attention weights during training,
         by default ``0.0``

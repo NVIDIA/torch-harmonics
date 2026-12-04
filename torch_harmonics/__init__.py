@@ -29,6 +29,13 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""torch-harmonics: differentiable signal processing on the sphere in PyTorch.
+
+Grid descriptors, spherical harmonic transforms, spectral and DISCO convolutions,
+attention, resampling and quadrature on :math:`S^2`, with distributed variants in
+:mod:`torch_harmonics.distributed`.
+"""
+
 # Generated at build time by setuptools-scm from the git tag; see
 # [tool.setuptools_scm] in pyproject.toml. Not checked in, so an unbuilt source
 # tree falls back to the sentinel rather than a stale hardcoded string.

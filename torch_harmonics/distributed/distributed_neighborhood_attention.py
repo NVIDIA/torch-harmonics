@@ -28,6 +28,13 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+"""
+Spatially distributed neighborhood attention on the 2-sphere,
+:class:`DistributedNeighborhoodAttentionS2`, and the backends it chooses from: a ring or
+all-gather K/V exchange along longitude on regular grids, and halo-padded serial ragged
+kernels on HEALPix.
+"""
+
 from itertools import accumulate
 from typing import Dict, Optional, Union
 
@@ -689,24 +696,19 @@ class RaggedHaloReferenceBackend(_HaloMixin, RaggedReferenceBackend):
 
 class DistributedNeighborhoodAttentionS2(NeighborhoodAttentionS2):
     """
-    Distributed neighborhood attention on the 2-sphere using a ring exchange
-    strategy for the longitude dimension and halo exchange for the latitude
-    dimension.
+    Distributed neighborhood attention on the 2-sphere, with the keys and values of other
+    ranks exchanged along longitude and a halo exchange along latitude.
 
-    Data is assumed to be split along both the latitude (polar group) and
-    longitude (azimuth group) dimensions.  The forward pass uses ring exchange
-    of key/value chunks over the azimuth group so that every output point can
-    attend to its full spherical neighborhood.
-
-    Self-attention (``grid_in == grid_out``), downsampling
+    On a pair of regular grids the data is split along both latitude (polar group) and
+    longitude (azimuth group). Self-attention (``grid_in == grid_out``), downsampling
     (``nlon_in % nlon_out == 0``) and upsampling (``nlon_out % nlon_in == 0``)
-    cross-attention are supported. In all cases keys and values circulate around the
-    azimuth ranks while queries and the softmax state stay local. Parameters are the
-    same as for the serial layer.
+    cross-attention are supported. Queries and the softmax state stay local; the other
+    azimuth ranks' keys and values reach a rank as chosen by ``kv_exchange``.
 
-    On a pair of regular grids this requires the compiled kernels; ``optimized_kernel``
-    must be ``True``. How the other azimuth ranks' keys and values reach a rank is chosen
-    by ``kv_exchange``: ``"ring"`` (the default) rotates them around the azimuth ring, one
+    On a pair of regular grids this requires the compiled kernels, which run on CUDA only:
+    ``optimized_kernel`` must be ``True`` and the inputs must live on a CUDA device, in
+    float32 (or float16/bfloat16 under autocast). ``kv_exchange`` chooses the exchange:
+    ``"ring"`` (the default) rotates the keys and values around the azimuth ring, one
     rank's longitudes at a time, so that each rank holds only its own chunk and the one in
     flight and every hop overlaps the attention on a chunk. ``"all-gather"`` gathers them
     over the azimuth group and attends to all of them in one step: an all-gather each for K
@@ -724,6 +726,11 @@ class DistributedNeighborhoodAttentionS2(NeighborhoodAttentionS2):
     torch reference with ``optimized_kernel=False`` or a float64 layer. ``kv_exchange`` does
     not apply there; ``"all-gather"`` is refused.
 
+    The grid arguments describe the global grids. The inputs and the output are this rank's
+    local shards: ``(batch, channels, nlat_local, nlon_local)`` on a regular grid and
+    ``(batch, channels, npoints_local)`` on a ragged one, with ``in_channels`` for query, key
+    and value and ``out_channels`` for the output.
+
     .. seealso::
         :class:`torch_harmonics.NeighborhoodAttentionS2`
             Serial counterpart with full parameter documentation.
@@ -733,6 +740,12 @@ class DistributedNeighborhoodAttentionS2(NeighborhoodAttentionS2):
     kv_exchange : str, optional
         ``"ring"`` (default) or ``"all-gather"``, on a pair of regular grids; see above.
         Every other parameter is the serial layer's.
+
+    Notes
+    -----
+    On a pair of regular grids neither backend supports double backward: a backward with
+    ``create_graph=True`` raises a ``RuntimeError``. The ragged (HEALPix) path supports it
+    as the serial layer does.
     """
 
     _backends = (RaggedHaloOptimizedBackend, RaggedHaloReferenceBackend, RingExchangeBackend, AllGatherBackend)

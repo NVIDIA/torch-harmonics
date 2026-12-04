@@ -29,6 +29,12 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""Spectral convolution on the sphere.
+
+Provides :class:`SpectralConvS2`, channel mixing of the spherical harmonic coefficients
+between a forward and an inverse SHT.
+"""
+
 import math
 from typing import Optional
 
@@ -114,7 +120,11 @@ class SpectralConvS2(nn.Module):
     .. math::
 
         \hat{v}_l^{m,\,c_o}
-            = \sum_{c_i} K_{lm}^{c_o,\,c_i}\; \hat{u}_l^{m,\,c_i}
+            = \sum_{c_i} K_{l}^{c_o,\,c_i}\; \hat{u}_l^{m,\,c_i}
+
+    For ``"complex-degree"`` and ``"driscoll-healy"`` the weights :math:`K_l` depend on the
+    degree only and are shared by all orders of a degree; ``"diagonal"`` replaces them by
+    per-mode weights :math:`K_{lm}`.
 
     3. **Inverse SHT** (cf. :class:`~torch_harmonics.InverseRealSHT`) --
        transform back to the spatial domain:
@@ -180,7 +190,10 @@ class SpectralConvS2(nn.Module):
         ``"complex-degree"`` (default) uses a complex channel-mixing matrix per
         degree and accepts existing complex checkpoints. ``"driscoll-healy"`` uses
         a real matrix per degree. ``"diagonal"`` uses a complex matrix per mode,
-        with only its real part contributing at order zero.
+        with only its real part contributing at order zero. The ``weight`` parameter
+        has shape ``(num_groups, in_channels // num_groups, out_channels // num_groups,
+        lmax)``, complex for ``"complex-degree"`` and real for ``"driscoll-healy"``, and
+        ``(..., lmax, mmax)`` complex for ``"diagonal"``.
 
     Examples
     --------

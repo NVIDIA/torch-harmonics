@@ -29,6 +29,12 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""Filter bases for DISCO convolutions.
+
+The :class:`FilterBasis` interface and the piecewise-linear, harmonic, Zernike and
+Fourier--Bessel bases on the disk, created by :func:`get_filter_basis`.
+"""
+
 import abc
 import math
 from typing import Optional, Tuple, Union
@@ -102,6 +108,7 @@ class FilterBasis(metaclass=abc.ABCMeta):
     @property
     @abc.abstractmethod
     def kernel_size(self):
+        """Number of basis functions, the length of the kernel axis of :meth:`compute_support_vals`."""
 
         raise NotImplementedError
 
@@ -116,6 +123,26 @@ class FilterBasis(metaclass=abc.ABCMeta):
 
     @abc.abstractmethod
     def compute_support_vals(self, r: torch.Tensor, phi: torch.Tensor, r_cutoff: float):
+        """
+        Return the nonzero basis values at the given polar coordinates on the disk.
+
+        Parameters
+        ----------
+        r : torch.Tensor
+            Radial distances from the disk center, a 2D tensor of positions.
+        phi : torch.Tensor
+            Azimuthal angles in radians, same shape as ``r``.
+        r_cutoff : float
+            Radius of the disk; positions with ``r > r_cutoff`` are outside the support.
+
+        Returns
+        -------
+        iidx : torch.Tensor
+            ``int64``, shape ``(nnz, 3)``, columns ``(kernel_idx, row, col)``, with
+            ``kernel_idx < kernel_size`` and ``(row, col)`` indexing ``r``.
+        vals : torch.Tensor
+            Basis values, shape ``(nnz,)``, in the dtype of ``r``.
+        """
 
         raise NotImplementedError
 
@@ -210,7 +237,24 @@ def get_filter_basis(kernel_shape: Union[int, Tuple[int], Tuple[int, int]], basi
 
 
 class PiecewiseLinearFilterBasis(FilterBasis):
-    """Tensor-product basis on a disk constructed from piecewise linear basis functions."""
+    """
+    Tensor-product basis on a disk constructed from piecewise linear basis functions.
+
+    Hat functions in radius, times hat functions in azimuth when ``n_angular > 1``.
+
+    Parameters
+    ----------
+    kernel_shape : int or tuple of int
+        ``(n_radial, n_angular)``; an int or a 1-tuple sets ``n_radial`` with
+        ``n_angular = 1``, an isotropic basis of radial hats. An odd ``n_radial`` places a
+        single isotropic function at the center. The basis has
+        ``(n_radial // 2) * n_angular + n_radial % 2`` functions.
+
+    Raises
+    ------
+    ValueError
+        If ``kernel_shape`` is not an int or a sequence of length 1 or 2.
+    """
 
     #: A value at or below this is a point on the edge of its hat, not inside it. Edge
     #: points get values of 1e-20..1e-16 from rounding; an interior value this small
@@ -345,8 +389,25 @@ class PiecewiseLinearFilterBasis(FilterBasis):
 
 
 class HarmonicFilterBasis(FilterBasis):
-    """Hann-windowed Fourier basis on the disk: a Hann window in radius multiplied with a tensor-product
-    sine/cosine basis in the Cartesian (x, y) coordinates on the disk."""
+    """
+    Hann-windowed Fourier basis on the disk: a Hann window in radius multiplied with a tensor-product
+    sine/cosine basis in the Cartesian (x, y) coordinates on the disk.
+
+    Parameters
+    ----------
+    kernel_shape : int or tuple of int
+        ``(n_y, n_x)``, the number of cosine/sine functions along the Cartesian :math:`y` and
+        :math:`x` axes, of frequencies ``ceil(i / 2)``; an int sets both. The basis has
+        ``n_y * n_x`` functions.
+    normalize : bool, optional
+        Whether to divide each basis function by its L2 norm on the disk, by default ``True``.
+        The ``"morlet"`` basis type, removed in v1.0.0, was this basis with ``normalize=False``.
+
+    Raises
+    ------
+    ValueError
+        If ``kernel_shape`` is not an int or a sequence of length 2.
+    """
 
     def __init__(
         self,
@@ -425,7 +486,23 @@ class HarmonicFilterBasis(FilterBasis):
 
 
 class ZernikeFilterBasis(FilterBasis):
-    """Zernike polynomials which are defined on the disk. See https://en.wikipedia.org/wiki/Zernike_polynomials"""
+    """
+    Zernike polynomials which are defined on the disk. See https://en.wikipedia.org/wiki/Zernike_polynomials
+
+    The basis functions are L2-normalized on the disk.
+
+    Parameters
+    ----------
+    kernel_shape : int or tuple of int
+        ``n_max``, the number of radial degrees :math:`n = 0, \\dots, n_{max} - 1`; a tuple or
+        list contributes only its first entry. The basis has ``n_max * (n_max + 1) // 2``
+        functions.
+
+    Raises
+    ------
+    ValueError
+        If ``kernel_shape`` (or its first entry) is not an int.
+    """
 
     def __init__(
         self,
