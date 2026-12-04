@@ -14,6 +14,7 @@ maxdepth: 2
 caption: Getting started
 ---
 install
+migration
 benchmarking
 tutorials/index
 ```
