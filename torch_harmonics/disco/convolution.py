@@ -31,7 +31,6 @@
 
 import abc
 import math
-import warnings
 from typing import Optional, Tuple, Union
 
 import torch
@@ -51,6 +50,9 @@ from torch_harmonics.truncation import truncate_support
 from ._disco_utils import _get_psi, _get_psi_ragged, _weight_expansion
 from .backends import BACKENDS
 from .optimized.disco_optimized import _use_spatial_first_dgrad
+
+# basis_norm_mode aliases removed in v1.0.0, with the mode each was an alias of
+_REMOVED_NORM_MODES = {"individual": "nodal", "area ratio": "geometric"}
 
 
 def _normalize_psi_vals(
@@ -101,8 +103,6 @@ def _normalize_psi_vals(
         theta_cutoff; unused by other modes.
     basis_norm_mode : str
         Normalization mode, one of ["none", "nodal", "modal", "mean", "support", "geometric"].
-        The legacy names "individual" and "area ratio" are accepted as deprecated aliases
-        for "nodal" and "geometric" respectively; each emits a DeprecationWarning.
     merge_quadrature : bool
         If True, multiplies values by quadrature weights.
     isotropic_mask : Optional[Sequence[bool]]
@@ -123,20 +123,8 @@ def _normalize_psi_vals(
         If basis_norm_mode is not one of the supported modes.
     """
 
-    if basis_norm_mode == "individual":
-        warnings.warn(
-            'basis_norm_mode="individual" is deprecated, use "nodal" instead.',
-            DeprecationWarning,
-            stacklevel=3,
-        )
-        basis_norm_mode = "nodal"
-    elif basis_norm_mode == "area ratio":
-        warnings.warn(
-            'basis_norm_mode="area ratio" is deprecated, use "geometric" instead.',
-            DeprecationWarning,
-            stacklevel=3,
-        )
-        basis_norm_mode = "geometric"
+    if basis_norm_mode in _REMOVED_NORM_MODES:
+        raise ValueError(f'basis_norm_mode="{basis_norm_mode}" was removed in v1.0.0; use "{_REMOVED_NORM_MODES[basis_norm_mode]}", which it was an alias of.')
 
     # group id per nonzero: (ikernel, igroup) -> flat index in [0, kernel_size * ngroups)
     n_groups = kernel_size * ngroups
@@ -249,8 +237,6 @@ def _normalize_convolution_tensor_s2(
         If True, applies normalization in transpose direction.
     basis_norm_mode : str
         Normalization mode, one of ["none", "nodal", "modal", "mean", "support", "geometric"].
-        The legacy names "individual" and "area ratio" are accepted as deprecated aliases
-        for "nodal" and "geometric" respectively; each emits a DeprecationWarning.
     merge_quadrature : bool
         If True, multiplies values by quadrature weights.
     isotropic_mask : Optional[Sequence[bool]]

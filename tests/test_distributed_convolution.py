@@ -94,7 +94,7 @@ _DOUBLE_BACKWARD_SHAPES = [
     ["equiangular", (33, 64), "equiangular", (33, 64), (3, 4), "harmonic", True, False, "halo-exchange"],
     ["equiangular", (33, 64), "equiangular", (33, 64), (3), "piecewise linear", True, False, "reduce-scatter"],
     ["healpix", (8,), "healpix", (8,), (3), "piecewise linear", False, False, "halo-exchange"],
-    ["healpix", (8,), "healpix", (4,), (3, 3), "morlet", False, True, "halo-exchange"],
+    ["healpix", (8,), "healpix", (4,), (3, 3), "harmonic", False, True, "halo-exchange"],
     ["healpix", (8,), "healpix", (8,), (3), "piecewise linear", False, False, "reduce-scatter"],
     ["healpix", (4,), "healpix", (8,), (3), "piecewise linear", True, False, "halo-exchange"],
     ["healpix", (4,), "healpix", (8,), (3), "piecewise linear", True, False, "reduce-scatter"],
@@ -310,12 +310,12 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
             # rings that scatter onto its own output points.
             ["healpix", (8,), "healpix", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
             ["healpix", (8,), "healpix", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, True, "halo-exchange"],
-            ["healpix", (8,), "healpix", (4,), 4, 8, (3, 3), "morlet", "mean", 1, torch.float32, False, False, "halo-exchange"],
+            ["healpix", (8,), "healpix", (4,), 4, 8, (3, 3), "harmonic", "mean", 1, torch.float32, False, False, "halo-exchange"],
             ["healpix", (8,), "healpix", (8,), 4, 12, (3), "piecewise linear", "mean", 3, torch.float32, False, True, "halo-exchange"],
             ["healpix", (8,), "healpix", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "reduce-scatter"],
-            ["healpix", (8,), "healpix", (4,), 4, 8, (3, 3), "morlet", "mean", 1, torch.float32, False, True, "reduce-scatter"],
+            ["healpix", (8,), "healpix", (4,), 4, 8, (3, 3), "harmonic", "mean", 1, torch.float32, False, True, "reduce-scatter"],
             ["healpix", (4,), "healpix", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, True, False, "halo-exchange"],
-            ["healpix", (8,), "healpix", (8,), 4, 8, (3, 3), "morlet", "mean", 1, torch.float32, True, False, "halo-exchange"],
+            ["healpix", (8,), "healpix", (8,), 4, 8, (3, 3), "harmonic", "mean", 1, torch.float32, True, False, "halo-exchange"],
             ["healpix", (4,), "healpix", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, True, False, "reduce-scatter"],
             # a regular grid paired with HEALPix keeps its (nlat, nlon) layout at the interface
             ["healpix", (8,), "equiangular", (17, 32), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
@@ -326,7 +326,7 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
             ["healpix+radial", (8,), "healpix+radial", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, False, False, "halo-exchange"],
             ["healpix+radial", (4,), "healpix+radial", (8,), 4, 8, (3), "piecewise linear", "mean", 1, torch.float32, True, False, "halo-exchange"],
             # float64 and the torch reference
-            ["healpix", (8,), "healpix", (8,), 4, 8, (3, 3), "morlet", "mean", 1, torch.float64, False, False, "halo-exchange"],
+            ["healpix", (8,), "healpix", (8,), 4, 8, (3, 3), "harmonic", "mean", 1, torch.float64, False, False, "halo-exchange"],
             ["healpix", (8,), "healpix", (8,), 2, 8, (3), "piecewise linear", "mean", 1, torch.float64, False, False, "halo-exchange", False],
             ["healpix", (8,), "healpix", (8,), 2, 8, (3), "piecewise linear", "mean", 1, torch.float64, False, False, "reduce-scatter", False],
             ["healpix", (4,), "healpix", (8,), 2, 8, (3), "piecewise linear", "mean", 1, torch.float64, True, False, "halo-exchange", False],
@@ -992,11 +992,11 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
         self.skip_unless_decomposable(fine)
         g_in, g_out = (coarse, fine) if transpose else (fine, coarse)
         if transpose:
-            conv_local = th.DiscreteContinuousConvTransposeS2(g_in, g_out, 1, 1, kernel_shape=(3, 3), basis_type="morlet")
-            conv_dist = thd.DistributedDiscreteContinuousConvTransposeS2(g_in, g_out, 1, 1, kernel_shape=(3, 3), basis_type="morlet", polar_mode=polar_mode)
+            conv_local = th.DiscreteContinuousConvTransposeS2(g_in, g_out, 1, 1, kernel_shape=(3, 3), basis_type="harmonic")
+            conv_dist = thd.DistributedDiscreteContinuousConvTransposeS2(g_in, g_out, 1, 1, kernel_shape=(3, 3), basis_type="harmonic", polar_mode=polar_mode)
         else:
-            conv_local = th.DiscreteContinuousConvS2(g_in, g_out, 1, 1, kernel_shape=(3, 3), basis_type="morlet")
-            conv_dist = thd.DistributedDiscreteContinuousConvS2(g_in, g_out, 1, 1, kernel_shape=(3, 3), basis_type="morlet", polar_mode=polar_mode)
+            conv_local = th.DiscreteContinuousConvS2(g_in, g_out, 1, 1, kernel_shape=(3, 3), basis_type="harmonic")
+            conv_dist = thd.DistributedDiscreteContinuousConvS2(g_in, g_out, 1, 1, kernel_shape=(3, 3), basis_type="harmonic", polar_mode=polar_mode)
 
         ser_ker, ser_row, ser_col, ser_vals = conv_local._psi_coo()
         dist_ker, dist_row, dist_col, dist_vals = conv_dist._psi_coo()

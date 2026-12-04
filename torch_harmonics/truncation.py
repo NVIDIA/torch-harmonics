@@ -29,7 +29,6 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
-import math
 import warnings
 from typing import Optional
 
@@ -192,12 +191,6 @@ def truncate_sht(grid: GridS2, lmax: Optional[int] = None, mmax: Optional[int] =
         lmmax = SpectralGrid._normalize_bound("lmmax", lmmax, 1, "positive")
 
     if lmax is None and mmax is None:
-        if grid.grid_type in ("equiangular", "trapezoidal"):
-            warnings.warn(
-                "Default SHT truncation changed in v0.9.0: equiangular/trapezoidal grids now truncate to (nlat+1)//2. " "Specify lmax explicitly to override.",
-                UserWarning,
-                stacklevel=2,
-            )
         lmax = min(grid.default_sht_degree, grid.max_azimuthal_order)
         mmax = lmax
     elif lmax is None:
@@ -255,51 +248,6 @@ def _validate_forward_sht_degree(grid: GridS2, lmax: int) -> None:
     # Trapezoidal transforms already emit their quadrature warning at construction.
 
 
-def _warn_if_default_moved(grid: PointSetS2) -> None:
-    r"""
-    Announce that the default support radius differs from the pre-v1.0.0 heuristic.
-
-    Lives here rather than in :func:`torch_harmonics.quadrature.compute_theta_cutoff`
-    because it is policy, not a fact about the nodes: the descriptor property stays
-    silent, and only the routine that *chose* to default announces it. That split is
-    pinned by ``test_the_descriptor_does_not_warn``.
-
-    Only an existing latitude/longitude grid can have moved. The newly introduced
-    Fejer-1 grid has no prior default to preserve; a ragged grid likewise has no
-    ``pi / (nlat - 1)`` past to differ from.
-    """
-    if not isinstance(grid, RegularGridS2):
-        return
-    if grid.grid_type == "fejer1":
-        return
-
-    spacing = grid.max_node_spacing
-
-    # compare the numbers rather than trusting is_uniform_in_theta, so that a grid
-    # family which sets that flag wrongly is caught here too
-    legacy = math.pi / float(grid.nlat - 1)
-    if abs(spacing - legacy) <= 1e-9 * legacy:
-        return
-
-    # two independent reasons the default can have moved, and a grid can hit both
-    reasons = []
-    if abs(grid.max_latitude_spacing - legacy) > 1e-9 * legacy:
-        reasons.append(f"its nodes are not uniform in theta, so the latitudinal spacing is {grid.max_latitude_spacing:.6f} rather than pi/(nlat-1)")
-    if grid.max_longitude_spacing > grid.max_latitude_spacing:
-        reasons.append(
-            f"its in-ring spacing ({grid.max_longitude_spacing:.6f}) exceeds its latitudinal spacing ({grid.max_latitude_spacing:.6f}), and the support has to reach the coarser neighbour"
-        )
-
-    consequence = "the previous value under-covered the grid" if spacing > legacy else "the previous value was wider than the grid warrants"
-    warnings.warn(
-        f"Default theta_cutoff changed in v1.0.0: on the '{grid.grid_type}' grid at nlat={grid.nlat}, nlon={grid.nlon} it is now "
-        f"one node spacing ({spacing:.6f}) rather than pi/(nlat-1) ({legacy:.6f}), because " + " and ".join(reasons) + f". {consequence}. "
-        "Specify theta_cutoff explicitly to override.",
-        UserWarning,
-        stacklevel=4,
-    )
-
-
 def truncate_support(grid: PointSetS2, theta_cutoff: Optional[float] = None, scale: Optional[float] = 1.0) -> float:
     r"""
     Determine the angular support radius of a localized operator on a grid.
@@ -335,16 +283,6 @@ def truncate_support(grid: PointSetS2, theta_cutoff: Optional[float] = None, sca
         If the resulting radius is not positive, whether it came from an explicit
         *theta_cutoff* or from a non-positive *scale* applied to the default.
 
-    Warns
-    -----
-    UserWarning
-        On a latitude-longitude grid whose default differs from the
-        ``pi / (nlat - 1)`` heuristic used before v1.0.0. That happens when its
-        nodes are not uniform in :math:`\theta`, or when its in-ring spacing
-        exceeds its latitudinal one -- on an equiangular grid, when ``nlon`` is
-        below about ``2 * (nlat - 1)``. Ragged grids had no earlier default and do
-        not warn.
-
     See Also
     --------
     truncate_sht : The spectral counterpart.
@@ -369,7 +307,6 @@ def truncate_support(grid: PointSetS2, theta_cutoff: Optional[float] = None, sca
         # anything with nlon < 2 nlat, and on HEALPix by a factor of ~1.8.
         radius = scale * grid.max_node_spacing
         origin = f"scale={scale} times the grid spacing"
-        _warn_if_default_moved(grid)
     else:
         radius = theta_cutoff
         origin = f"theta_cutoff={theta_cutoff}"
