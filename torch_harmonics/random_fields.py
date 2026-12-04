@@ -114,7 +114,7 @@ class GaussianRandomFieldS2(torch.nn.Module):
             sigma = tau ** (0.5 * (2 * alpha - 2.0))
 
         # Inverse SHT
-        self.isht = InverseRealSHT(self.grid, norm="unnorm").to(dtype=dtype)
+        self.isht = self._inverse_sht(self.grid).to(dtype=dtype)
 
         lmax = self.isht.lmax
         mmax = self.isht.mmax
@@ -129,7 +129,7 @@ class GaussianRandomFieldS2(torch.nn.Module):
         # m > 0 also stands for its conjugate at -m. Unit-variance real and imaginary parts would
         # give E|a_lm|^2 = C_l at m = 0 but 2 C_l at m > 0, so the field would not be isotropic.
         sqrt_eig[:, 1:] /= 2.0**0.5
-        sqrt_eig = sqrt_eig.to(dtype=dtype).unsqueeze(0)
+        sqrt_eig = self._local_spectrum(sqrt_eig.to(dtype=dtype).unsqueeze(0)).contiguous()
         self.register_buffer("sqrt_eig", sqrt_eig)
 
         # Save mean and var of the standard Gaussian.
@@ -138,6 +138,19 @@ class GaussianRandomFieldS2(torch.nn.Module):
         var = torch.as_tensor([1.0]).to(dtype=dtype)
         self.register_buffer("mean", mean)
         self.register_buffer("var", var)
+
+    def _inverse_sht(self, grid: GridS2) -> torch.nn.Module:
+        """The inverse SHT the samples are synthesized with, in the 4π normalization."""
+        return InverseRealSHT(grid, norm="unnorm")
+
+    def _local_spectrum(self, x: torch.Tensor) -> torch.Tensor:
+        """The part of the spectrum ``(..., lmax, mmax)`` the inverse SHT takes: all of it."""
+        return x
+
+    def _draw(self, N: int) -> torch.Tensor:
+        """``N`` sets of standard complex Gaussian coefficients ``(N, lmax, mmax)``."""
+        xi = self.gaussian_noise.sample(torch.Size((N, self.isht.lmax, self.isht.mmax, 2))).squeeze(-1)
+        return torch.view_as_complex(xi)
 
     @property
     def gaussian_noise(self):
@@ -149,12 +162,9 @@ class GaussianRandomFieldS2(torch.nn.Module):
 
         # Sample Gaussian noise.
         if xi is None:
-            lmax = self.isht.lmax
-            mmax = self.isht.mmax
-            xi = self.gaussian_noise.sample(torch.Size((N, lmax, mmax, 2))).squeeze(-1)
-            xi = torch.view_as_complex(xi)
+            xi = self._draw(N)
 
         # Karhunen-Loeve expansion.
-        u = self.isht(xi * self.sqrt_eig)
+        u = self.isht(self._local_spectrum(xi) * self.sqrt_eig)
 
         return u
