@@ -22,7 +22,7 @@ which do not.
 | `ResampleS2`                        | `DistributedResampleS2`                        | HEALPix, polar ranks only                             |
 | `QuadratureS2`                      | `DistributedQuadratureS2`                      | HEALPix, polar ranks only                             |
 | `QuadratureVolume`                  | `DistributedQuadratureVolume`                  | HEALPix, polar ranks only                             |
-| `GaussianRandomFieldS2`             | —                                              | Sampling utility                                      |
+| `GaussianRandomFieldS2`             | `DistributedGaussianRandomFieldS2`             | HEALPix, polar ranks only                             |
 
 HEALPix grids decompose along latitude only: each polar rank holds a band of
 whole rings, and a layer built on a process grid with more than one azimuth rank
@@ -58,6 +58,7 @@ spatial descriptor.
    DistributedResampleS2
    DistributedQuadratureS2
    DistributedQuadratureVolume
+   DistributedGaussianRandomFieldS2
 ```
 
 ```{note}

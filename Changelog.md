@@ -65,9 +65,11 @@
 
 #### Resampling, quadrature and random fields
 
+* New `DistributedGaussianRandomFieldS2`, the distributed counterpart of `GaussianRandomFieldS2`: it synthesizes the serial layer's samples with the distributed inverse SHT and returns each rank's piece, on regular grids and HEALPix. Drawn coefficients come from the first rank of the spatial group, so the ranks agree however they are seeded. `GaussianRandomFieldS2` is exported as `torch_harmonics.GaussianRandomFieldS2`.
 * `ResampleS2` and `DistributedResampleS2` accept HEALPix on either side, interpolating each output point from the two bracketing points on each of the two bracketing rings; pairs of regular grids keep the separable path. `DistributedResampleS2` splits all leading dimensions and pads them when fewer than the ranks.
 * Fixed `ResampleS2` and `DistributedResampleS2` rounding their weights to float32 (limiting float64 data to about 1e-9), `"bilinear-spherical"` rounding small angular differences to zero, and fp16 overflow in the distributed pole expansion.
 * **Behaviour change**: `QuadratureS2` takes any `PointSetS2`; it and `DistributedQuadratureS2` keep their weights in float64 and cast them at use, so float64 fields integrate with float64 weights. On a device without float64 (MPS), these layers and the SHTs downcast their weights instead of failing.
+* **Breaking**: `GaussianRandomFieldS2`'s `sigma` is the pointwise standard deviation (default 1.0): the Matérn spectrum is normalized so that the variance is `sigma**2` whatever `alpha`, `tau`, `radius` and the truncation, and synthesized orthonormally, so that it is the samples' angular power spectrum. `sigma=None` and the `alpha > 1` requirement are gone. Rebuild the layer rather than loading an old `sqrt_eig` buffer.
 * **Breaking**: `GaussianRandomFieldS2` samples are isotropic: orders `m > 0` carried twice the power of `m = 0`. Samples for a given seed change, and since `sqrt_eig` is a persistent buffer, a checkpoint from before restores the old scaling. It no longer assumes `nlon = 2 * nlat`, accepts HEALPix, has no `nlat` and `nlon` attributes, and computes its spectrum in its own dtype rather than the default one.
 
 #### Tables and caching
