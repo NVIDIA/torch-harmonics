@@ -738,6 +738,14 @@ class TestLowPrecisionTransforms(unittest.TestCase):
                 forward(field if autocast else field.to(dtype))
         self.assertTrue(seen and all(d == dtype for d in seen), f"the contraction ran in {seen}, not {dtype}")
 
+    @parameterized.expand([[grid, shape, vector] for grid, shape in (("legendre-gauss", (8, 16)), ("healpix", (2,))) for vector in (False, True)], skip_on_empty=True)
+    def test_integer_field(self, grid_type, shape, vector):
+        """An integer field is analyzed as its float32 promotion, not cast back to integers after the FFT."""
+        grid = make_grid(grid_type, shape)
+        forward = (th.RealVectorSHT if vector else th.RealSHT)(grid).to(self.device)
+        field = torch.randint(-3, 4, (2, *((2,) if vector else ()), *grid.shape), device=self.device)
+        self.assertTrue(torch.equal(forward(field), forward(field.float())))
+
 
 @parameterized_class(("device"), _devices)
 class TestSphericalHarmonicsFunctions(unittest.TestCase):

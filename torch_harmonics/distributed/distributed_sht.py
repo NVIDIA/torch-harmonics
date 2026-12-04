@@ -475,8 +475,10 @@ class DistributedRealSHT(SharedBufferMixin, nn.Module):
         # transpose to put the contraction dim (nlat) on the fast axis
         # back to the input's precision: the FFT may have run in float32 (bfloat16, which has no
         # complex counterpart, and float16 on HEALPix), but the contraction runs in the precision
-        # of the input, or in the autocast dtype under autocast
-        x = _real_and_imaginary(x.transpose(-1, -2)).to(dtype)
+        # of the input, or in the autocast dtype under autocast. An integer input stays promoted.
+        x = _real_and_imaginary(x.transpose(-1, -2))
+        if dtype.is_floating_point:
+            x = x.to(dtype)
 
         # Legendre-Gauss quadrature: contraction over this rank's k=nlat chunk, block by block
         out = _analysis_contraction(x, [w.to(x.dtype) for w in _blocks(self)], self._layout, self.lmax)
@@ -938,8 +940,10 @@ class DistributedRealVectorSHT(SharedBufferMixin, nn.Module):
         # transpose to put the contraction dim (nlat) on the fast axis
         # back to the input's precision: the FFT may have run in float32 (bfloat16, which has no
         # complex counterpart, and float16 on HEALPix), but the contraction runs in the precision
-        # of the input, or in the autocast dtype under autocast
-        x = _real_and_imaginary(x.transpose(-1, -2)).to(dtype)
+        # of the input, or in the autocast dtype under autocast. An integer input stays promoted.
+        x = _real_and_imaginary(x.transpose(-1, -2))
+        if dtype.is_floating_point:
+            x = x.to(dtype)
 
         # one contraction per block and derivative table; xc_* holds component c contracted
         # with the first derivative table, zc_* with the second
