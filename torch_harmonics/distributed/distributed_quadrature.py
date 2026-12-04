@@ -29,6 +29,11 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""
+Spatially distributed quadrature: integrals over the sphere, and over spherical shells on a
+product grid, from fields split across the polar x azimuth process grid.
+"""
+
 from typing import Optional
 
 import torch
@@ -61,7 +66,9 @@ class DistributedQuadratureS2(torch.nn.Module):
         Descriptor of the *global* grid to integrate on, a
         :class:`~torch_harmonics.grid.RegularGridS2` or a
         :class:`~torch_harmonics.healpix.HealpixGrid`. It carries both the
-        resolution and the quadrature rule; the local shard is derived from it.
+        resolution and the quadrature rule; the local shard is derived from it. A
+        :class:`~torch_harmonics.radial.SphericalProductGrid` over one integrates every
+        shell alike and keeps the radial axis.
     normalize : bool, optional
         If ``True``, divides weights by ``4π`` to return an average instead of
         an integral, by default ``False``.
@@ -69,9 +76,9 @@ class DistributedQuadratureS2(torch.nn.Module):
     Returns
     -------
     torch.Tensor
-        Tensor of shape ``(..., channels)`` containing the global integral over
-        the last two spatial dimensions (reduced across communicator groups).
-
+        The global integral over the spatial axes -- the last two on a regular grid, the
+        one flat pixel axis on HEALPix -- of shape ``(...)``, or ``(..., nr)`` on a product
+        grid. It is reduced across the communicator groups, so every rank holds all of it.
     """
 
     @_rejects_legacy_signature(
@@ -139,6 +146,21 @@ class DistributedQuadratureS2(torch.nn.Module):
         return super()._apply(fn, recurse)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Integrate a field from this rank's shards.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Local shard, ``(..., nlat_local, nlon_local)`` on a regular grid or
+            ``(..., npix_local)`` on HEALPix; on a product grid with the radial axis
+            before the spatial ones.
+
+        Returns
+        -------
+        torch.Tensor
+            The global integral, ``(...)``, or ``(..., nr)`` on a product grid, the same on every rank.
+        """
         check_field(x, self.shard, radial=self.radial)
 
         return self._integrate(x)
@@ -194,6 +216,20 @@ class DistributedQuadratureVolume(DistributedQuadratureS2):
         self.register_buffer("radial_weight", radial_weight.contiguous(), persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Integrate a field over the volume from this rank's shards.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Local shard, ``(..., nr, nlat_local, nlon_local)`` on a regular angular grid or
+            ``(..., nr, npix_local)`` on HEALPix.
+
+        Returns
+        -------
+        torch.Tensor
+            The global volume integral, ``(...)``, the same on every rank.
+        """
         check_field(x, self.shard, radial=self.radial)
 
         # the radial sum first and locally, so the collectives below reduce (...) rather than (..., nr)

@@ -29,6 +29,13 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""Grid descriptors on the sphere.
+
+The descriptor hierarchy (:class:`PointSetS2`, :class:`GridS2`, :class:`RegularGridS2` and its
+quadrature families), the spectral support :class:`SpectralGrid`, grid shards, the
+:func:`as_grid` factory and the ``require_*`` validators.
+"""
+
 import ast
 import difflib
 import functools
@@ -403,9 +410,12 @@ class PointSetS2:
     @property
     def max_exact_degree(self) -> int:
         r"""
-        Highest spherical harmonic degree the quadrature rule integrates exactly.
+        SHT band limit of the quadrature rule, under which the associated Legendre functions
+        of degrees :math:`0 \le l < l_{\max}` are discretely orthogonal.
 
-        Non-inclusive, i.e. degrees :math:`0 \le l < l_{\max}`. Raises on grids
+        Non-inclusive. The rule integrates the products of two such functions, of polynomial
+        degree up to :math:`2 l_{\max} - 2`, exactly; on Gauss--Legendre, exact to degree
+        :math:`2 N_\theta - 1`, this gives :math:`l_{\max} = N_\theta`. Raises on grids
         without such a bound, e.g. HEALPix.
         """
         raise NotImplementedError(f"{type(self).__name__} does not define max_exact_degree")

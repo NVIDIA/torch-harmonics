@@ -29,6 +29,11 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""
+Spatially distributed spherical harmonic transforms: the scalar and vector forward and
+inverse real SHTs on a polar x azimuth process grid, on regular grids and HEALPix.
+"""
+
 import warnings
 from typing import Optional
 
@@ -293,7 +298,9 @@ class DistributedRealSHT(SharedBufferMixin, nn.Module):
         Descriptor of the spatial grid the transform operates on. It carries the
         resolution as well as the quadrature rule, so no separate ``nlat``/``nlon``
         is needed. Build one with :func:`torch_harmonics.grid.as_grid`.
-        The grid is the *global* one; the local shard is derived from it.
+        The grid is the *global* one; the local shard is derived from it. A
+        :class:`~torch_harmonics.radial.SphericalProductGrid` over one transforms every
+        shell alike, as in the serial transform.
     lmax : int, optional
         Non-inclusive maximum spherical harmonic degree.
     mmax : int, optional
@@ -395,14 +402,17 @@ class DistributedRealSHT(SharedBufferMixin, nn.Module):
 
     @property
     def lmax(self) -> int:
+        """Non-inclusive maximum degree of the global transform."""
         return self._trunc.lmax
 
     @property
     def mmax(self) -> int:
+        """Non-inclusive maximum order of the global transform."""
         return self._trunc.mmax
 
     @property
     def lmmax(self) -> Optional[int]:
+        """Bound on degree minus order (``l - m < lmmax``), or ``None`` if unrestricted."""
         return self._trunc.lmmax
 
     @property
@@ -428,6 +438,21 @@ class DistributedRealSHT(SharedBufferMixin, nn.Module):
     # spectral data out of inductor entirely. The serial transforms are compiled as usual.
     @torch.compiler.disable()
     def forward(self, x: torch.Tensor):
+        """
+        Analyze this rank's shard of a spatial field.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Local field, ``(..., nlat_local, nlon_local)`` on a regular grid or
+            ``(..., npix_local)`` on HEALPix; on a product grid with the radial
+            axis before the spatial ones.
+
+        Returns
+        -------
+        torch.Tensor
+            Local complex coefficients, ``(..., lmax_local, mmax_local)``.
+        """
 
         # a channel axis is required: the transposes split it across the ranks
         check_field(x, self.shard, leading=(..., None), radial=self.radial)
@@ -554,7 +579,9 @@ class DistributedInverseRealSHT(SharedBufferMixin, nn.Module):
         Descriptor of the spatial grid the transform operates on. It carries the
         resolution as well as the quadrature rule, so no separate ``nlat``/``nlon``
         is needed. Build one with :func:`torch_harmonics.grid.as_grid`.
-        The grid is the *global* one; the local shard is derived from it.
+        The grid is the *global* one; the local shard is derived from it. A
+        :class:`~torch_harmonics.radial.SphericalProductGrid` over one transforms every
+        shell alike, as in the serial transform.
     lmax : int, optional
         Non-inclusive maximum spherical harmonic degree.
     mmax : int, optional
@@ -649,14 +676,17 @@ class DistributedInverseRealSHT(SharedBufferMixin, nn.Module):
 
     @property
     def lmax(self) -> int:
+        """Non-inclusive maximum degree of the global transform."""
         return self._trunc.lmax
 
     @property
     def mmax(self) -> int:
+        """Non-inclusive maximum order of the global transform."""
         return self._trunc.mmax
 
     @property
     def lmmax(self) -> Optional[int]:
+        """Bound on degree minus order (``l - m < lmmax``), or ``None`` if unrestricted."""
         return self._trunc.lmmax
 
     @property
@@ -682,6 +712,21 @@ class DistributedInverseRealSHT(SharedBufferMixin, nn.Module):
     # spectral data out of inductor entirely. The serial transforms are compiled as usual.
     @torch.compiler.disable()
     def forward(self, x: torch.Tensor):
+        """
+        Synthesize this rank's shard of a spatial field.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Local complex coefficients, ``(..., lmax_local, mmax_local)``; on a
+            product grid with the radial axis before the spectral ones.
+
+        Returns
+        -------
+        torch.Tensor
+            Local field, ``(..., nlat_local, nlon_local)`` on a regular grid or
+            ``(..., npix_local)`` on HEALPix.
+        """
 
         check_coeffs(x, self.lmax_local, self.mmax_local, leading=(..., None), radial=self.radial)
 
@@ -763,7 +808,9 @@ class DistributedRealVectorSHT(SharedBufferMixin, nn.Module):
         Descriptor of the spatial grid the transform operates on. It carries the
         resolution as well as the quadrature rule, so no separate ``nlat``/``nlon``
         is needed. Build one with :func:`torch_harmonics.grid.as_grid`.
-        The grid is the *global* one; the local shard is derived from it.
+        The grid is the *global* one; the local shard is derived from it. A
+        :class:`~torch_harmonics.radial.SphericalProductGrid` over one transforms every
+        shell alike, as in the serial transform.
     lmax : int, optional
         Non-inclusive maximum spherical harmonic degree.
     mmax : int, optional
@@ -859,14 +906,17 @@ class DistributedRealVectorSHT(SharedBufferMixin, nn.Module):
 
     @property
     def lmax(self) -> int:
+        """Non-inclusive maximum degree of the global transform."""
         return self._trunc.lmax
 
     @property
     def mmax(self) -> int:
+        """Non-inclusive maximum order of the global transform."""
         return self._trunc.mmax
 
     @property
     def lmmax(self) -> Optional[int]:
+        """Bound on degree minus order (``l - m < lmmax``), or ``None`` if unrestricted."""
         return self._trunc.lmmax
 
     @property
@@ -892,6 +942,21 @@ class DistributedRealVectorSHT(SharedBufferMixin, nn.Module):
     # spectral data out of inductor entirely. The serial transforms are compiled as usual.
     @torch.compiler.disable()
     def forward(self, x: torch.Tensor):
+        """
+        Analyze this rank's shard of a tangent vector field.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Local field, ``(..., 2, nlat_local, nlon_local)`` on a regular grid or
+            ``(..., 2, npix_local)`` on HEALPix; on a product grid with the radial
+            axis after the component one.
+
+        Returns
+        -------
+        torch.Tensor
+            Local complex coefficients, ``(..., 2, lmax_local, mmax_local)``.
+        """
 
         check_field(x, self.shard, leading=(..., None, 2), radial=self.radial)
 
@@ -1002,7 +1067,9 @@ class DistributedInverseRealVectorSHT(SharedBufferMixin, nn.Module):
         Descriptor of the spatial grid the transform operates on. It carries the
         resolution as well as the quadrature rule, so no separate ``nlat``/``nlon``
         is needed. Build one with :func:`torch_harmonics.grid.as_grid`.
-        The grid is the *global* one; the local shard is derived from it.
+        The grid is the *global* one; the local shard is derived from it. A
+        :class:`~torch_harmonics.radial.SphericalProductGrid` over one transforms every
+        shell alike, as in the serial transform.
     lmax : int, optional
         Non-inclusive maximum spherical harmonic degree.
     mmax : int, optional
@@ -1093,14 +1160,17 @@ class DistributedInverseRealVectorSHT(SharedBufferMixin, nn.Module):
 
     @property
     def lmax(self) -> int:
+        """Non-inclusive maximum degree of the global transform."""
         return self._trunc.lmax
 
     @property
     def mmax(self) -> int:
+        """Non-inclusive maximum order of the global transform."""
         return self._trunc.mmax
 
     @property
     def lmmax(self) -> Optional[int]:
+        """Bound on degree minus order (``l - m < lmmax``), or ``None`` if unrestricted."""
         return self._trunc.lmmax
 
     @property
@@ -1126,6 +1196,21 @@ class DistributedInverseRealVectorSHT(SharedBufferMixin, nn.Module):
     # spectral data out of inductor entirely. The serial transforms are compiled as usual.
     @torch.compiler.disable()
     def forward(self, x: torch.Tensor):
+        """
+        Synthesize this rank's shard of a tangent vector field.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Local complex coefficients, ``(..., 2, lmax_local, mmax_local)``; on a
+            product grid with the radial axis after the component one.
+
+        Returns
+        -------
+        torch.Tensor
+            Local field, ``(..., 2, nlat_local, nlon_local)`` on a regular grid or
+            ``(..., 2, npix_local)`` on HEALPix.
+        """
 
         check_coeffs(x, self.lmax_local, self.mmax_local, leading=(..., None, 2), radial=self.radial)
 

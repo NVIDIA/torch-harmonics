@@ -29,6 +29,12 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""Plotting of fields on the sphere.
+
+:func:`plot_sphere` and :func:`imshow_sphere` draw fields with matplotlib and cartopy map
+projections (see :func:`get_projection`); both are optional dependencies.
+"""
+
 
 import numpy as np
 import torch

@@ -29,6 +29,12 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""
+Discrete-continuous (DISCO) convolutions on the 2-sphere: :class:`DiscreteContinuousConvS2`,
+its transpose :class:`DiscreteContinuousConvTransposeS2`, their common base class and the
+precomputation of the sparse filter tensor psi.
+"""
+
 import abc
 import math
 from typing import Optional, Tuple, Union
@@ -711,11 +717,6 @@ class DiscreteContinuousConv(BackendSelectionMixin, nn.Module, metaclass=abc.ABC
         Whether to use bias
     optimized_kernel : Optional[bool]
         Whether to use the optimized kernel (if available)
-
-    Returns
-    -------
-    torch.Tensor
-        Output tensor
     """
 
     #: The implementations this layer chooses from, in order; see
@@ -950,21 +951,29 @@ class DiscreteContinuousConvS2(DiscreteContinuousConv):
     kernel_shape : Union[int, Tuple[int], Tuple[int, int]]
         Shape of the kernel
     basis_type : Optional[str]
-        Type of the basis functions
+        Filter basis, one of ``"piecewise linear"`` (default), ``"harmonic"``, ``"zernike"``
+        or ``"fourier-bessel"``, see :func:`~torch_harmonics.filter_basis.get_filter_basis`.
     basis_norm_mode : Optional[str]
-        Mode for basis normalization
+        Normalization of the basis functions, one of ``"nodal"`` (default), ``"modal"``,
+        ``"mean"``, ``"support"``, ``"geometric"`` or ``"none"``.
     groups : Optional[int]
         Number of groups
     bias : Optional[bool]
         Whether to use bias
     theta_cutoff : Optional[float]
-        Theta cutoff for the filter basis functions
+        Angular radius of the filter support, in radians. If None (default), one node spacing
+        of ``grid_out``, see :func:`torch_harmonics.truncate_support`.
     optimized_kernel : Optional[bool]
         Whether to use the optimized kernel (if available)
     fused : Optional[bool]
         When True, recomputes the K-expanded intermediate ``(B, C, K, H, W)`` in backward
         instead of storing it: K times less activation memory for one extra sparse
         contraction. Has no effect with the torch reference.
+
+    Raises
+    ------
+    ValueError
+        On a pair of regular grids, if ``nlon_in`` is not an integer multiple of ``nlon_out``.
 
     References
     ----------
@@ -1090,17 +1099,25 @@ class DiscreteContinuousConvTransposeS2(DiscreteContinuousConv):
     kernel_shape : Union[int, Tuple[int], Tuple[int, int]]
         Shape of the kernel
     basis_type : Optional[str]
-        Type of the basis functions
+        Filter basis, one of ``"piecewise linear"`` (default), ``"harmonic"``, ``"zernike"``
+        or ``"fourier-bessel"``, see :func:`~torch_harmonics.filter_basis.get_filter_basis`.
     basis_norm_mode : Optional[str]
-        Mode for basis normalization
+        Normalization of the basis functions, one of ``"nodal"`` (default), ``"modal"``,
+        ``"mean"``, ``"support"``, ``"geometric"`` or ``"none"``.
     groups : Optional[int]
         Number of groups
     bias : Optional[bool]
         Whether to use bias
     theta_cutoff : Optional[float]
-        Theta cutoff for the filter basis functions
+        Angular radius of the filter support, in radians. If None (default), one node spacing
+        of ``grid_in``, see :func:`torch_harmonics.truncate_support`.
     optimized_kernel : Optional[bool]
         Whether to use the optimized kernel (if available)
+
+    Raises
+    ------
+    ValueError
+        On a pair of regular grids, if ``nlon_out`` is not an integer multiple of ``nlon_in``.
 
     References
     ----------

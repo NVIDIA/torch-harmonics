@@ -29,6 +29,10 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""
+Neighborhood attention on the 2-sphere: :class:`NeighborhoodAttentionS2`, attention restricted
+to a geodesic disk around each output point, on regular and ragged (e.g. HEALPix) grids.
+"""
 
 import math
 import warnings
@@ -103,20 +107,30 @@ class NeighborhoodAttentionS2(BackendSelectionMixin, nn.Module):
     theta_cutoff : float, optional
         Angular radius of the geodesic neighborhood disk, in radians. Input points
         farther than this from an output location are excluded from its attention.
-        If None (default), it is set to one latitudinal grid spacing of the coarser
-        of the input and output grids, see
+        If None (default), it is set to the node spacing
+        (:attr:`~torch_harmonics.grid.PointSetS2.max_node_spacing`) of the coarser of the
+        input and output grids, the one with fewer points, see
         :func:`torch_harmonics.truncate_support`. Must be positive.
-    k_channels : int
-        number of dimensions for interior inner product in the attention matrix (corresponds to kdim in MHA in PyTorch)
+    k_channels : int, optional
+        number of channels of the queries and keys, i.e. of the inner product in the attention
+        matrix (corresponds to kdim in MHA in PyTorch). Defaults to ``in_channels``.
     out_channels : int, optional
-        number of dimensions for interior inner product in the attention matrix (corresponds to vdim in MHA in PyTorch)
+        number of channels of the values and of the output (corresponds to vdim in MHA in
+        PyTorch). Defaults to ``in_channels``.
     optimized_kernel : Optional[bool]
         Whether to use the optimized kernel (if available)
+
+    Raises
+    ------
+    ValueError
+        On a pair of regular grids, if neither of ``nlon_in`` and ``nlon_out`` is an integer
+        multiple of the other.
 
     Notes
     -----
     Gradients taken with ``create_graph=True``, as in a gradient penalty or a Hessian-vector
-    product, are differentiable on every backend except the distributed ring, which raises. Their
+    product, are differentiable on every backend except the distributed regular-grid ones
+    (ring and all-gather K/V exchange), which raise. Their
     backward runs torch ops over every (output point, neighbour) pair instead of the kernels, so it
     needs roughly the mean neighbourhood size times the memory of the first-order backward.
     First-order gradients still come from the kernels.

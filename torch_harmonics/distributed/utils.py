@@ -56,8 +56,20 @@ _POLAR_GROUP_STARTED = False
 
 class _DistributedConfig:
     """
-    Module-level configuration for torch_harmonics.distributed.
-    Env vars are used as defaults but can be overridden programmatically, e.g.:
+    Module-level configuration of torch_harmonics.distributed, exported as ``config``.
+
+    Attributes
+    ----------
+    debug : bool
+        If ``True``, the distributed transposes and gathers check the split sizes they
+        are given against the actual shard shapes on every rank, at the cost of an extra
+        all-gather per call. Defaults to the environment variable
+        ``TORCH_HARMONICS_DISTRIBUTED_DEBUG`` (``"1"`` enables it) until set
+        programmatically.
+
+    Examples
+    --------
+    ::
 
         from torch_harmonics.distributed import config
         config.debug = True
@@ -251,12 +263,12 @@ def init(polar_process_group, azimuth_process_group, spatial_process_group=None)
 
     Parameters
     ----------
-    polar_process_group : torch.distributed.ProcessGroup
+    polar_process_group : torch.distributed.ProcessGroup or None
         Process group whose members share the same azimuthal index and
-        collectively own all latitude chunks.
-    azimuth_process_group : torch.distributed.ProcessGroup
+        collectively own all latitude chunks. ``None`` if the polar axis is not split.
+    azimuth_process_group : torch.distributed.ProcessGroup or None
         Process group whose members share the same polar index and
-        collectively own all longitude chunks.
+        collectively own all longitude chunks. ``None`` if the azimuth axis is not split.
     spatial_process_group : torch.distributed.ProcessGroup, optional
         A process group holding exactly the ranks of this rank's polar x azimuth block,
         such as one a framework already has, to use instead of creating one. The members
@@ -267,25 +279,31 @@ def init(polar_process_group, azimuth_process_group, spatial_process_group=None)
     Setting up a 2 x 4 process grid on 8 GPUs (2 polar ranks, 4 azimuth
     ranks)::
 
+        import os
+        import torch
         import torch.distributed as dist
         import torch_harmonics.distributed as thd
 
+        torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
         dist.init_process_group(backend="nccl")
         world_rank = dist.get_rank()
         world_size = dist.get_world_size()   # 8
 
         num_polar, num_azimuth = 2, 4
 
+        # every rank creates every group, in the same order, and keeps its own
         # ranks in the same row share a polar index -> azimuth group
-        azimuth_group = dist.new_group(
-            ranks=[r for r in range(world_size)
-                   if r // num_azimuth == world_rank // num_azimuth]
-        )
+        for p in range(num_polar):
+            ranks = list(range(p * num_azimuth, (p + 1) * num_azimuth))
+            group = dist.new_group(ranks=ranks)
+            if world_rank in ranks:
+                azimuth_group = group
         # ranks in the same column share an azimuth index -> polar group
-        polar_group = dist.new_group(
-            ranks=[r for r in range(world_size)
-                   if r % num_azimuth == world_rank % num_azimuth]
-        )
+        for a in range(num_azimuth):
+            ranks = list(range(a, world_size, num_azimuth))
+            group = dist.new_group(ranks=ranks)
+            if world_rank in ranks:
+                polar_group = group
 
         thd.init(polar_group, azimuth_group)
     """

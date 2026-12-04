@@ -29,6 +29,12 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""Resampling of fields between grids on the sphere.
+
+Provides :class:`ResampleS2`, bilinear (or angle-aware) interpolation between any two
+ring-structured grids, regular or HEALPix.
+"""
+
 import math
 from typing import Optional
 
@@ -246,12 +252,15 @@ class ResampleS2(nn.Module):
 
     Parameters
     ----------
-    grid_in : RegularGridS2 or HealpixGrid
-        Descriptor of the input grid; it carries the resolution as well as the
-        quadrature rule. A field on a :class:`~torch_harmonics.healpix.HealpixGrid` is flat,
-        ``(..., npix)``.
-    grid_out : RegularGridS2 or HealpixGrid
-        Descriptor of the output grid. Either side may be a regular grid or a HEALPix grid.
+    grid_in : GridS2
+        Descriptor of the input grid, any ring-structured :class:`~torch_harmonics.grid.GridS2`
+        (a regular or a HEALPix grid); it carries the resolution as well as the quadrature
+        rule. A field on a :class:`~torch_harmonics.healpix.HealpixGrid` is flat,
+        ``(..., npix)``. A :class:`~torch_harmonics.radial.SphericalProductGrid` resamples
+        every shell alike; ``grid_out`` must then be a product grid on the same radial grid.
+    grid_out : GridS2
+        Descriptor of the output grid, any :class:`~torch_harmonics.grid.GridS2`. Either side
+        may be a regular grid or a HEALPix grid.
     mode : str, optional
         Interpolation mode (``"bilinear"``, ``"bilinear-spherical"``), by default
         ``"bilinear"``.  See above for a description of each mode.
@@ -446,14 +455,14 @@ class ResampleS2(nn.Module):
         Parameters
         ----------
         x : torch.Tensor
-            Input signal of shape ``(..., nlat_in, nlon_in)``. Resampling acts on the
-            last two (spatial) dimensions; any leading batch/channel dimensions are
-            preserved.
+            Input signal of shape ``(..., *grid_in.shape)``: ``(..., nlat_in, nlon_in)`` on a
+            regular grid, ``(..., npix)`` on HEALPix, with the radial axis ``nr`` in front of
+            them on a product grid. Any leading batch/channel dimensions are preserved.
 
         Returns
         -------
         torch.Tensor
-            Resampled signal of shape ``(..., nlat_out, nlon_out)``.
+            Resampled signal of shape ``(..., *grid_out.shape)``, laid out alike.
         """
         check_field(x, self.grid_in, radial=self.radial)
 

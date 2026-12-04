@@ -29,6 +29,12 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""
+Spatially distributed (model-parallel) versions of the torch-harmonics layers, which split
+fields across a polar x azimuth process grid set up by :func:`init`, and the communication
+primitives they are built from.
+"""
+
 # we need this in order to enable distributed
 from .distributed_attention import DistributedAttentionS2, DistributedNeighborhoodAttentionS2
 from .distributed_convolution import DistributedDiscreteContinuousConvS2, DistributedDiscreteContinuousConvTransposeS2

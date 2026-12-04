@@ -29,6 +29,12 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""Associated Legendre functions.
+
+:func:`legpoly` and :func:`dlegpoly` evaluate the normalized associated Legendre functions and
+the derivative tables of the vector SHT; cached grid-keyed variants feed the SHT tables.
+"""
+
 import math
 from typing import Optional
 
@@ -76,10 +82,11 @@ def legpoly(
     mmin: Optional[int] = 0,
     lmin: Optional[int] = 0,
 ) -> torch.Tensor:
-    """
-    Computes the values of (-1)^m c^l_m P^l_m(x) at the positions specified by x.
-    The resulting tensor has shape (mmax - mmin, lmax - lmin, len(x)). The Condon-Shortley
-    Phase (-1)^m can be turned off optionally.
+    r"""
+    Computes the values of :math:`(-1)^m c^l_m P^l_m(x)` at the positions specified by ``x``,
+    with :math:`x = \cos\theta` for colatitude :math:`\theta`.
+    The resulting tensor has shape ``(mmax - mmin, lmax - lmin, len(x))``. The Condon-Shortley
+    phase :math:`(-1)^m` can be turned off optionally.
 
     The three-term recurrence has a sequential dependence in degree ``l`` (each ``l``
     reads ``l-1`` and ``l-2``), but for fixed ``l`` all orders ``m`` are independent;
@@ -105,13 +112,18 @@ def legpoly(
     lmax : int
         Maximum degree of the spherical harmonics (exclusive)
     x : torch.Tensor
-        Tensor of positions at which to evaluate the Legendre polynomials
+        Positions :math:`x = \cos\theta \in [-1, 1]` at which to evaluate the Legendre polynomials
     norm : Optional[str]
-        Normalization of the Legendre polynomials
+        Normalization of the Legendre polynomials, by default ``"ortho"``: ``"ortho"`` for the
+        orthonormal spherical harmonics, ``"unnorm"`` scales them by :math:`\sqrt{4\pi}`
+        (:math:`1/\sqrt{4\pi}` if ``inverse``), and ``"schmidt"`` additionally divides by
+        :math:`\sqrt{2l + 1}` (multiplies if ``inverse``). Any other value is treated like
+        ``"unnorm"``.
     inverse : Optional[bool]
-        Whether to compute the inverse Legendre polynomials
+        Whether to compute the table of the synthesis (inverse SHT) rather than the analysis;
+        it differs only for ``norm`` other than ``"ortho"``, see above
     csphase : Optional[bool]
-        Whether to apply the Condon-Shortley phase (-1)^m
+        Whether to apply the Condon-Shortley phase :math:`(-1)^m`
     mmin : Optional[int]
         First order to store, by default 0
     lmin : Optional[int]
@@ -286,10 +298,10 @@ def dlegpoly(
     lmin: Optional[int] = 0,
 ) -> torch.Tensor:
     r"""
-    Computes the values of the derivatives $\frac{d}{d \theta} P^m_l(\cos \theta)$ as well as
-    $\frac{1}{\sin \theta} P^m_l(\cos \theta)$ (with the implicit $-jm$ factor stripped),
-    needed for the vector spherical harmonics. The resulting tensor has shape
-    (2, mmax - mmin, lmax - lmin, len(t)).
+    Computes the values of the derivatives :math:`\frac{d}{d \theta} P^m_l(\cos \theta)` as well as
+    :math:`\frac{m}{\sin \theta} P^m_l(\cos \theta)` (the :math:`-jm` factor of the longitude
+    derivative with :math:`-j` stripped), needed for the vector spherical harmonics. The
+    resulting tensor has shape ``(2, mmax - mmin, lmax - lmin, len(t))``.
 
     There is no inter-iteration dependence here -- each entry depends only on values from the
     precomputed associated Legendre table -- so both ``m`` and ``l`` axes are vectorized at once.
@@ -305,13 +317,14 @@ def dlegpoly(
     lmax : int
         Maximum degree of the spherical harmonics (exclusive)
     t : torch.Tensor
-        Tensor of positions at which to evaluate the Legendre polynomials
+        Colatitudes :math:`\theta \in [0, \pi]` in radians at which to evaluate, unlike the
+        :math:`x = \cos\theta` of :func:`legpoly`
     norm : Optional[str]
-        Normalization of the Legendre polynomials
+        Normalization of the Legendre polynomials, see :func:`legpoly`
     inverse : Optional[bool]
-        Whether to compute the inverse Legendre polynomials
+        Whether to compute the table of the synthesis rather than the analysis, see :func:`legpoly`
     csphase : Optional[bool]
-        Whether to apply the Condon-Shortley phase (-1)^m
+        Whether to apply the Condon-Shortley phase :math:`(-1)^m`
     mmin : Optional[int]
         First order to store, by default 0
     lmin : Optional[int]
