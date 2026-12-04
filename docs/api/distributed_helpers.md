@@ -44,6 +44,22 @@ walkthrough.
    spatial_rank_grid
 ```
 
+## Parameter gradients
+
+Each spatial rank's backward pass leaves only its own points' contribution in a
+parameter's gradient; `reduce_parameter_gradients` completes them before the
+optimizer step.
+
+```{eval-rst}
+.. currentmodule:: torch_harmonics.distributed
+
+.. autosummary::
+   :toctree: generated
+   :nosignatures:
+
+   reduce_parameter_gradients
+```
+
 ## Data partitioning
 
 ```{eval-rst}

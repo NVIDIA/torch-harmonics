@@ -37,6 +37,7 @@ from .distributed_random_fields import DistributedGaussianRandomFieldS2
 from .distributed_resample import DistributedResampleS2
 from .distributed_sht import DistributedInverseRealSHT, DistributedInverseRealVectorSHT, DistributedRealSHT, DistributedRealVectorSHT
 from .distributed_spectral_convolution import DistributedSpectralConvS2
+from .gradients import reduce_parameter_gradients
 from .primitives import (
     PolarHaloPlan,
     RingHandle,
