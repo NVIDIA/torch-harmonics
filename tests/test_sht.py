@@ -707,6 +707,37 @@ class TestLowPrecisionTransforms(unittest.TestCase):
                     failed.append(check)
         self.assertEqual(failed, [], f"low-precision transform does not match float32 in: {', '.join(failed)}")
 
+    @parameterized.expand(
+        [
+            # grid, shape, vector, dtype, autocast
+            [grid, shape, vector, dtype, autocast]
+            for grid, shape in (("legendre-gauss", (8, 16)), ("healpix", (4,)))
+            for vector in (False, True)
+            for dtype in (torch.bfloat16, torch.float16)
+            for autocast in (True, False)
+        ],
+        skip_on_empty=True,
+    )
+    def test_contraction_runs_in_low_precision(self, grid_type, shape, vector, dtype, autocast):
+        """The forward Legendre contraction runs in the autocast dtype, or the input's, even where the FFT ran in float32."""
+        if dtype == torch.float16 and self.device.type != "cuda":
+            raise unittest.SkipTest("float16 FFTs run on CUDA only")
+        grid = make_grid(grid_type, shape)
+        forward = (th.RealVectorSHT if vector else th.RealSHT)(grid).to(self.device)
+        field = torch.randn(2, *((2,) if vector else ()), *grid.shape, device=self.device)
+        seen = []
+
+        def record(x, *args, **kwargs):
+            out = contraction(x, *args, **kwargs)
+            seen.append(out.dtype)
+            return out
+
+        contraction = th.sht._analysis_contraction
+        with mock.patch.object(th.sht, "_analysis_contraction", record):
+            with torch.autocast(self.device.type, dtype=dtype, enabled=autocast):
+                forward(field if autocast else field.to(dtype))
+        self.assertTrue(seen and all(d == dtype for d in seen), f"the contraction ran in {seen}, not {dtype}")
+
 
 @parameterized_class(("device"), _devices)
 class TestSphericalHarmonicsFunctions(unittest.TestCase):

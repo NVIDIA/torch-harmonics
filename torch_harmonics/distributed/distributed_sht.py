@@ -439,6 +439,7 @@ class DistributedRealSHT(SharedBufferMixin, nn.Module):
         return coeffs
 
     def _analyze(self, x: torch.Tensor) -> torch.Tensor:
+        dtype = x.dtype
 
         # the azimuth transposes below redistribute the leading (channel/batch) axis, so it
         # must be at least as large as the azimuth group. Flatten all leading dims into that
@@ -472,7 +473,10 @@ class DistributedRealSHT(SharedBufferMixin, nn.Module):
         x = _polar_gather(self, x, -3, self.lat_shapes)
 
         # transpose to put the contraction dim (nlat) on the fast axis
-        x = _real_and_imaginary(x.transpose(-1, -2))
+        # back to the input's precision: the FFT may have run in float32 (bfloat16, which has no
+        # complex counterpart, and float16 on HEALPix), but the contraction runs in the precision
+        # of the input, or in the autocast dtype under autocast
+        x = _real_and_imaginary(x.transpose(-1, -2)).to(dtype)
 
         # Legendre-Gauss quadrature: contraction over this rank's k=nlat chunk, block by block
         out = _analysis_contraction(x, [w.to(x.dtype) for w in _blocks(self)], self._layout, self.lmax)
@@ -895,6 +899,7 @@ class DistributedRealVectorSHT(SharedBufferMixin, nn.Module):
         return coeffs
 
     def _analyze(self, x: torch.Tensor) -> torch.Tensor:
+        dtype = x.dtype
 
         # a product field is (..., 2, nr, *spatial); the radial axis moves in front of the
         # component one, where it is just another leading axis, and back at the end
@@ -931,7 +936,10 @@ class DistributedRealVectorSHT(SharedBufferMixin, nn.Module):
         x = _polar_gather(self, x, -4, self.lat_shapes)
 
         # transpose to put the contraction dim (nlat) on the fast axis
-        x = _real_and_imaginary(x.transpose(-1, -2))
+        # back to the input's precision: the FFT may have run in float32 (bfloat16, which has no
+        # complex counterpart, and float16 on HEALPix), but the contraction runs in the precision
+        # of the input, or in the autocast dtype under autocast
+        x = _real_and_imaginary(x.transpose(-1, -2)).to(dtype)
 
         # one contraction per block and derivative table; xc_* holds component c contracted
         # with the first derivative table, zc_* with the second

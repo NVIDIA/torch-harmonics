@@ -630,12 +630,11 @@ class RealSHT(SharedBufferMixin, nn.Module):
 
     .. note::
         This module uses **cuFFT** (via :func:`torch.fft.rfft`) to compute the
-        longitudinal Fourier transform. Under autocast the Legendre contraction runs in the
-        autocast dtype; without it, in the precision of its operands. The FFT runs in the
-        precision of its input, except that **bfloat16**, which has no complex counterpart,
-        and float16 on HEALPix are transformed in float32. So under bfloat16 autocast the
-        coefficients are complex64 and the fields float32, and a bfloat16 input without
-        autocast is transformed in float32 throughout. In **float16** cuFFT takes only
+        longitudinal Fourier transform. In **float16** and **bfloat16** the Legendre
+        contraction runs in the low precision: the autocast dtype under autocast, otherwise
+        the input's. The FFT runs in the input's precision, except that bfloat16, which has
+        no complex counterpart, and float16 on HEALPix are transformed in float32; bfloat16
+        coefficients are complex64 and bfloat16 fields float32. In float16 cuFFT takes only
         lengths that are a **power of two**; on a regular grid whose ``nlon`` is not one, run
         the module outside float16 autocast (see :ref:`sht-precision` for every case)::
 
@@ -774,6 +773,7 @@ class RealSHT(SharedBufferMixin, nn.Module):
         return _complex(re.contiguous(), im.contiguous())
 
     def _analyze(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        dtype = x.dtype
         # Fourier transform in longitude. The 2*pi scale factor is folded into the
         # quadrature weights. The Nyquist bin combines the two signs of that order.
         if self.ring_fft is None:
@@ -784,7 +784,10 @@ class RealSHT(SharedBufferMixin, nn.Module):
 
         # transpose to put the contraction dim (nlat) on the fast axis, real and imaginary
         # parts stacked so that each block is one contraction
-        x = _real_and_imaginary(x.transpose(-1, -2))
+        # back to the input's precision: the FFT may have run in float32 (bfloat16, which has no
+        # complex counterpart, and float16 on HEALPix), but the contraction runs in the precision
+        # of the input, or in the autocast dtype under autocast
+        x = _real_and_imaginary(x.transpose(-1, -2)).to(dtype)
 
         # Legendre-Gauss quadrature: contract over k=nlat (stride-1 in both operands)
         out = _analysis_contraction(x, [w.to(x.dtype) for w in _blocks(self)], self._layout, self.lmax)
@@ -851,12 +854,11 @@ class InverseRealSHT(SharedBufferMixin, nn.Module):
 
     .. note::
         This module uses **cuFFT** (via :func:`torch.fft.irfft`) to compute the
-        longitudinal Fourier transform. Under autocast the Legendre contraction runs in the
-        autocast dtype; without it, in the precision of its operands. The FFT runs in the
-        precision of its input, except that **bfloat16**, which has no complex counterpart,
-        and float16 on HEALPix are transformed in float32. So under bfloat16 autocast the
-        coefficients are complex64 and the fields float32, and a bfloat16 input without
-        autocast is transformed in float32 throughout. In **float16** cuFFT takes only
+        longitudinal Fourier transform. In **float16** and **bfloat16** the Legendre
+        contraction runs in the low precision: the autocast dtype under autocast, otherwise
+        the input's. The FFT runs in the input's precision, except that bfloat16, which has
+        no complex counterpart, and float16 on HEALPix are transformed in float32; bfloat16
+        coefficients are complex64 and bfloat16 fields float32. In float16 cuFFT takes only
         lengths that are a **power of two**; on a regular grid whose ``nlon`` is not one, run
         the module outside float16 autocast (see :ref:`sht-precision` for every case)::
 
@@ -1079,12 +1081,11 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
 
     .. note::
         This module uses **cuFFT** (via :func:`torch.fft.rfft`) to compute the
-        longitudinal Fourier transform. Under autocast the Legendre contraction runs in the
-        autocast dtype; without it, in the precision of its operands. The FFT runs in the
-        precision of its input, except that **bfloat16**, which has no complex counterpart,
-        and float16 on HEALPix are transformed in float32. So under bfloat16 autocast the
-        coefficients are complex64 and the fields float32, and a bfloat16 input without
-        autocast is transformed in float32 throughout. In **float16** cuFFT takes only
+        longitudinal Fourier transform. In **float16** and **bfloat16** the Legendre
+        contraction runs in the low precision: the autocast dtype under autocast, otherwise
+        the input's. The FFT runs in the input's precision, except that bfloat16, which has
+        no complex counterpart, and float16 on HEALPix are transformed in float32; bfloat16
+        coefficients are complex64 and bfloat16 fields float32. In float16 cuFFT takes only
         lengths that are a **power of two**; on a regular grid whose ``nlon`` is not one, run
         the module outside float16 autocast (see :ref:`sht-precision` for every case)::
 
@@ -1219,6 +1220,7 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
         return _complex(re, im)
 
     def _analyze(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        dtype = x.dtype
         # Fourier transform in longitude, per component. The 2*pi scale factor is folded
         # into the quadrature weights. The Nyquist bin combines the two signs of that order.
         if self.ring_fft is None:
@@ -1229,7 +1231,10 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
 
         # transpose to put the contraction dim (nlat) on the fast axis, real and imaginary
         # parts stacked so that each block is one contraction per derivative table
-        x = _real_and_imaginary(x.transpose(-1, -2))
+        # back to the input's precision: the FFT may have run in float32 (bfloat16, which has no
+        # complex counterpart, and float16 on HEALPix), but the contraction runs in the precision
+        # of the input, or in the autocast dtype under autocast
+        x = _real_and_imaginary(x.transpose(-1, -2)).to(dtype)
 
         # the component axis, in front of the radial one on a product grid
         cdim = -3 if self.radial is None else -4
@@ -1317,12 +1322,11 @@ class InverseRealVectorSHT(SharedBufferMixin, nn.Module):
 
     .. note::
         This module uses **cuFFT** (via :func:`torch.fft.irfft`) to compute the
-        longitudinal Fourier transform. Under autocast the Legendre contraction runs in the
-        autocast dtype; without it, in the precision of its operands. The FFT runs in the
-        precision of its input, except that **bfloat16**, which has no complex counterpart,
-        and float16 on HEALPix are transformed in float32. So under bfloat16 autocast the
-        coefficients are complex64 and the fields float32, and a bfloat16 input without
-        autocast is transformed in float32 throughout. In **float16** cuFFT takes only
+        longitudinal Fourier transform. In **float16** and **bfloat16** the Legendre
+        contraction runs in the low precision: the autocast dtype under autocast, otherwise
+        the input's. The FFT runs in the input's precision, except that bfloat16, which has
+        no complex counterpart, and float16 on HEALPix are transformed in float32; bfloat16
+        coefficients are complex64 and bfloat16 fields float32. In float16 cuFFT takes only
         lengths that are a **power of two**; on a regular grid whose ``nlon`` is not one, run
         the module outside float16 autocast (see :ref:`sht-precision` for every case)::
 
