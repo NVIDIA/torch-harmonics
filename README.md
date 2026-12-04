@@ -58,6 +58,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 torch-harmonics implements differentiable signal processing on the sphere. This includes differentiable implementations of the spherical harmonic transforms, vector spherical harmonic transforms and discrete-continuous convolutions on the sphere. The package was originally implemented to enable Spherical Fourier Neural Operators (SFNO) [1]. A description of the library as a whole is given in [7].
 
+> **Upgrading from 0.9?** Version 1.0 changes how most layers are built, and some defaults. The [migration guide](https://nvidia.github.io/torch-harmonics/migration.html) lists what to change in your code and what to check in results and checkpoints.
+
 <div align="center">
 <img src="https://raw.githubusercontent.com/NVIDIA/torch-harmonics/main/images/overview.png" width="760">
 </div>
