@@ -45,8 +45,6 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 torch-harmonics implements differentiable signal processing and machine learning on the sphere in PyTorch. The package was originally implemented to enable Spherical Fourier Neural Operators (SFNO) [1]; a description of the library as a whole is given in [7]. Full documentation, with guides, tutorials and the API reference, is at [nvidia.github.io/torch-harmonics](https://nvidia.github.io/torch-harmonics/).
 
-> **Upgrading from 0.x?** Version 1.0 changes most constructors: layers take a grid descriptor instead of `nlat, nlon, grid="..."`, and several names moved. The [Changelog](Changelog.md) lists every breaking change.
-
 <div align="center">
 <img src="https://raw.githubusercontent.com/NVIDIA/torch-harmonics/main/images/overview.png" width="760">
 </div>
@@ -72,7 +70,6 @@ torch-harmonics has been used to implement a variety of differentiable PDE solve
     </tr>
 </table>
 </div>
-
 
 ## Installation
 
