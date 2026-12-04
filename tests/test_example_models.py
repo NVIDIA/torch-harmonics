@@ -149,6 +149,19 @@ class TestExampleModels(unittest.TestCase):
         with self.assertRaises(TypeError):
             SphericalFourierNeuralOperator("equiangular", _LATENT)
 
+    @parameterized.expand(
+        [
+            ("lsno", lambda: LocalSphericalNeuralOperator(_GRID, _LATENT, in_chans=2, out_chans=3, embed_dim=8, num_layers=2, filter_basis_type="morlet")),
+            ("s2transformer", lambda: SphericalTransformer(_GRID, _LATENT, in_chans=2, out_chans=3, embed_dim=8, num_layers=1, filter_basis_type="morlet")),
+            ("s2unet", lambda: SphericalUNet(_GRID, _PYRAMID, in_chans=2, out_chans=3, embed_dims=[4, 8], depths=[1, 1], filter_basis_type="morlet")),
+            ("s2segformer", lambda: SphericalSegformer(_GRID, _PYRAMID, in_chans=2, out_chans=3, embed_dims=[4, 8], heads=[1, 2], depths=[1, 1], filter_basis_type="morlet")),
+        ]
+    )
+    def test_the_removed_morlet_basis_names_its_replacement(self, name, build):
+        """The models reject the removed "morlet" basis with the library's message, not a KeyError of their own."""
+        with self.assertRaisesRegex(ValueError, "use 'harmonic'"):
+            build()
+
     def test_a_pyramid_needs_one_grid_per_stage(self):
         with self.assertRaises(ValueError):
             SphericalUNet(_GRID, _PYRAMID[:1], embed_dims=[4, 8], depths=[1, 1])

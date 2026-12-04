@@ -283,16 +283,6 @@ def truncate_support(grid: PointSetS2, theta_cutoff: Optional[float] = None, sca
         If the resulting radius is not positive, whether it came from an explicit
         *theta_cutoff* or from a non-positive *scale* applied to the default.
 
-    Warns
-    -----
-    UserWarning
-        On a latitude-longitude grid whose default differs from the
-        ``pi / (nlat - 1)`` heuristic used before v1.0.0. That happens when its
-        nodes are not uniform in :math:`\theta`, or when its in-ring spacing
-        exceeds its latitudinal one -- on an equiangular grid, when ``nlon`` is
-        below about ``2 * (nlat - 1)``. Ragged grids had no earlier default and do
-        not warn.
-
     See Also
     --------
     truncate_sht : The spectral counterpart.

@@ -485,5 +485,5 @@ class TestFilterBasisEquality(unittest.TestCase):
 
     def test_the_morlet_alias_is_removed(self):
         """'morlet', the unnormalized harmonic basis, is no longer a basis type; the error names the replacements."""
-        with self.assertRaisesRegex(ValueError, "harmonic.*normalize=False"):
+        with self.assertRaisesRegex(ValueError, "use 'harmonic'"):
             get_filter_basis(kernel_shape=(3, 3), basis_type="morlet")

@@ -37,12 +37,17 @@ import torch.nn as nn
 
 from torch_harmonics import AttentionS2, DiscreteContinuousConvS2, InverseRealSHT, NeighborhoodAttentionS2, RealSHT, ResampleS2
 from torch_harmonics.examples.models._layers import MLP, DropPath, LayerNorm, LearnablePositionEmbedding, SequencePositionEmbedding, SpectralPositionEmbedding
+from torch_harmonics.filter_basis import get_filter_basis
 from torch_harmonics.grid import require_regular_grid
 
 
 # heuristic for finding theta_cutoff
 def _compute_cutoff_radius(nlat, kernel_shape, basis_type):
     theta_cutoff_factor = {"piecewise linear": 0.5, "harmonic": 0.5, "zernike": math.sqrt(2.0)}
+    if basis_type not in theta_cutoff_factor:
+        # let the library reject an unknown or removed basis type with its own message, e.g. the
+        # replacement of "morlet", rather than with a KeyError here
+        get_filter_basis(kernel_shape, basis_type)
 
     return (kernel_shape[0] + 1) * theta_cutoff_factor[basis_type] * math.pi / float(nlat - 1)
 

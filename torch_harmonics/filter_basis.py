@@ -202,8 +202,8 @@ def get_filter_basis(kernel_shape: Union[int, Tuple[int], Tuple[int, int]], basi
         return FourierBesselFilterBasis(kernel_shape=kernel_shape)
     elif basis_type == "morlet":
         raise ValueError(
-            "basis_type='morlet' was removed in v1.0.0; use 'harmonic', its L2-normalized form, or "
-            "HarmonicFilterBasis(kernel_shape, normalize=False) for the unnormalized basis 'morlet' gave."
+            "basis_type='morlet' was removed in v1.0.0; use 'harmonic', its L2-normalized form. The unnormalized basis "
+            "'morlet' gave is HarmonicFilterBasis(kernel_shape, normalize=False), which the layers do not take."
         )
     else:
         raise ValueError(f"Unknown basis_type {basis_type}")
