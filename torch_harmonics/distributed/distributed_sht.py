@@ -45,6 +45,7 @@ from torch_harmonics.sht import (
     _analysis_contraction,
     _analysis_weights,
     _blocks,
+    _complex_dtype_parts,
     _components,
     _dense_table,
     _extended_folded_analysis,
@@ -483,7 +484,7 @@ class DistributedRealSHT(SharedBufferMixin, nn.Module):
         # reduction to begin with.
         out = torch.stack((out_re, out_im), dim=-1)
         out = _polar_complete(self, out, -4, num_chans, self.l_shapes)
-        x = torch.view_as_complex(out.contiguous())
+        x = torch.view_as_complex(_complex_dtype_parts(out).contiguous())
 
         # drop padding and restore the original leading dims
         x = unpad_and_unflatten_leading_dims(x, lead_shape, lead_size)
@@ -702,7 +703,7 @@ class DistributedInverseRealSHT(SharedBufferMixin, nn.Module):
         # DistributedRealSHT._analyze for why the collective cannot take complex input)
         out = torch.stack((out_re, out_im), dim=-1)
         out = _polar_complete(self, out, -4, num_chans, self.lat_shapes)
-        x = torch.view_as_complex(out.contiguous())
+        x = torch.view_as_complex(_complex_dtype_parts(out).contiguous())
 
         if self.ring_fft is None:
             # transpose: after this, channels are split and m is local
@@ -954,7 +955,7 @@ class DistributedRealVectorSHT(SharedBufferMixin, nn.Module):
         # DistributedRealSHT._analyze for why the collective cannot take complex input)
         out = torch.stack((out_re, out_im), dim=-1)
         out = _polar_complete(self, out, -5, num_chans, self.l_shapes)
-        x = torch.view_as_complex(out.contiguous())
+        x = torch.view_as_complex(_complex_dtype_parts(out).contiguous())
 
         # drop padding and restore the original leading dims
         x = unpad_and_unflatten_leading_dims(x, lead_shape, lead_size, num_trailing_dims=3)
@@ -1158,7 +1159,7 @@ class DistributedInverseRealVectorSHT(SharedBufferMixin, nn.Module):
         # DistributedRealSHT._analyze for why the collective cannot take complex input)
         out = torch.stack((out_re, out_im), dim=-1)
         out = _polar_complete(self, out, -5, num_chans, self.lat_shapes)
-        x = torch.view_as_complex(out.contiguous())
+        x = torch.view_as_complex(_complex_dtype_parts(out).contiguous())
 
         if self.ring_fft is None:
             # transpose: after this, channels are split and m is local

@@ -641,6 +641,75 @@ class TestSphericalHarmonicTransform(unittest.TestCase):
         _check_compile(self, nlat, nlon, grid, lmax, dtype, vector=False, verbose=verbose)
 
 
+#: ULP budget, of max|ref| in the low-precision dtype, of a transform in float16/bfloat16
+#: against the same transform in float32. Each output entry is one contraction over latitudes
+#: (forward) or degrees (inverse) of operands rounded to that dtype and accumulated in float32,
+#: so the error is about one rounding of the operands, not growing with the contraction length.
+#: Measured on GB10 and CPU: up to 1.3.
+_LOW_PRECISION_ULPS = 3.0
+
+_LOW_PRECISION_CASES = [
+    # grid, shape, vector, dtype, autocast
+    [grid, shape, vector, dtype, autocast]
+    for grid, shape in (("legendre-gauss", (8, 16)), ("equiangular", (9, 16)), ("healpix", (4,)))
+    for vector in (False, True)
+    for dtype in (torch.bfloat16, torch.float16)
+    for autocast in (True, False)
+    # float16 is transformed in float16, where cuFFT takes only lengths that are powers of two,
+    # which a HEALPix grid's rings are not
+    if dtype == torch.bfloat16 or grid != "healpix"
+]
+
+
+@parameterized_class(("device"), _devices)
+class TestLowPrecisionTransforms(unittest.TestCase):
+    """
+    The SHTs in bfloat16 and float16, under autocast or with low-precision inputs, against float32.
+
+    bfloat16 has no complex counterpart and torch.fft takes no bfloat16 input, so its FFTs run in
+    float32 and its coefficients are complex64; the Legendre contractions run in bfloat16.
+    float16 runs throughout in float16, coefficients complex32, on CUDA only.
+    """
+
+    @parameterized.expand(_LOW_PRECISION_CASES, skip_on_empty=True)
+    def test_matches_float32(self, grid_type, shape, vector, dtype, autocast, verbose=False):
+        """Output and input gradient of the forward and inverse transforms, each to a few ULPs of the low-precision dtype."""
+        if dtype == torch.float16 and self.device.type != "cuda":
+            raise unittest.SkipTest("float16 FFTs run on CUDA only")
+        set_seed(333)
+        grid = make_grid(grid_type, shape)
+        forward, inverse = _transforms(grid, None, None, vector)
+        forward, inverse = forward.to(self.device), inverse.to(self.device)
+        lead = (2, 2) if vector else (2,)
+        coeffs = torch.randn(*lead, forward.lmax, forward.mmax, dtype=torch.complex64, device=self.device)
+        field = inverse(coeffs).detach()
+        complex_low = torch.complex32 if dtype == torch.float16 else torch.complex64
+
+        failed = []
+        for name, layer, x in (("forward", forward, field), ("inverse", inverse, coeffs)):
+            proj = torch.randn_like(layer(x))
+            ref_in = x.clone().requires_grad_()
+            ref = layer(ref_in)
+            torch.view_as_real(ref).mul(torch.view_as_real(proj)).sum().backward() if ref.is_complex() else (ref * proj).sum().backward()
+
+            low_in = x if autocast else x.to(dtype if not x.is_complex() else complex_low)
+            low_in = low_in.detach().requires_grad_()
+            with torch.autocast(self.device.type, dtype=dtype, enabled=autocast):
+                out = layer(low_in)
+            out_c = out.to(ref.dtype)
+            torch.view_as_real(out_c).mul(torch.view_as_real(proj)).sum().backward() if out_c.is_complex() else (out_c * proj).sum().backward()
+
+            checks = (
+                (f"{name} output", out_c, ref),
+                (f"{name} input grad", low_in.grad.to(ref_in.grad.dtype), ref_in.grad),
+            )
+            for check, a, b in checks:
+                a, b = (torch.view_as_real(a), torch.view_as_real(b)) if b.is_complex() else (a, b)
+                if not compare_tensors(check, a, b, atol=0.0, rtol=0.0, ulps=_LOW_PRECISION_ULPS, eps_dtype=dtype, verbose=verbose):
+                    failed.append(check)
+        self.assertEqual(failed, [], f"low-precision transform does not match float32 in: {', '.join(failed)}")
+
+
 @parameterized_class(("device"), _devices)
 class TestSphericalHarmonicsFunctions(unittest.TestCase):
     """Test fundamental properties of the real spherical harmonic basis functions.

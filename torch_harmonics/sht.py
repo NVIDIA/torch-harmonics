@@ -489,6 +489,21 @@ def _components(y: torch.Tensor, cdim: int) -> Tuple[Tuple[torch.Tensor, torch.T
     return tuple((y[0].select(cdim, c), y[1].select(cdim, c)) for c in (0, 1))
 
 
+def _complex_dtype_parts(x: torch.Tensor) -> torch.Tensor:
+    """
+    ``x``, real, in a dtype that has a complex counterpart: bfloat16 has none, so it becomes float32.
+
+    The Legendre contractions run in the precision autocast or the input gives them, bfloat16
+    included; only the complex coefficients they are assembled into, and the FFT, need float32.
+    """
+    return x.float() if x.dtype == torch.bfloat16 else x
+
+
+def _complex(re: torch.Tensor, im: torch.Tensor) -> torch.Tensor:
+    """``torch.complex(re, im)``, in complex64 for bfloat16 parts."""
+    return torch.complex(_complex_dtype_parts(re), _complex_dtype_parts(im))
+
+
 def _real_and_imaginary(x: torch.Tensor) -> torch.Tensor:
     """A complex tensor as a real one, with its real and imaginary parts stacked on a new leading axis."""
     return torch.stack((x.real, x.imag))
@@ -615,11 +630,11 @@ class RealSHT(SharedBufferMixin, nn.Module):
 
     .. note::
         This module uses **cuFFT** (via :func:`torch.fft.rfft`) to compute the
-        longitudinal Fourier transform efficiently.  When running in **float16** or
-        **bfloat16** precision, cuFFT requires the transformed dimension (``nlon``)
-        to be a **power of two**.  If your grid does not satisfy this constraint and
-        the module is called inside a :class:`torch.autocast` context, guard it with
-        ``torch.autocast(device_type="cuda", enabled=False)``::
+        longitudinal Fourier transform. In **float16** cuFFT takes only lengths that are a
+        **power of two** (the rings of a HEALPix grid are not). **bfloat16**, which has no
+        complex counterpart, is transformed in float32: the Legendre contraction runs in
+        bfloat16, and the coefficients are complex64 and the fields float32. On a grid cuFFT
+        cannot transform in float16, run the module outside float16 autocast::
 
             with torch.autocast(device_type="cuda", dtype=torch.float16):
                 # ... other half-precision work ...
@@ -753,7 +768,7 @@ class RealSHT(SharedBufferMixin, nn.Module):
         # the ...lm einsum output is non-contiguous (l ends up stride-1, m slow); torch.complex
         # preserves those strides, but inductor's meta kernel for aten.complex predicts a contiguous
         # layout, tripping assert_size_stride under torch.compile(dynamic=False). Force contiguous.
-        return torch.complex(re.contiguous(), im.contiguous())
+        return _complex(re.contiguous(), im.contiguous())
 
     def _analyze(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         # Fourier transform in longitude. The 2*pi scale factor is folded into the
@@ -833,12 +848,11 @@ class InverseRealSHT(SharedBufferMixin, nn.Module):
 
     .. note::
         This module uses **cuFFT** (via :func:`torch.fft.irfft`) to compute the
-        longitudinal inverse Fourier transform efficiently.  When running in
-        **float16** or **bfloat16** precision, cuFFT requires the transformed
-        dimension (``nlon``) to be a **power of two**.  If your grid does not
-        satisfy this constraint and the module is called inside a
-        :class:`torch.autocast` context, guard it with
-        ``torch.autocast(device_type="cuda", enabled=False)``::
+        longitudinal Fourier transform. In **float16** cuFFT takes only lengths that are a
+        **power of two** (the rings of a HEALPix grid are not). **bfloat16**, which has no
+        complex counterpart, is transformed in float32: the Legendre contraction runs in
+        bfloat16, and the coefficients are complex64 and the fields float32. On a grid cuFFT
+        cannot transform in float16, run the module outside float16 autocast::
 
             with torch.autocast(device_type="cuda", dtype=torch.float16):
                 # ... other half-precision work ...
@@ -976,7 +990,7 @@ class InverseRealSHT(SharedBufferMixin, nn.Module):
         out = _synthesis_contraction(x, [p.to(x.dtype) for p in _blocks(self)], self._layout)
         # force contiguous: the einsum output is non-contiguous and inductor's aten.complex meta
         # predicts a contiguous layout, tripping assert_size_stride under torch.compile (see fwd SHT).
-        x = torch.complex(out[0].contiguous(), out[1].contiguous())
+        x = _complex(out[0].contiguous(), out[1].contiguous())
 
         # apply the inverse (real) FFT
         if self.ring_fft is None:
@@ -1059,11 +1073,11 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
 
     .. note::
         This module uses **cuFFT** (via :func:`torch.fft.rfft`) to compute the
-        longitudinal Fourier transform efficiently.  When running in **float16** or
-        **bfloat16** precision, cuFFT requires the transformed dimension (``nlon``)
-        to be a **power of two**.  If your grid does not satisfy this constraint and
-        the module is called inside a :class:`torch.autocast` context, guard it with
-        ``torch.autocast(device_type="cuda", enabled=False)``::
+        longitudinal Fourier transform. In **float16** cuFFT takes only lengths that are a
+        **power of two** (the rings of a HEALPix grid are not). **bfloat16**, which has no
+        complex counterpart, is transformed in float32: the Legendre contraction runs in
+        bfloat16, and the coefficients are complex64 and the fields float32. On a grid cuFFT
+        cannot transform in float16, run the module outside float16 autocast::
 
             with torch.autocast(device_type="cuda", dtype=torch.float16):
                 # ... other half-precision work ...
@@ -1193,7 +1207,7 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
             residual = x - self._synthesis._synthesize_parts(re.transpose(-1, -2).contiguous(), im.transpose(-1, -2).contiguous())
             dre, dim = self._analyze(residual)
             re, im = re + dre, im + dim
-        return torch.complex(re, im)
+        return _complex(re, im)
 
     def _analyze(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         # Fourier transform in longitude, per component. The 2*pi scale factor is folded
@@ -1294,12 +1308,11 @@ class InverseRealVectorSHT(SharedBufferMixin, nn.Module):
 
     .. note::
         This module uses **cuFFT** (via :func:`torch.fft.irfft`) to compute the
-        longitudinal inverse Fourier transform efficiently.  When running in
-        **float16** or **bfloat16** precision, cuFFT requires the transformed
-        dimension (``nlon``) to be a **power of two**.  If your grid does not
-        satisfy this constraint and the module is called inside a
-        :class:`torch.autocast` context, guard it with
-        ``torch.autocast(device_type="cuda", enabled=False)``::
+        longitudinal Fourier transform. In **float16** cuFFT takes only lengths that are a
+        **power of two** (the rings of a HEALPix grid are not). **bfloat16**, which has no
+        complex counterpart, is transformed in float32: the Legendre contraction runs in
+        bfloat16, and the coefficients are complex64 and the fields float32. On a grid cuFFT
+        cannot transform in float16, run the module outside float16 autocast::
 
             with torch.autocast(device_type="cuda", dtype=torch.float16):
                 # ... other half-precision work ...
@@ -1445,7 +1458,7 @@ class InverseRealVectorSHT(SharedBufferMixin, nn.Module):
         # reassemble in real space and apply inverse FFT, see RealVectorSHT.forward
         out_re = torch.stack((srl, trl), dim=cdim)
         out_im = torch.stack((sim, tim), dim=cdim)
-        xs = torch.complex(out_re, out_im)
+        xs = _complex(out_re, out_im)
         if self.ring_fft is None:
             xs = _scale_nyquist(xs, self.nlon, 2.0)
             return irfft(xs, n=self.nlon, dim=-1, norm="forward")
