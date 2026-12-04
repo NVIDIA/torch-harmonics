@@ -344,7 +344,7 @@ keys and values come together is chosen by `kv_exchange`:
 | `kv_exchange`            | Forward                                                                 | Backward                                                                   | Holds per rank                  | Not supported            |
 | ------------------------ | ----------------------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------- | ------------------------ |
 | `"all-gather"` (default) | one all-gather of K and V, one `scaled_dot_product_attention` call      | one reduce-scatter of dK and dV                                            | K and V of the whole input grid | —                        |
-| `"ring"`                 | K and V travel around the spatial group, one block per step, overlapped | K and V travel again, with float32 dK and dV accumulators that return home | K and V of two blocks at a time | dropout, double backward |
+| `"ring"`                 | K and V travel around the spatial group, one block per step, overlapped | K and V travel again, with float32 dK and dV accumulators that return home | K and V of at most four blocks  | dropout, double backward |
 
 With `"all-gather"` attention is one ordinary call of
 `scaled_dot_product_attention`, with everything the serial layer offers: the fused
@@ -352,8 +352,11 @@ kernels, cuDNN for the log-weight mask, dropout, autocast. Every rank then holds
 the keys and values of the whole input grid, though never the attention scores
 beyond what the fused kernels hold.
 
-With `"ring"` no rank ever holds more than its own block of keys and values and the
-one in flight: every step attends to one block, with the fused kernel SDPA would
+With `"ring"` no rank holds the keys and values of the whole grid, only a few blocks:
+its own, which the backward needs, the one it attends to, the one in flight, and,
+for a moment as each hop completes, a copy of the received block, so at most four
+blocks with three or more spatial ranks (the backward carries float32 dK and dV
+accumulators along with them). Every step attends to one block, with the fused kernel SDPA would
 pick (cuDNN first with the mask), and the partial outputs are merged by the
 log-sum-exps of their blocks. Each hop is posted before the step's attention and so
 overlaps it. The backward runs the kernels' backward per block, with the merged

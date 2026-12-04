@@ -197,7 +197,8 @@ class DistributedAttentionS2(AttentionS2):
 
     With ``"ring"`` the blocks of keys and values travel around the spatial group instead,
     one hop per step, each hop overlapping the attention to the block before it, so that a
-    rank holds at most two blocks. Every step attends to one block with the fused kernel
+    rank holds a few blocks rather than the whole grid: its own, the one it attends to, the
+    one in flight, and briefly a copy of the received one, at most four. Every step attends to one block with the fused kernel
     SDPA would choose, cuDNN first with the mask, and the partial outputs are merged by
     their blocks' log-sum-exps. The backward walks the ring again, running the kernels'
     backward per block with the merged output and log-sum-exp, and the gradients of every

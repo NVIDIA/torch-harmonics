@@ -83,6 +83,24 @@ def _cases():
     return cases
 
 
+def _skip_unless_available(backends, device):
+    """
+    Skip a case that allows only cuDNN attention or only FlashAttention where that kernel
+    cannot run; the fallback and math cases run everywhere.
+    """
+    if backends == "flash" and torch.cuda.get_device_capability(device) < (8, 0):
+        raise unittest.SkipTest("FlashAttention needs sm_80 or newer")
+    if backends == "cudnn":
+        # whether cuDNN attention runs here (it needs sm_80 and cuDNN 9) is SDPA's to decide;
+        # ask it with a masked call rather than duplicating its checks
+        q = torch.randn(1, 1, 8, 16, device=device, dtype=torch.bfloat16)
+        try:
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                F.scaled_dot_product_attention(q, q, q, attn_mask=torch.zeros(1, 1, 1, 8, device=device, dtype=torch.bfloat16))
+        except RuntimeError:
+            raise unittest.SkipTest("cuDNN attention is not available on this device")
+
+
 def _ulps(dtype):
     """
     ULP budget, of max|ref| in ``dtype``, against float64 SDPA. The fused kernels accumulate
@@ -98,6 +116,8 @@ class TestSdpaLse(unittest.TestCase):
     @parameterized.expand(_cases(), skip_on_empty=True)
     def test_blocks_match_sdpa(self, device, dtype, masked, backends, nq=200, blocks=(97, 150, 64), batch=2, heads=4, channels=64):
         """Merged output and per-block gradients against float64 SDPA over all keys."""
+        if device == "cuda":
+            _skip_unless_available(backends, torch.device(device, torch.cuda.current_device()))
         set_seed(333)
         nk = sum(blocks)
         q = torch.randn(batch, heads, nq, channels, device=device, dtype=dtype)
