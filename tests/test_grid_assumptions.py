@@ -266,18 +266,9 @@ class TestThetaCutoffContract(unittest.TestCase):
     def test_scale_is_applied_linearly(self, nlat, grid):
         self.assertAlmostEqual(compute_theta_cutoff(nlat, grid=grid, scale=2.5), 2.5 * compute_theta_cutoff(nlat, grid=grid), places=15)
 
-    @parameterized.expand([[nlat, grid] for nlat in _NLATS for grid in _IRREGULAR_THETA_GRIDS + ["legendre-gauss"]])
-    def test_changed_default_warns(self, nlat, grid):
-        """
-        Mirrors the ``truncate_sht`` precedent: grids whose default moved must say
-        so, since a silently different cutoff would silently change existing models.
-        """
-        with self.assertWarns(UserWarning):
-            compute_theta_cutoff(nlat, grid=grid)
-
-    @parameterized.expand([[nlat, grid] for nlat in _NLATS for grid in ("equiangular", "fejer1")])
-    def test_unchanged_or_new_default_does_not_warn(self, nlat, grid):
-        """Existing equiangular and new Fejer-1 grids have no moved cutoff to announce."""
+    @parameterized.expand([[nlat, grid] for nlat in _NLATS for grid in _ALL_GRIDS])
+    def test_the_default_is_silent(self, nlat, grid):
+        """The default cutoff is no longer announced as changed, on any grid."""
         with warnings.catch_warnings():
             warnings.simplefilter("error", UserWarning)
             compute_theta_cutoff(nlat, grid=grid)

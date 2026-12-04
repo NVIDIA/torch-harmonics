@@ -479,9 +479,11 @@ class TestFilterBasisEquality(unittest.TestCase):
         self.assertNotEqual(PiecewiseLinearFilterBasis(3), "piecewise linear")
 
     def test_normalization_is_part_of_the_basis(self):
-        """'morlet' is the unnormalized harmonic basis: other values, so not equal."""
+        """The unnormalized harmonic basis has other values, so it is not equal."""
         self.assertNotEqual(HarmonicFilterBasis(3), HarmonicFilterBasis(3, normalize=False))
-        with self.assertWarns(DeprecationWarning):
-            morlet = get_filter_basis(kernel_shape=(3, 3), basis_type="morlet")
-        self.assertNotEqual(get_filter_basis(kernel_shape=(3, 3), basis_type="harmonic"), morlet)
-        self.assertEqual(morlet, HarmonicFilterBasis(3, normalize=False))
+        self.assertEqual(get_filter_basis(kernel_shape=(3, 3), basis_type="harmonic"), HarmonicFilterBasis(3))
+
+    def test_the_morlet_alias_is_removed(self):
+        """'morlet', the unnormalized harmonic basis, is no longer a basis type; the error names the replacements."""
+        with self.assertRaisesRegex(ValueError, "harmonic.*normalize=False"):
+            get_filter_basis(kernel_shape=(3, 3), basis_type="morlet")

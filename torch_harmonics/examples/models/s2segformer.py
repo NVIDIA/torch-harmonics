@@ -42,8 +42,7 @@ from torch_harmonics.grid import require_regular_grid
 
 # heuristic for finding theta_cutoff
 def _compute_cutoff_radius(nlat, kernel_shape, basis_type):
-    # "morlet" is the deprecated unnormalized alias of "harmonic", with the same support
-    theta_cutoff_factor = {"piecewise linear": 0.5, "harmonic": 0.5, "morlet": 0.5, "zernike": math.sqrt(2.0)}
+    theta_cutoff_factor = {"piecewise linear": 0.5, "harmonic": 0.5, "zernike": math.sqrt(2.0)}
 
     return (kernel_shape[0] + 1) * theta_cutoff_factor[basis_type] * math.pi / float(nlat - 1)
 

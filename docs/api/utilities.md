@@ -185,8 +185,7 @@ Both routines answer the same question in dual spaces: given a grid, how much
 of an operator should be kept by default, and what happens when the caller says
 otherwise. `truncate_sht` bounds the spectrum an SHT retains; `truncate_support`
 bounds the angular radius a DISCO convolution or neighborhood attention reaches
-over. Each applies an explicit override if one is given and warns when its
-default differs from a previous release's.
+over. Each applies an explicit override if one is given.
 
 `max_exact_degree` is the native quadrature bound; `max_recoverable_degree`
 describes forward analysis and defaults to it. `max_azimuthal_order` is

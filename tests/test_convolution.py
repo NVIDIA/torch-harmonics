@@ -320,6 +320,13 @@ class TestDiscreteContinuousConvolution(unittest.TestCase):
         self.assertTrue(compare_tensors("input gradient", x.grad, basis_value * quad, atol=1e-13, rtol=0.0, verbose=verbose))
         self.assertTrue(compare_tensors("weight gradient", conv.weight.grad, torch.full_like(conv.weight, basis_value), atol=1e-13, rtol=0.0, verbose=verbose))
 
+    @parameterized.expand([["individual", "nodal"], ["area ratio", "geometric"]])
+    def test_removed_norm_mode_aliases(self, alias, replacement):
+        """The basis_norm_mode aliases removed in v1.0.0 raise, naming the mode they stood for."""
+        grid = make_grid("legendre-gauss", (8, 16))
+        with self.assertRaisesRegex(ValueError, replacement):
+            DiscreteContinuousConvS2(grid, grid, in_channels=1, out_channels=1, kernel_shape=3, basis_norm_mode=alias)
+
     @parameterized.expand([[transpose, optimized] for transpose in (False, True) for optimized in (False, True)])
     def test_regular_empty_support(self, transpose, optimized, verbose=False):
         """An empty filter contributes zero and the layer still applies its bias."""

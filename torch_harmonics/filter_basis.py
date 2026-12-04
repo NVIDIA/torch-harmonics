@@ -31,7 +31,6 @@
 
 import abc
 import math
-import warnings
 from typing import Optional, Tuple, Union
 
 # numpy is always available as a transitive dependency of torch
@@ -202,14 +201,10 @@ def get_filter_basis(kernel_shape: Union[int, Tuple[int], Tuple[int, int]], basi
     elif basis_type == "fourier-bessel":
         return FourierBesselFilterBasis(kernel_shape=kernel_shape)
     elif basis_type == "morlet":
-        warnings.warn(
-            "The 'morlet' basis type is deprecated and will be removed in a future release. "
-            "Use 'harmonic' instead. The 'morlet' alias disables L2 normalization of the basis "
-            "functions for backwards compatibility.",
-            DeprecationWarning,
-            stacklevel=2,
+        raise ValueError(
+            "basis_type='morlet' was removed in v1.0.0; use 'harmonic', its L2-normalized form, or "
+            "HarmonicFilterBasis(kernel_shape, normalize=False) for the unnormalized basis 'morlet' gave."
         )
-        return HarmonicFilterBasis(kernel_shape=kernel_shape, normalize=False)
     else:
         raise ValueError(f"Unknown basis_type {basis_type}")
 
