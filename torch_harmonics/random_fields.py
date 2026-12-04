@@ -29,6 +29,8 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""Gaussian random fields on the sphere: :class:`GaussianRandomFieldS2`, isotropic Whittle--Matérn fields sampled through an inverse SHT."""
+
 import torch
 
 from torch_harmonics.grid import GridS2, _rejects_legacy_signature
@@ -40,22 +42,36 @@ class GaussianRandomFieldS2(torch.nn.Module):
     r"""
     Gaussian random field on the sphere via Karhunen--Loève expansion.
 
-    Samples realisations of a centred Gaussian random field on :math:`S^2`
-    whose covariance operator has the Matérn-like power spectrum
+    Samples realisations of a centred, isotropic Gaussian random field on a sphere of radius
+    :math:`R` whose covariance operator is :math:`\sigma^2 (\tau^2 - \Delta)^{-\alpha}`, a
+    Whittle--Matérn field. Its eigenfunctions are the spherical harmonics, and since the
+    Laplacian has the eigenvalues :math:`-l(l+1)/R^2`, the power spectrum is
 
     .. math::
 
-        C_l = \sigma^2
-              \left(\frac{l(l+1)}{R^2} + \tau^2\right)^{-\alpha}
+        C_l = \sigma^2 \left(\frac{l(l+1)}{R^2} + \tau^2\right)^{-\alpha}.
 
-    where :math:`l` is the spherical harmonic degree.  The field is generated
-    by drawing i.i.d. standard-normal spectral coefficients, scaling them by
-    :math:`\sqrt{C_l}`, and transforming to the spatial domain with an inverse
-    SHT.
+    A sample draws i.i.d. standard-normal complex coefficients, scales those of degree
+    :math:`l` by :math:`\sqrt{C_l}` and synthesizes them with an inverse SHT. Its pointwise
+    variance, the same everywhere on the sphere, is
+    :math:`\sum_l (2l + 1)\, C_l / (4\pi)^2`.
 
-    Larger ``alpha`` produces smoother fields (steeper spectral roll-off);
-    ``tau`` controls the transition scale between the flat low-:math:`l`
-    plateau and the power-law decay.
+    What the parameters do:
+
+    - ``tau`` sets the **correlation length**, about :math:`1/\tau` (an angle of
+      :math:`1/(\tau R)`). Degrees up to about :math:`\tau R` share a flat spectrum, the
+      plateau; above it the spectrum decays.
+    - ``alpha`` sets the **smoothness**: above the plateau :math:`C_l \propto l^{-2\alpha}`,
+      so a larger ``alpha`` leaves less power at small scales. In the continuum the field has
+      finite variance only for :math:`\alpha > 1`, and lies in the Sobolev space
+      :math:`H^s` for :math:`s < \alpha - 1`.
+    - ``sigma`` sets the **amplitude**: the field scales linearly with it. Its default,
+      :math:`\tau^{\alpha - 1}`, puts the plateau at :math:`C_l \approx \tau^{-2}` and makes
+      the variance independent of ``tau``: about :math:`R^2 / (16\pi^2 (\alpha - 1))` when
+      the truncation resolves the plateau, e.g. 0.006 for the defaults on the unit sphere.
+    - ``radius`` is the radius :math:`R` of the sphere, in the units of :math:`1/\tau`. It
+      only enters through :math:`l(l+1)/R^2`: at a fixed ``tau`` a larger sphere holds more
+      correlation lengths, so its samples vary on smaller angular scales.
 
     Parameters
     ----------
@@ -64,21 +80,31 @@ class GaussianRandomFieldS2(torch.nn.Module):
         the longitudinal resolution is whatever the grid says rather than being
         assumed to be twice the latitudinal one. On a
         :class:`~torch_harmonics.healpix.HealpixGrid` the samples are flat,
-        ``(N, npix)``.
+        ``(N, npix)``. A :class:`~torch_harmonics.radial.SphericalProductGrid` is not
+        accepted.
     alpha : float, optional
-        Spectral exponent (smoothness).  Must be > 1 when ``sigma`` is not
-        given.  Default ``2.0``.
+        Smoothness exponent :math:`\alpha`, see above. Must be > 1 when ``sigma`` is not
+        given. Default ``2.0``.
     tau : float, optional
-        Inverse correlation length scale.  Default ``3.0``.
+        Inverse correlation length :math:`\tau`, see above. Default ``3.0``.
     sigma : float, optional
-        Overall amplitude.  If ``None`` (default), computed from ``alpha``
-        and ``tau`` so that the field variance is :math:`\mathcal{O}(1)`.
+        Amplitude :math:`\sigma`. If ``None`` (default), :math:`\tau^{\alpha - 1}`, which
+        makes the variance independent of ``tau``, see above.
     radius : float, optional
-        Radius of the sphere.  Default ``1.0``.
+        Radius :math:`R` of the sphere. Default ``1.0``.
     dtype : torch.dtype, optional
         Floating-point dtype for the spectral amplitudes and internally sampled
         fields. With supplied ``xi``, the output dtype follows type promotion
         between ``xi`` and the field's dtype. Default ``torch.float32``.
+
+    Notes
+    -----
+    The spectral truncation is the default of the inverse SHT on ``grid`` (see
+    :func:`~torch_harmonics.truncate_sht`); there is no ``lmax`` argument, so the sum above
+    runs over the degrees the grid resolves. The constant mode :math:`l = 0` is left out, so
+    every sample has zero mean over the sphere. Orders :math:`m > 0` are scaled by
+    :math:`1/\sqrt{2}`, since each also stands for its conjugate at :math:`-m`, so that the
+    field is isotropic.
 
     Examples
     --------
@@ -159,6 +185,25 @@ class GaussianRandomFieldS2(torch.nn.Module):
         return torch.distributions.normal.Normal(self.mean, self.var)
 
     def forward(self, N, xi=None):
+        """
+        Draw samples of the random field.
+
+        Parameters
+        ----------
+        N : int
+            Number of samples to draw. Ignored when ``xi`` is given.
+        xi : torch.Tensor, optional
+            Complex spectral noise of shape ``(N, lmax, mmax)``, ``lmax`` and ``mmax`` those of
+            ``self.isht``, with independent standard-normal real and imaginary parts, to make
+            the sampling reproducible. If ``None`` (default), it is drawn here in the module's
+            dtype.
+
+        Returns
+        -------
+        torch.Tensor
+            Real samples of shape ``(N, *grid.shape)``: ``(N, nlat, nlon)`` on a regular grid,
+            ``(N, npix)`` on HEALPix.
+        """
 
         # Sample Gaussian noise.
         if xi is None:
