@@ -129,6 +129,15 @@ denominator was above the minimum scale. The other modes and bases are unchanged
 `(nlon + 1) // 2 - 1`: the Nyquist order `nlon / 2`, whose coefficient a real field on
 the grid cannot determine, is no longer kept by default. Grids with `nlon = 2 * nlat` are
 unaffected; a 64x64 Gauss grid truncates to `(32, 32)` instead of `(33, 33)`.
+`SpectralConvS2` takes its `lmax` from this default, and its weights have an `lmax` axis, so
+on such a grid a 0.9 checkpoint no longer loads; pass the old bounds, here
+`lmax=33, mmax=33`, to keep them.
+
+**SHT analysis with explicit bounds above the native ones.** On equiangular and Fejér-1
+grids, an `lmax` above `grid.max_exact_degree` now uses folded projection weights, where
+0.9 applied the same direct quadrature as below it. The coefficients have the same shape
+and are more accurate, but they differ: an equiangular 73x144 grid with `lmax = mmax = 72`,
+for example, is folded, its native bound being 37.
 
 **`GaussianRandomFieldS2`.** Its samples are isotropic: in 0.9 the orders `m > 0` carried
 twice the power of `m = 0`, so the variance depended on the latitude. And `sigma` is the
@@ -224,12 +233,12 @@ These matter only to code that reached below the layers:
 
 ## Checkpoints
 
-| Checkpoint of                                                            | Loads? | Same results?                                                                                         |
-| ------------------------------------------------------------------------ | ------ | ----------------------------------------------------------------------------------------------------- |
-| `RealSHT`, `ResampleS2`, `QuadratureS2` and the other transforms         | yes    | yes, apart from the default truncation on even `nlon` and float64 quadrature                          |
-| `SpectralConvS2` (`operator_type="complex-degree"`, the default)         | yes    | yes                                                                                                   |
-| `DiscreteContinuousConvS2` / `...TransposeS2`                            | yes    | if `theta_cutoff` was explicit and the normalization is not affected, see above                       |
-| `AttentionS2`, `NeighborhoodAttentionS2`                                 | yes    | yes, with the default `theta_cutoff` caveat for neighborhood attention; optimizer states do not match |
-| `GaussianRandomFieldS2`                                                  | yes    | no: rebuild the layer instead of loading its `sqrt_eig` buffer                                        |
-| example `SphericalFourierNeuralOperator`, `LocalSphericalNeuralOperator` | no     | retrain, or carry the weights over by hand                                                            |
-| any model saved whole with `torch.save(model)`                           | maybe  | save and load `state_dict`s instead                                                                   |
+| Checkpoint of                                                            | Loads?                                                                       | Same results?                                                                                                         |
+| ------------------------------------------------------------------------ | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `RealSHT`, `ResampleS2`, `QuadratureS2` and the other transforms         | yes                                                                          | yes, apart from the default truncation on even `nlon`, folded analysis above the native bound, and float64 quadrature |
+| `SpectralConvS2` (`operator_type="complex-degree"`, the default)         | yes, unless the default truncation changed: then pass the old `lmax`, `mmax` | yes, with the old bounds                                                                                              |
+| `DiscreteContinuousConvS2` / `...TransposeS2`                            | yes                                                                          | if `theta_cutoff` was explicit and the normalization is not affected, see above                                       |
+| `AttentionS2`, `NeighborhoodAttentionS2`                                 | yes                                                                          | yes, with the default `theta_cutoff` caveat for neighborhood attention; optimizer states do not match                 |
+| `GaussianRandomFieldS2`                                                  | yes                                                                          | no: rebuild the layer instead of loading its `sqrt_eig` buffer                                                        |
+| example `SphericalFourierNeuralOperator`, `LocalSphericalNeuralOperator` | no                                                                           | retrain, or carry the weights over by hand                                                                            |
+| any model saved whole with `torch.save(model)`                           | maybe                                                                        | save and load `state_dict`s instead                                                                                   |
