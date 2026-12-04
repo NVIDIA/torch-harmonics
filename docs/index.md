@@ -30,6 +30,7 @@ guide/spectral_convolutions
 guide/disco_convolutions
 guide/spherical_attention
 guide/distributed
+guide/distributed_training
 ```
 
 ```{toctree}
