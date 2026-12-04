@@ -79,8 +79,19 @@ it suitable for CI gates.
 ## Reference results
 
 The file `benchmarks/reference_results.csv` contains reference timings on
-NVIDIA H100 and GB200 GPUs. To update it after a verified improvement:
+several architectures, one row per benchmark and architecture. To update it after
+a verified improvement, run on the GPU whose numbers changed:
 
 ```bash
-python benchmarks/run.py --save-csv benchmarks/reference_results.csv
+python benchmarks/run.py --save-csv benchmarks/reference_results.csv --update
 ```
+
+`--save-csv` and `--save-json` write new files and refuse a path that exists.
+`--overwrite` replaces an existing file with this run's results alone. `--update`
+updates an existing CSV: the rows of the benchmarks this run measured, on this
+architecture, are replaced in place, new benchmarks are appended, and every other
+row, such as another architecture's, is kept, so a filtered run (`--name`,
+`--tags`) updates only its own rows. It refuses a file that does not exist, whose
+columns differ from the ones this version writes, or that holds two rows for one
+benchmark on one architecture. Every refusal happens before anything runs.
+Concurrent runs updating one file do not merge: the last to finish replaces it.

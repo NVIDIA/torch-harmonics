@@ -39,6 +39,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import argparse
 import csv
 import json
+import stat
+import tempfile
 from typing import Optional
 
 import attention  # noqa: F401
@@ -264,6 +266,10 @@ def print_table(
 # ------------------------------------------------------------------------------
 
 
+#: the columns of a saved CSV, in order
+CSV_FIELDS = ("name", "architecture", "device", "dtype", "fwd_ms", "bwd_ms", "ref_error")
+
+
 def _result_to_dict(r: BenchmarkResult) -> dict:
     return {
         "name": r.name,
@@ -277,20 +283,122 @@ def _result_to_dict(r: BenchmarkResult) -> dict:
 
 
 def save_json(results: list[BenchmarkResult], path: str) -> None:
+    """Write ``results`` to the JSON file at ``path``, which :func:`_check_outputs` has cleared for writing."""
     with open(path, "w") as f:
         json.dump([_result_to_dict(r) for r in results], f, indent=2)
     print(f"results saved to {path}")
 
 
-def save_csv(results: list[BenchmarkResult], path: str) -> None:
+def _read_csv_for_update(path: str) -> list[dict]:
+    """
+    The rows of the existing results CSV at ``path``, for a run to update.
+
+    Raises a ``ValueError`` if there is no such file; if its columns are not this version's
+    :data:`CSV_FIELDS`, since rows written with other columns cannot be merged with the new
+    ones; or if it holds more than one row for a benchmark on one architecture, since then
+    it is unclear which to replace.
+    """
+    if not os.path.exists(path):
+        raise ValueError(f"--update needs an existing file to update, but {path} does not exist; drop --update to create it")
+    with open(path, newline="") as f:
+        reader = csv.DictReader(f)
+        columns = tuple(reader.fieldnames or ())
+        rows = list(reader)
+    if columns != CSV_FIELDS:
+        raise ValueError(
+            f"{path} has the columns {', '.join(columns) or '(none)'}, but this version writes {', '.join(CSV_FIELDS)}, "
+            "so its rows cannot be updated. Bring the file to the new columns, or pass --overwrite instead of --update to "
+            "replace it with this run's results alone."
+        )
+    seen = set()
+    for line, row in enumerate(rows, start=2):
+        # csv.DictReader keeps extra cells under the key None and fills missing ones with None;
+        # neither can be written back, so refuse them now rather than after the run
+        if None in row or None in row.values():
+            raise ValueError(f"{path}, line {line}, has {'more' if None in row else 'fewer'} cells than its {len(columns)} columns, so it cannot be updated")
+        key = (row["name"], row["architecture"])
+        if key in seen:
+            raise ValueError(f"{path} has more than one row for {row['name']} on {row['architecture']!r}, so it is unclear which to update")
+        seen.add(key)
+    return rows
+
+
+def _check_outputs(save_json: Optional[str], save_csv: Optional[str], overwrite: bool, update: bool) -> None:
+    """
+    Raise a ``ValueError`` if the requested output files cannot be written as asked, before any benchmark runs.
+
+    Without ``overwrite`` or ``update`` every output file must be new. ``overwrite`` replaces existing
+    ones; ``update``, for the CSV only, requires it to exist and to be updatable, see
+    :func:`_read_csv_for_update`.
+    """
+    if overwrite and update:
+        raise ValueError("--overwrite and --update exclude each other: one replaces the file, the other merges into it")
+    if update and not save_csv:
+        raise ValueError("--update applies to --save-csv, which is not given")
+    if update:
+        _read_csv_for_update(save_csv)
+        if save_json and os.path.exists(save_json):
+            raise ValueError(f"{save_json} exists; --update applies to the CSV only, so pass a new JSON path")
+        return
+    if overwrite:
+        return
+    for path in (save_json, save_csv):
+        if path and os.path.exists(path):
+            raise ValueError(f"{path} exists; pass --overwrite to replace it" + (", or --update to update its rows" if path == save_csv else ""))
+
+
+def _umask() -> int:
+    """The process umask, which can only be read by setting it."""
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
+
+
+def save_csv(results: list[BenchmarkResult], path: str, update: bool = False) -> None:
+    """
+    Write ``results`` to the CSV at ``path``.
+
+    A new file, or with ``update`` the existing one updated: the row of every benchmark this run
+    measured on this architecture is replaced in place, new ones are appended, and every other
+    row, e.g. another architecture's, is kept. The file is replaced atomically, so an interrupted
+    write leaves the old one intact. Concurrent updates of one file are not merged: the last
+    run to finish replaces the file.
+    """
     if not results:
         return
-    fields = list(_result_to_dict(results[0]).keys())
-    with open(path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fields)
-        w.writeheader()
-        w.writerows(_result_to_dict(r) for r in results)
-    print(f"results saved to {path}")
+    rows = _read_csv_for_update(path) if update else []
+    index = {(row["name"], row["architecture"]): i for i, row in enumerate(rows)}
+    updated = added = 0
+    for r in results:
+        row = _result_to_dict(r)
+        key = (row["name"], row["architecture"])
+        if key in index:
+            rows[index[key]] = row
+            updated += 1
+        else:
+            index[key] = len(rows)
+            rows.append(row)
+            added += 1
+    # a temporary file of this run's own beside the destination, so that concurrent runs do not
+    # write into each other's, removed if the write fails
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=f".{os.path.basename(path)}.", suffix=".tmp")
+    try:
+        # mkstemp makes the file owner-only, and os.replace installs its mode: keep the mode of
+        # the file it replaces, or give a new one the mode open() would, so that a shared file
+        # stays readable for others
+        os.chmod(tmp, stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else 0o666 & ~_umask())
+        with os.fdopen(fd, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+            w.writeheader()
+            w.writerows(rows)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    if update:
+        print(f"results saved to {path}: {updated} rows updated, {added} added, {len(rows) - updated - added} kept")
+    else:
+        print(f"results saved to {path}")
 
 
 # ------------------------------------------------------------------------------
@@ -308,8 +416,14 @@ def main() -> int:
     parser.add_argument("--device", default=None, help="exact device spec filter, e.g. 'cuda' or 'cpu'")
     parser.add_argument("--warmup", type=int, default=3, help="number of warmup iterations (not timed)")
     parser.add_argument("--iters", type=int, default=20, help="number of timed iterations per entry")
-    parser.add_argument("--save-json", default=None, metavar="PATH", help="write results to a JSON file")
-    parser.add_argument("--save-csv", default=None, metavar="PATH", help="write results to a CSV file")
+    parser.add_argument("--save-json", default=None, metavar="PATH", help="write results to a new JSON file")
+    parser.add_argument("--save-csv", default=None, metavar="PATH", help="write results to a new CSV file")
+    parser.add_argument("--overwrite", action="store_true", help="replace existing --save-json / --save-csv files instead of refusing them")
+    parser.add_argument(
+        "--update",
+        action="store_true",
+        help="update the existing --save-csv file: this run's rows (by benchmark and architecture) are replaced, new ones added, the rest kept",
+    )
     parser.add_argument("--reference-csv", default=None, metavar="PATH", help="CSV produced by a previous --save-csv run; " "adds speedup columns and flags regressions")
     parser.add_argument(
         "--reference-arch",
@@ -325,6 +439,13 @@ def main() -> int:
         help="wrap each entry's forward in torch.compile(dynamic=False); compilation is untimed and results are named <name>_compiled",
     )
     args = parser.parse_args()
+
+    # check the output files before spending the run on them: a file that cannot be written
+    # as asked fails now, not after the benchmarks
+    try:
+        _check_outputs(args.save_json, args.save_csv, args.overwrite, args.update)
+    except ValueError as e:
+        parser.error(str(e))
 
     if torch.cuda.is_available():
         gpu = torch.cuda.get_device_properties(0).name
@@ -389,7 +510,7 @@ def main() -> int:
     if args.save_json:
         save_json(results, args.save_json)
     if args.save_csv:
-        save_csv(results, args.save_csv)
+        save_csv(results, args.save_csv, update=args.update)
 
     # non-zero exit when regressions are detected — useful in CI
     return 1 if n_regressions else 0
