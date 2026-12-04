@@ -80,9 +80,13 @@ def reduce_parameter_gradients(module: nn.Module) -> None:
     :class:`~torch.nn.parallel.DistributedDataParallel` over a group of the ranks that hold
     the same piece of the field. The two commute.
 
-    Gradients are summed in one all-reduce per process group and dtype; complex gradients as
-    their real views. Parameters without a gradient are skipped. Outside a spatial
-    decomposition, or on a single spatial rank, this does nothing.
+    Gradients are summed in one all-reduce per process group and dtype, complex gradients as
+    their real views, after a small one in which the ranks agree on which parameters have a
+    gradient: a part of the model used on some ranks' tiles only has its gradient summed, the
+    other ranks contributing zeros and receiving the sum, and a parameter without a gradient on
+    every rank is left without one. The parameters, and which require a gradient, have to be
+    the same on all ranks. Outside a spatial decomposition, or on a single spatial rank, this
+    does nothing.
 
     Parameters
     ----------
@@ -99,11 +103,14 @@ def reduce_parameter_gradients(module: nn.Module) -> None:
         thd.reduce_parameter_gradients(model)
         optimizer.step()
     """
-    buckets: Dict[str, Dict[torch.dtype, List[torch.Tensor]]] = {}
+    # every trainable parameter, by the group its gradient is summed over, in the same order on
+    # every rank: the model is the same on all of them, but which parameters have a gradient
+    # need not be, for a part of the model used on some ranks' tiles only
+    groups: Dict[str, List[nn.Parameter]] = {}
     seen = set()
     for mod in module.modules():
         for name, param in mod.named_parameters(recurse=False):
-            if param.grad is None or id(param) in seen:
+            if not param.requires_grad or id(param) in seen:
                 continue
             seen.add(id(param))
             group = gradient_reduction(mod, name)
@@ -111,14 +118,25 @@ def reduce_parameter_gradients(module: nn.Module) -> None:
                 continue
             if group not in _GROUPS:
                 raise ValueError(f"{type(mod).__name__}.{name} asks for its gradient to be summed over {group!r}, which is none of {', '.join(_GROUPS)}")
-            grad = torch.view_as_real(param.grad) if param.grad.is_complex() else param.grad
-            buckets.setdefault(group, {}).setdefault(grad.dtype, []).append(grad)
+            groups.setdefault(group, []).append(param)
 
-    for group_name, by_dtype in buckets.items():
+    for group_name, params in groups.items():
         group = _GROUPS[group_name]()
         if group is None or dist.get_world_size(group) == 1:
             continue
-        for grads in by_dtype.values():
+        # agree on which parameters have a gradient on any rank: those are summed, a rank
+        # without one contributing zeros; the others are left without a gradient everywhere
+        device = params[0].device
+        used = torch.tensor([p.grad is not None for p in params], dtype=torch.uint8, device=device)
+        dist.all_reduce(used, op=dist.ReduceOp.MAX, group=group)
+        by_dtype: Dict[torch.dtype, List[nn.Parameter]] = {}
+        for param, any_rank in zip(params, used.tolist()):
+            if any_rank:
+                if param.grad is None:
+                    param.grad = torch.zeros_like(param)
+                by_dtype.setdefault(param.dtype, []).append(param)
+        for members in by_dtype.values():
+            grads = [torch.view_as_real(p.grad) if p.grad.is_complex() else p.grad for p in members]
             flat = _flatten_dense_tensors(grads)
             dist.all_reduce(flat, group=group)
             for grad, summed in zip(grads, _unflatten_dense_tensors(flat, grads)):

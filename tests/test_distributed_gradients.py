@@ -186,6 +186,29 @@ class TestReduceParameterGradients(ShardedFieldMixin, unittest.TestCase):
                 failed.append(name)
         self.assertEqual(failed, [], f"not alike where shared, or changed where split: {', '.join(failed)}")
 
+    def test_parameters_used_on_some_ranks_only(self):
+        """A parameter with a gradient on some spatial ranks only is summed, the others contributing zeros; one without a gradient anywhere stays without one."""
+        if not thd.is_distributed_spatial():
+            self.skipTest("needs more than one spatial rank")
+        rank, size = thd.spatial_group_rank(), thd.spatial_group_size()
+        model = nn.ModuleDict(dict(even=nn.Linear(3, 2), odd=nn.Linear(3, 2), unused=nn.Linear(3, 2))).to(self.device)
+        # a head on the even ranks, another on the odd ones, as a model choosing its head from its tile might
+        head = model["even"] if rank % 2 == 0 else model["odd"]
+        for p in head.parameters():
+            p.grad = torch.full_like(p, float(rank + 1))
+        thd.reduce_parameter_gradients(model)
+
+        expected = {"even": float(sum(r + 1 for r in range(0, size, 2))), "odd": float(sum(r + 1 for r in range(1, size, 2)))}
+        failed = []
+        for name in ("even", "odd"):
+            for pname, p in model[name].named_parameters():
+                ok = p.grad is not None and torch.equal(p.grad, torch.full_like(p, expected[name]))
+                if not reduce_success(ok, self.device):
+                    failed.append(f"{name}.{pname}")
+        if not reduce_success(all(p.grad is None for p in model["unused"].parameters()), self.device):
+            failed.append("unused")
+        self.assertEqual(failed, [], f"wrong reduction for: {', '.join(failed)}")
+
     def test_the_rules_survive_copies(self):
         """The spectral convolution's reduction rules live on the module, so a deep copy and a move keep them."""
         layer = thd.DistributedSpectralConvS2(th.as_grid("equiangular", nlat=17, nlon=32), th.as_grid("equiangular", nlat=17, nlon=32), 2, 2)
