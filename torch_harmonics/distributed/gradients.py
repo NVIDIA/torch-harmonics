@@ -125,4 +125,53 @@ def reduce_parameter_gradients(module: nn.Module) -> None:
                 grad.copy_(summed)
 
 
-__all__ = ["gradient_reduction", "reduce_parameter_gradients"]
+@torch.compiler.disable()
+def broadcast_parameters(module: nn.Module) -> None:
+    r"""
+    Make every parameter of ``module`` start alike on the spatial ranks that share it.
+
+    Call this once after building a spatially distributed model, before training. Seeding
+    every rank alike is not enough: building a distributed layer can draw a different number
+    of random values on each rank, :class:`DistributedSpectralConvS2` for instance initializes
+    only this rank's piece of its weights, so every layer built after it would start
+    differently on each rank. This copies each shared parameter from one rank to the others,
+    in place, by the rules of :func:`reduce_parameter_gradients`:
+
+    - a parameter every spatial rank holds alike is broadcast from the first rank of
+      :func:`spatial_group`;
+    - a parameter split across one axis is broadcast within the group of the other, from its
+      first rank;
+    - a parameter each rank holds alone is left as it is.
+
+    Buffers are not touched: those of the distributed layers, such as their sparsity
+    patterns, belong to their rank. Replicas of the decomposition, for data parallelism, are
+    separate as well: synchronize them as usual, for example by building
+    :class:`~torch.nn.parallel.DistributedDataParallel` over a data-parallel group, which
+    broadcasts the parameters of the replica's first rank.
+
+    Parameters
+    ----------
+    module : torch.nn.Module
+        The model, or any part of it. Each parameter is broadcast once, however many modules
+        share it.
+    """
+    seen = set()
+    for mod in module.modules():
+        for name, param in mod.named_parameters(recurse=False):
+            if id(param) in seen:
+                continue
+            seen.add(id(param))
+            group_name = gradient_reduction(mod, name)
+            if group_name is None:
+                continue
+            if group_name not in _GROUPS:
+                raise ValueError(f"{type(mod).__name__}.{name} names the process group {group_name!r}, which is none of {', '.join(_GROUPS)}")
+            group = _GROUPS[group_name]()
+            if group is None or dist.get_world_size(group) == 1:
+                continue
+            with torch.no_grad():
+                data = torch.view_as_real(param) if param.is_complex() else param
+                dist.broadcast(data, src=dist.get_global_rank(group, 0), group=group)
+
+
+__all__ = ["broadcast_parameters", "gradient_reduction", "reduce_parameter_gradients"]

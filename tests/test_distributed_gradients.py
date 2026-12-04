@@ -39,6 +39,7 @@ import copy
 import unittest
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from parameterized import parameterized
 from testutils import (
@@ -155,6 +156,35 @@ class TestReduceParameterGradients(ShardedFieldMixin, unittest.TestCase):
             if not reduce_success(ok, self.device):
                 failed.append(name)
         self.assertEqual(failed, [], f"the reduced gradients do not match the serial ones in: {', '.join(failed)}")
+
+    @parameterized.expand([["complex-degree"], ["diagonal"]])
+    def test_broadcast_parameters(self, operator_type):
+        """Built from a different seed on every rank, shared parameters end up alike where they are shared, and split ones keep their own."""
+        grid = th.as_grid("equiangular", nlat=17, nlon=32)
+        set_seed(333 + self.world_rank)
+        model = _Model(grid, dict(_DISTRIBUTED, attention=thd.DistributedAttentionS2), operator_type, attention=True).to(self.device)
+        before = {name: p.detach().clone() for name, p in model.named_parameters()}
+        thd.broadcast_parameters(model)
+
+        def alike(tensor, group):
+            t = torch.view_as_real(tensor) if tensor.is_complex() else tensor
+            lo, hi = t.clone(), t.clone()
+            if group is not None:
+                dist.all_reduce(lo, op=dist.ReduceOp.MIN, group=group)
+                dist.all_reduce(hi, op=dist.ReduceOp.MAX, group=group)
+            return torch.equal(lo, hi)
+
+        failed = []
+        for name, p in model.named_parameters():
+            mod_name, _, attr = name.rpartition(".")
+            rule = thd.gradients.gradient_reduction(model.get_submodule(mod_name), attr)
+            if rule is None:
+                ok = torch.equal(p, before[name])
+            else:
+                ok = alike(p.detach(), {"spatial": thd.spatial_group(), "azimuth": thd.azimuth_group(), "polar": thd.polar_group()}[rule])
+            if not reduce_success(ok, self.device):
+                failed.append(name)
+        self.assertEqual(failed, [], f"not alike where shared, or changed where split: {', '.join(failed)}")
 
     def test_the_rules_survive_copies(self):
         """The spectral convolution's reduction rules live on the module, so a deep copy and a move keep them."""
