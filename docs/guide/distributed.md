@@ -333,6 +333,12 @@ ranks, or fast interconnects within a node. With a single azimuth rank the two
 are the same, and neither communicates along longitude. On HEALPix there is no
 exchange along longitude, and `"all-gather"` is refused.
 
+Both exchanges run compiled CUDA kernels that compute in float32, with no torch
+reference to fall back to, so on regular grids the layer needs CUDA devices and
+refuses float64, `optimized_kernel=False` and double backward with an error that
+says so; float16 and bfloat16 run through autocast. A HEALPix side runs the serial
+backends, which take float64 and CPUs too (see above).
+
 ### Global attention
 
 `DistributedAttentionS2` computes the query, key and value projections on every
