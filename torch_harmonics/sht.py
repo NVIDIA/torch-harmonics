@@ -631,7 +631,8 @@ class RealSHT(SharedBufferMixin, nn.Module):
     .. note::
         This module uses **cuFFT** (via :func:`torch.fft.rfft`) to compute the
         longitudinal Fourier transform. In **float16** cuFFT takes only lengths that are a
-        **power of two** (the rings of a HEALPix grid are not). **bfloat16**, which has no
+        **power of two**; on HEALPix, whose rings mostly are not, float16 is transformed in
+        float32 throughout. **bfloat16**, which has no
         complex counterpart, is transformed in float32: the Legendre contraction runs in
         bfloat16, and the coefficients are complex64 and the fields float32. On a grid cuFFT
         cannot transform in float16, run the module outside float16 autocast::
@@ -849,7 +850,8 @@ class InverseRealSHT(SharedBufferMixin, nn.Module):
     .. note::
         This module uses **cuFFT** (via :func:`torch.fft.irfft`) to compute the
         longitudinal Fourier transform. In **float16** cuFFT takes only lengths that are a
-        **power of two** (the rings of a HEALPix grid are not). **bfloat16**, which has no
+        **power of two**; on HEALPix, whose rings mostly are not, float16 is transformed in
+        float32 throughout. **bfloat16**, which has no
         complex counterpart, is transformed in float32: the Legendre contraction runs in
         bfloat16, and the coefficients are complex64 and the fields float32. On a grid cuFFT
         cannot transform in float16, run the module outside float16 autocast::
@@ -1074,7 +1076,8 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
     .. note::
         This module uses **cuFFT** (via :func:`torch.fft.rfft`) to compute the
         longitudinal Fourier transform. In **float16** cuFFT takes only lengths that are a
-        **power of two** (the rings of a HEALPix grid are not). **bfloat16**, which has no
+        **power of two**; on HEALPix, whose rings mostly are not, float16 is transformed in
+        float32 throughout. **bfloat16**, which has no
         complex counterpart, is transformed in float32: the Legendre contraction runs in
         bfloat16, and the coefficients are complex64 and the fields float32. On a grid cuFFT
         cannot transform in float16, run the module outside float16 autocast::
@@ -1309,7 +1312,8 @@ class InverseRealVectorSHT(SharedBufferMixin, nn.Module):
     .. note::
         This module uses **cuFFT** (via :func:`torch.fft.irfft`) to compute the
         longitudinal Fourier transform. In **float16** cuFFT takes only lengths that are a
-        **power of two** (the rings of a HEALPix grid are not). **bfloat16**, which has no
+        **power of two**; on HEALPix, whose rings mostly are not, float16 is transformed in
+        float32 throughout. **bfloat16**, which has no
         complex counterpart, is transformed in float32: the Legendre contraction runs in
         bfloat16, and the coefficients are complex64 and the fields float32. On a grid cuFFT
         cannot transform in float16, run the module outside float16 autocast::

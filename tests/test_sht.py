@@ -655,9 +655,6 @@ _LOW_PRECISION_CASES = [
     for vector in (False, True)
     for dtype in (torch.bfloat16, torch.float16)
     for autocast in (True, False)
-    # float16 is transformed in float16, where cuFFT takes only lengths that are powers of two,
-    # which a HEALPix grid's rings are not
-    if dtype == torch.bfloat16 or grid != "healpix"
 ]
 
 
@@ -668,7 +665,8 @@ class TestLowPrecisionTransforms(unittest.TestCase):
 
     bfloat16 has no complex counterpart and torch.fft takes no bfloat16 input, so its FFTs run in
     float32 and its coefficients are complex64; the Legendre contractions run in bfloat16.
-    float16 runs throughout in float16, coefficients complex32, on CUDA only.
+    float16 runs throughout in float16, coefficients complex32, on CUDA only, except for the
+    FFTs on HEALPix, whose ring lengths cuFFT does not take in float16: those run in float32.
     """
 
     @parameterized.expand(_LOW_PRECISION_CASES, skip_on_empty=True)

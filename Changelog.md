@@ -23,7 +23,7 @@
 * The Legendre tables are stored in blocks of orders (`block_size`, default 32 or `$TORCH_HARMONICS_SHT_BLOCK_SIZE`; `None` for one dense table), holding only the degrees each block needs, which roughly halves tables and contraction for a triangular truncation. `weights`, `pct` and `dpct` are read-only properties assembling the dense table; the buffers are `weights_0`, `weights_1`, ...
 * The distributed SHTs and `DistributedSpectralConvS2` take `polar_exchange`: `"reduce-scatter"` (default) or `"transpose"`, which moves less data per rank but holds `p` times the Legendre tables (0.55 s instead of 1.8 s for a T170 float64 transform on 4 gloo ranks, gh #393).
 * `torch_harmonics.fft.rfft`'s backward keeps only the input length, saving memory, and `irfft` no longer synchronizes with the host; forward-mode autodiff through `rfft` and serial SHT analysis is restored. `rfft` and `irfft` reject keywords other than `norm`.
-* Fixed the SHTs failing in bfloat16: the Legendre contraction runs in bfloat16, the FFT in float32, and the coefficients are complex64.
+* Fixed the SHTs failing in bfloat16: the Legendre contraction runs in bfloat16, the FFT in float32, and the coefficients are complex64. On HEALPix, float16 FFTs run in float32 too, since cuFFT takes only power-of-two lengths in float16.
 * Fixed `RealVectorSHT` and `DistributedRealVectorSHT` computing the `1/(l(l+1))` factor in float32, which limited float64 analysis to about 1e-7.
 * Documented that `torch.compile` of the float32 vector SHTs can be wrong on PyTorch before 2.13 (inductor on H100 with 2.12); the vector `test_compile` is skipped there.
 

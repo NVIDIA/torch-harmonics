@@ -444,14 +444,19 @@ class RingFFT(SharedBufferMixin, nn.Module):
         Parameters
         ----------
         x : torch.Tensor
-            Real field of shape ``(..., npoints)``, in ring order.
+            Real field of shape ``(..., npoints)``, in ring order. float16 and bfloat16 are
+            transformed in float32.
 
         Returns
         -------
         torch.Tensor
-            Complex coefficients of shape ``(..., nrings, mmax)``.
+            Complex coefficients of shape ``(..., nrings, mmax)``, complex64 for float16 and
+            bfloat16 input.
         """
         lead = x.shape[:-1]
+        # rings of most lengths are not powers of two, which cuFFT needs in float16: transform
+        # float16 in float32, as rfft does bfloat16
+        x = x.to(torch.promote_types(x.dtype, torch.float32))
 
         # bring the pixels into batch order, then rfft each batch of equal-length rings and
         # pad its half spectrum to nbins. Splitting, not selecting, keeps the backward one cat.
@@ -489,9 +494,11 @@ class RingFFT(SharedBufferMixin, nn.Module):
         Returns
         -------
         torch.Tensor
-            Real field of shape ``(..., npoints)``, in ring order.
+            Real field of shape ``(..., npoints)``, in ring order; float32 for complex32 input.
         """
         lead = x.shape[:-2]
+        # float16 is synthesized in float32, see forward
+        x = x.to(torch.promote_types(x.dtype, torch.complex64))
         dtype = x.real.dtype
 
         # undo the ring phase: multiply by e^{+i m lambda_0}, the conjugate of the stored phase
