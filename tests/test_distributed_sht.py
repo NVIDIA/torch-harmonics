@@ -47,6 +47,10 @@ from testutils import (
 import torch_harmonics as th
 import torch_harmonics.distributed as thd
 
+#: ULP budget, of max|ref| in bfloat16, of a distributed SHT under bfloat16 autocast against the
+#: serial one, see test_bfloat16_autocast. Measured on 1x1 to 4x2 gloo grids: up to 0.6.
+_BFLOAT16_ULPS = 2.0
+
 # shared state
 _DIST_CTX = {}
 
@@ -720,9 +724,7 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
         L is a cubic of the output, so its Hessian couples output points through the transform
         and the penalty gradient crosses both all-to-all transposes. float64, on uneven splits.
 
-        No fp16/bf16 autocast cases: the layers that use the SHTs (e.g. SpectralConvS2) run
-        them with autocast disabled, and no SHT test covers autocast. The communication
-        under autocast is covered by the primitive tests in test_distributed_primitives.py.
+        No fp16/bf16 autocast cases: low precision is covered by test_bfloat16_autocast.
         """
         self._check_distributed_sht_double_backward(th.as_grid(grid, nlat=nlat, nlon=nlon), vector, inverse, verbose)
 
@@ -957,6 +959,70 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
         self._check_distributed_sht(grid, lmax, batch_size, num_chan, vector, atol, rtol, mmax, lmmax, dtype, verbose, iter=iter, polar_exchange="transpose")
         if iter == 0:
             self._check_distributed_isht(grid, lmax, batch_size, num_chan, vector, atol, rtol, mmax, lmmax, dtype, verbose, polar_exchange="transpose")
+
+    @parameterized.expand(
+        [
+            # grid, shape, vector, inverse, polar_exchange
+            [grid, shape, vector, inverse, polar_exchange]
+            for grid, shape in (("equiangular", (17, 32)), ("legendre-gauss", (16, 32)), ("healpix", (4,)))
+            for vector in (False, True)
+            for inverse in (False, True)
+            for polar_exchange in ("reduce-scatter", "transpose")
+        ],
+        skip_on_empty=True,
+    )
+    def test_bfloat16_autocast(self, grid_type, shape, vector, inverse, polar_exchange, verbose=False):
+        """
+        Under bfloat16 autocast the distributed (inverse) SHT runs and matches the serial one.
+
+        The Legendre contraction runs in bfloat16 and the complex coefficients and FFTs in float32
+        (there is no complex bfloat16), so the distributed transform assembles the coefficients
+        from bfloat16 parts after exchanging them. Output and input gradient each to a few ULPs
+        of bfloat16: both sides round the contraction's operands and output to bfloat16, and the
+        distributed one sums bfloat16 partial contractions of its ranks.
+
+        Only meaningful on CUDA: CPU autocast runs torch.view_as_complex in float32, so on gloo
+        the distributed transform assembled bfloat16 parts even before it handled them itself.
+        """
+        if grid_type == "healpix" and self.grid_size_w > 1:
+            self.skipTest("HEALPix decomposes along latitude only")
+        set_seed(333)
+        grid = th.HealpixGrid(nside=shape[0]) if grid_type == "healpix" else th.as_grid(grid_type, nlat=shape[0], nlon=shape[1])
+        names = ("InverseReal" if inverse else "Real") + ("VectorSHT" if vector else "SHT")
+        serial = getattr(th, names)(grid).to(self.device)
+        distributed = getattr(thd, "Distributed" + names)(grid, polar_exchange=polar_exchange).to(self.device)
+        analysis = (th.RealVectorSHT if vector else th.RealSHT)(grid).to(self.device)
+
+        field = torch.randn(2, 3, *((2,) if vector else ()), *grid.shape, device=self.device)
+        inp_full = analysis(field).detach() if inverse else field
+        split, gather_out, gather_in = (
+            (self._split_helper, self._gather_helper_bwd, self._gather_helper_fwd)
+            if inverse
+            else (lambda t: self._split_spatial(t, distributed), self._gather_helper_fwd, self._gather_helper_bwd)
+        )
+
+        inp_full = inp_full.clone().requires_grad_()
+        inp_local = split(inp_full.detach()).clone().requires_grad_()
+        with torch.autocast(self.device.type, dtype=torch.bfloat16):
+            out_full = serial(inp_full)
+            out_local = distributed(inp_local)
+        ograd_full = torch.randn_like(out_full)
+        out_full.backward(ograd_full)
+        out_local.backward(self._split_spatial(ograd_full, distributed) if inverse else self._split_helper(ograd_full))
+
+        verbose = verbose and self.world_rank == 0
+        checks = (
+            ("output", gather_out(out_local, distributed), out_full),
+            ("input gradient", gather_in(inp_local.grad, distributed), inp_full.grad),
+        )
+        failed = []
+        for name, actual, reference in checks:
+            if actual.is_complex():
+                actual, reference = torch.view_as_real(actual), torch.view_as_real(reference)
+            ok = compare_tensors(name, actual, reference, atol=0.0, rtol=0.0, ulps=_BFLOAT16_ULPS, eps_dtype=torch.bfloat16, verbose=verbose, report=verbose)
+            if not reduce_success(ok, self.device):
+                failed.append(name)
+        self.assertEqual(failed, [], f"the distributed transform under bfloat16 autocast does not match the serial one in: {', '.join(failed)}")
 
     @parameterized.expand([[name] for name in ("DistributedRealSHT", "DistributedInverseRealSHT", "DistributedRealVectorSHT", "DistributedInverseRealVectorSHT")])
     def test_healpix_refuses_an_azimuthal_decomposition(self, cls_name):
