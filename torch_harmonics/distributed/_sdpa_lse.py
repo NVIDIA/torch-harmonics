@@ -82,6 +82,16 @@ def _efficient_bias(bias: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
     return _aligned_bias(bias).expand(query.shape[0], query.shape[1], query.shape[2], bias.shape[-1])
 
 
+# the fused CUDA kernels take head sizes in multiples of this, as SDPA pads them for them
+_HEAD_ALIGNMENT = 8
+
+
+def _pad_head(x: torch.Tensor) -> torch.Tensor:
+    """``x`` zero-padded along its last (head) dimension to a multiple of :data:`_HEAD_ALIGNMENT`; ``x`` itself if it is one."""
+    pad = -x.shape[-1] % _HEAD_ALIGNMENT
+    return x if pad == 0 else F.pad(x, (0, pad))
+
+
 def _acc_dtype(dtype: torch.dtype) -> torch.dtype:
     """What partial results are kept and merged in: float32, or float64 for float64 inputs."""
     return torch.promote_types(dtype, torch.float32)
@@ -119,6 +129,10 @@ class SdpaStep:
         else:
             self.backend = choice if choice in (_FLASH, _EFFICIENT, _CUDNN) else _MATH
 
+    def _padded(self, query: torch.Tensor) -> bool:
+        """Whether the kernel needs the head sizes padded: the fused CUDA kernels take multiples of 8 only."""
+        return query.device.type == "cuda" and self.backend in (_FLASH, _EFFICIENT, _CUDNN)
+
     def forward(self, query, key, value, bias) -> Tuple[torch.Tensor, torch.Tensor, tuple]:
         """
         Attention of ``query`` to one block.
@@ -133,6 +147,14 @@ class SdpaStep:
         state : tuple
             What :meth:`backward` needs of this block besides the inputs.
         """
+        if self._padded(query):
+            # zeros added to queries and keys leave the logits as they are, and zeros added to
+            # the values give zero output channels, cut off again
+            out, lse, state = self._forward(_pad_head(query), _pad_head(key), _pad_head(value), bias)
+            return out[..., : value.shape[-1]], lse, state
+        return self._forward(query, key, value, bias)
+
+    def _forward(self, query, key, value, bias) -> Tuple[torch.Tensor, torch.Tensor, tuple]:
         scale = self.scale
         if self.backend == _CUDNN:
             cbias = None if bias is None else _aligned_bias(bias)
@@ -173,6 +195,15 @@ class SdpaStep:
         blocks, ``lse`` in the layout of :meth:`forward`'s; ``state`` is the block's own.
         In the dtypes of the inputs.
         """
+        if self._padded(query):
+            # the output and its gradient padded with zeros as the values are: the row sums of
+            # their product, which the softmax backward needs, are unchanged
+            pq, pk, pv = _pad_head(query), _pad_head(key), _pad_head(value)
+            dq, dk, dv = self._backward(_pad_head(grad_out), pq, pk, pv, bias, _pad_head(out), lse, state)
+            return dq[..., : query.shape[-1]], dk[..., : key.shape[-1]], dv[..., : value.shape[-1]]
+        return self._backward(grad_out, query, key, value, bias, out, lse, state)
+
+    def _backward(self, grad_out, query, key, value, bias, out, lse, state) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         scale = self.scale
         if self.backend == _CUDNN:
             cbias, cum_q, cum_k, max_q, max_k, seed, offset = state

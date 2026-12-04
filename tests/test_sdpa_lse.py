@@ -68,18 +68,24 @@ _CHOSEN = {"flash": SDPBackend.FLASH_ATTENTION, "efficient": SDPBackend.EFFICIEN
 
 def _cases():
     cases = []
-    for masked in (False, True):
-        for dtype in (torch.float32, torch.float64):
-            cases.append(("cpu", dtype, masked, "default"))
-        if _CUDA:
-            for dtype in (torch.float32, torch.bfloat16, torch.float16):
-                for backends in ("cudnn-first", "efficient", "math"):
-                    cases.append(("cuda", dtype, masked, backends))
-                if dtype != torch.float32:
-                    # FlashAttention takes no mask, cuDNN no float32
-                    cases.append(("cuda", dtype, masked, "cudnn"))
-                    if not masked:
-                        cases.append(("cuda", dtype, masked, "flash"))
+    # head sizes the fused kernels take as they are, and one SDPA pads for them
+    for channels in (64, 4):
+        for masked in (False, True):
+            for dtype in (torch.float32, torch.float64):
+                cases.append(("cpu", dtype, masked, "default", channels))
+            if _CUDA:
+                for dtype in (torch.float32, torch.bfloat16, torch.float16):
+                    # in half precision, neither cuDNN nor the memory-efficient kernel takes a
+                    # head size below 8, in SDPA either; FlashAttention does, padded
+                    unaligned_half = channels % 8 != 0 and dtype != torch.float32
+                    for backends in ("cudnn-first", "math") if unaligned_half else ("cudnn-first", "efficient", "math"):
+                        cases.append(("cuda", dtype, masked, backends, channels))
+                    if dtype != torch.float32:
+                        # FlashAttention takes no mask, cuDNN no float32
+                        if not unaligned_half:
+                            cases.append(("cuda", dtype, masked, "cudnn", channels))
+                        if not masked:
+                            cases.append(("cuda", dtype, masked, "flash", channels))
     return cases
 
 
@@ -114,7 +120,7 @@ def _ulps(dtype):
 
 class TestSdpaLse(unittest.TestCase):
     @parameterized.expand(_cases(), skip_on_empty=True)
-    def test_blocks_match_sdpa(self, device, dtype, masked, backends, nq=200, blocks=(97, 150, 64), batch=2, heads=4, channels=64):
+    def test_blocks_match_sdpa(self, device, dtype, masked, backends, channels, nq=200, blocks=(97, 150, 64), batch=2, heads=4):
         """Merged output and per-block gradients against float64 SDPA over all keys."""
         if device == "cuda":
             _skip_unless_available(backends, torch.device(device, torch.cuda.current_device()))
