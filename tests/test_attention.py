@@ -1363,7 +1363,7 @@ class TestCrossDeviceExecution(unittest.TestCase):
             qd, kd = (t.to(device).requires_grad_(True) for t in (q, kv))
             out = module(qd, kd, kd)
             out.square().sum().backward()
-            return out.detach().cpu(), qd.grad.cpu(), kd.grad.cpu()
+            return (out.detach().cpu(), qd.grad.cpu(), kd.grad.cpu()) + tuple(p.grad.cpu() for p in module.parameters())
 
         # other suites may have moved the current device, so pin it here
         with torch.cuda.device(cur):
@@ -1372,7 +1372,8 @@ class TestCrossDeviceExecution(unittest.TestCase):
             torch.cuda.synchronize(other)
             # the guard restores the current device when the op returns
             self.assertEqual(torch.cuda.current_device(), cur.index)
-        for label, g, e in zip(("output", "grad q", "grad kv"), got, expected):
+        labels = ["output", "grad q", "grad kv"] + [f"parameter grad {n}" for n, _ in ref.named_parameters()]
+        for label, g, e in zip(labels, got, expected):
             with self.subTest(what=label):
                 self.assertTrue(compare_tensors(f"{name} {label}", g, e, atol=1e-5, rtol=1e-4))
 
@@ -2168,6 +2169,15 @@ class TestNeighborhoodAttentionRaggedS2(unittest.TestCase):
 
         self.assertTrue(compare_tensors("output", out, out_ref, atol=atol, rtol=rtol))
 
+        # and every gradient, from the same upstream gradient
+        grad = torch.randn_like(out)
+        grads_ref = torch.autograd.grad(out_ref, list(inputs_ref.values()) + list(model.parameters()), grad_outputs=grad, retain_graph=True)
+        grads = torch.autograd.grad(out, list(inputs.values()) + list(model.parameters()), grad_outputs=grad)
+        names = list(inputs.keys()) + [name for name, _ in model.named_parameters()]
+        pg_ulps = param_grad_ulps(batch * grid.npoints, torch.float32)
+        for name, got, expected in zip(names, grads, grads_ref):
+            self.assertTrue(compare_tensors(f"grad {name}", got, expected, atol=atol, rtol=rtol, ulps=0 if name in inputs else pg_ulps), f"grad {name}")
+
     def test_the_quadrature_weights_integrate_to_the_sphere(self):
         """A constant field must integrate to the sphere's area, at every resolution."""
         for nside in (1, 2, 4, 8):
@@ -2652,11 +2662,23 @@ class TestAttentionS2RingGrids(unittest.TestCase):
             run(as_grid("equiangular", nlat=8, nlon=16))
 
     def test_self_attention_on_healpix(self):
-        """One tensor bound to all three inputs takes the aliased path; it must agree with passing it three times."""
+        """One tensor bound to all three inputs takes the aliased path; it must agree with passing it three times, gradients included."""
         grid = HealpixGrid(nside=4)
         model = AttentionS2(grid_in=grid, grid_out=grid, in_channels=8, num_heads=2).to(self.device)
-        x = torch.randn(2, 8, grid.npoints, device=self.device)
-        self.assertTrue(compare_tensors("self attention", model(x), model(x, x.clone(), x.clone()), atol=1e-6, rtol=1e-5))
+        x = torch.randn(2, 8, grid.npoints, device=self.device, requires_grad=True)
+        copies = [x.detach().clone().requires_grad_() for _ in range(3)]
+        out, out_ref = model(x), model(*copies)
+        self.assertTrue(compare_tensors("output", out, out_ref, atol=1e-6, rtol=1e-5), "output")
+
+        # the aliased input's gradient is the sum of the three
+        grad = torch.randn_like(out)
+        params = list(model.parameters())
+        grads = torch.autograd.grad(out, [x] + params, grad_outputs=grad)
+        grads_ref = torch.autograd.grad(out_ref, copies + params, grad_outputs=grad)
+        self.assertTrue(compare_tensors("input grad", grads[0], sum(grads_ref[:3]), atol=1e-6, rtol=1e-5), "input grad")
+        pg_ulps = param_grad_ulps(2 * grid.npoints, torch.float32)
+        for (name, _), got, expected in zip(model.named_parameters(), grads[1:], grads_ref[3:]):
+            self.assertTrue(compare_tensors(f"parameter grad {name}", got, expected, atol=1e-6, rtol=1e-5, ulps=pg_ulps), f"parameter grad {name}")
 
     def test_ragged_shape_errors(self):
         """A ragged side takes (batch, channels, npoints); a regular-shaped tensor there is rejected, and vice versa."""

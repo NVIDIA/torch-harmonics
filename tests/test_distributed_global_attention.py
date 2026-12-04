@@ -55,12 +55,30 @@ import torch_harmonics.distributed as thd
 _DIST_CTX = {}
 
 
-def _ulps(dtype):
+def _ulps(dtype, kv_exchange="all-gather"):
     """
     ULP budget, of max|ref| in ``dtype``, for the output and input gradients against the serial
-    layer. fp16/bf16: see amp_ulps. fp32: see _FP32_ULPS.
+    layer. fp16/bf16: see amp_ulps; fp32: see _FP32_ULPS. The ring's are larger and grow with
+    the number of blocks it merges, see _RING_FP32_ULPS and _ring_blocks_factor.
     """
-    return amp_ulps(dtype) or _FP32_ULPS
+    if kv_exchange != "ring":
+        return amp_ulps(dtype) or _FP32_ULPS
+    return (amp_ulps(dtype) or _RING_FP32_ULPS) * _ring_blocks_factor()
+
+
+#: the number of ring blocks the ring budgets are measured for
+_RING_BLOCKS = 4
+
+
+def _ring_blocks_factor():
+    """
+    How much more than over _RING_BLOCKS blocks the ring may be off over the spatial group's.
+    Every block's partial output and partial dQ are rounded to the dtype of the kernels
+    before they are merged, so the error grows with the number of blocks; in fp16/bf16 that
+    is the rounding of every partial to the half dtype, where the serial kernel rounds dQ once.
+    Measured on gloo at 4x2: bf16 dQ 2.6 ULPs, against up to 0.8 on four ranks.
+    """
+    return max(1.0, thd.spatial_group_size() / _RING_BLOCKS)
 
 
 #: fp32 budget for the output and input gradients. The distributed layer sums the same terms
@@ -70,6 +88,17 @@ def _ulps(dtype):
 #: cancels much of itself. Measured on gloo over 1x1 to 4x1, 1x4 and 3x2, with 128-512 input
 #: points: up to 14.7 ULPs (dQ, 1x4), outputs and dK/dV under 5.
 _FP32_ULPS = 32.0
+
+#: fp32 budget of the ring over up to _RING_BLOCKS blocks. It splits those sums further: every
+#: block of keys gives a partial output and a partial dQ, each rounded to fp32 before they are
+#: merged, so a sum that cancels as dQ's does loses more of itself. Measured on gloo over 1x4,
+#: 4x1, 2x2 and 3x2: up to 31.5 ULPs (dQ, 4x1), outputs up to 11, dK/dV up to 22.
+_RING_FP32_ULPS = 64.0
+
+
+def _with_every_exchange(cases):
+    """Every case once for every K/V exchange."""
+    return [param(*case.args, **case.kwargs, kv_exchange=exchange) for exchange in ("all-gather", "ring") for case in cases]
 
 
 def setUpModule():
@@ -87,6 +116,21 @@ class TestDistributedAttentionS2(ShardedFieldMixin, unittest.TestCase):
     def setUpClass(cls):
         setup_class_from_context(cls, _DIST_CTX)
 
+    def _assert_all_match(self, checks, dtype, verbose=False):
+        """
+        Compare every ``(name, result, reference, ulps)`` of ``checks``, and fail naming each
+        that does not match on some rank, with its margin printed (pytest shows it with the
+        failure).
+        """
+        failing = []
+        for name, result, reference, ulps in checks:
+            ok = compare_tensors(name, result, reference, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, verbose=verbose)
+            # one collective per check on every rank, so that all agree on which failed
+            if not reduce_success(ok, self.device):
+                compare_tensors(name, result, reference, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, report=True)
+                failing.append(name)
+        self.assertFalse(failing, f"the distributed layer does not match the serial one in: {', '.join(failing)}")
+
     def _allreduce_param_grad(self, tensor):
         """The global parameter gradient: every rank's holds its own points' share, summed over the spatial group."""
         out = tensor.contiguous().clone()
@@ -95,27 +139,31 @@ class TestDistributedAttentionS2(ShardedFieldMixin, unittest.TestCase):
         return out
 
     @parameterized.expand(
-        [
-            # grid_in, in_shape, grid_out, out_shape, batch, channels, heads[, extra layer kwargs, dtype, self-attention]
-            param("equiangular", (16, 32), "equiangular", (16, 32), 2, 8, 2, self_attention=True),
-            param("equiangular", (16, 32), "equiangular", (16, 32), 2, 8, 2),
-            param("legendre-gauss", (16, 32), "legendre-gauss", (8, 16), 2, 8, 2),  # downsampling
-            param("equiangular", (8, 16), "lobatto", (16, 32), 2, 8, 2),  # upsampling, another quadrature
-            param("equiangular", (16, 32), "equiangular", (16, 32), 2, 8, 2, kwargs=dict(k_channels=4, out_channels=12)),
-            param("equiangular", (16, 32), "equiangular", (16, 32), 2, 8, 2, kwargs=dict(use_qknorm=True)),
-            param("equiangular", (16, 32), "equiangular", (8, 16), 2, 8, 2, kwargs=dict(scale="trainable")),
-            param("healpix", (4,), "healpix", (4,), 2, 8, 2, self_attention=True),  # equal-area: no mask
-            param("healpix", (4,), "equiangular", (9, 16), 2, 8, 2),  # decode onto a regular grid: no mask
-            param("equiangular", (9, 16), "healpix", (4,), 2, 8, 2, kwargs=dict(use_qknorm=True)),  # encode: masked
-            param("healpix+radial", (4,), "healpix+radial", (4,), 2, 8, 2),  # a product grid, shells folded into the batch
-            param("equiangular+radial", (8, 16), "equiangular+radial", (8, 16), 2, 8, 2),
-            param("equiangular", (16, 32), "equiangular", (16, 32), 2, 8, 2, dtype=torch.bfloat16),
-            param("equiangular", (16, 32), "equiangular", (8, 16), 2, 8, 2, dtype=torch.float16),
-            param("healpix", (4,), "healpix", (4,), 2, 8, 2, dtype=torch.bfloat16),
-        ],
+        _with_every_exchange(
+            [
+                # grid_in, in_shape, grid_out, out_shape, batch, channels, heads[, extra layer kwargs, dtype, self-attention]
+                param("equiangular", (16, 32), "equiangular", (16, 32), 2, 8, 2, self_attention=True),
+                param("equiangular", (16, 32), "equiangular", (16, 32), 2, 8, 2),
+                param("legendre-gauss", (16, 32), "legendre-gauss", (8, 16), 2, 8, 2),  # downsampling
+                param("equiangular", (8, 16), "lobatto", (16, 32), 2, 8, 2),  # upsampling, another quadrature
+                param("equiangular", (16, 32), "equiangular", (16, 32), 2, 8, 2, kwargs=dict(k_channels=4, out_channels=12)),
+                param("equiangular", (16, 32), "equiangular", (16, 32), 2, 8, 2, kwargs=dict(use_qknorm=True)),
+                param("equiangular", (16, 32), "equiangular", (8, 16), 2, 8, 2, kwargs=dict(scale="trainable")),
+                param("healpix", (4,), "healpix", (4,), 2, 8, 2, self_attention=True),  # equal-area: no mask
+                param("healpix", (4,), "equiangular", (9, 16), 2, 8, 2),  # decode onto a regular grid: no mask
+                param("equiangular", (9, 16), "healpix", (4,), 2, 8, 2, kwargs=dict(use_qknorm=True)),  # encode: masked
+                param("healpix+radial", (4,), "healpix+radial", (4,), 2, 8, 2),  # a product grid, shells folded into the batch
+                param("equiangular+radial", (8, 16), "equiangular+radial", (8, 16), 2, 8, 2),
+                param("equiangular", (16, 32), "equiangular", (16, 32), 2, 8, 2, dtype=torch.bfloat16),
+                param("equiangular", (16, 32), "equiangular", (8, 16), 2, 8, 2, dtype=torch.float16),
+                param("healpix", (4,), "healpix", (4,), 2, 8, 2, dtype=torch.bfloat16),
+            ]
+        ),
         skip_on_empty=True,
     )
-    def test_matches_serial(self, grid_in, in_shape, grid_out, out_shape, batch, channels, heads, kwargs=None, dtype=torch.float32, self_attention=False, verbose=False):
+    def test_matches_serial(
+        self, grid_in, in_shape, grid_out, out_shape, batch, channels, heads, kwargs=None, dtype=torch.float32, self_attention=False, kv_exchange="all-gather", verbose=False
+    ):
         """Output, input gradients and parameter gradients against the serial layer on the global fields."""
         gin, gout = make_grid(grid_in, in_shape), make_grid(grid_out, out_shape)
         self.skip_unless_decomposable(gin, gout)
@@ -126,11 +174,11 @@ class TestDistributedAttentionS2(ShardedFieldMixin, unittest.TestCase):
         kwargs = dict(kwargs or {})
         trainable = kwargs.pop("scale", None) == "trainable"
 
-        def build(cls):
+        def build(cls, **extra):
             scale = {"scale": torch.nn.Parameter(torch.tensor(0.4))} if trainable else {}
-            return cls(gin, gout, in_channels=channels, num_heads=heads, **kwargs, **scale).to(self.device)
+            return cls(gin, gout, in_channels=channels, num_heads=heads, **kwargs, **scale, **extra).to(self.device)
 
-        serial, layer = build(th.AttentionS2), build(thd.DistributedAttentionS2)
+        serial, layer = build(th.AttentionS2), build(thd.DistributedAttentionS2, kv_exchange=kv_exchange)
         layer.load_state_dict(serial.state_dict())
 
         q = torch.randn(batch, channels, *gout.shape, device=self.device)
@@ -155,17 +203,15 @@ class TestDistributedAttentionS2(ShardedFieldMixin, unittest.TestCase):
             out_local = layer(*local)
         out_local.backward(self.split_field(ograd, shard_q).to(out_local.dtype))
 
-        verbose = verbose and self.world_rank == 0
-        ulps = _ulps(dtype)
-        ok = compare_tensors("output", self.gather_field(out_local.detach(), shard_q), out.detach(), atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, verbose=verbose)
+        ulps = _ulps(dtype, kv_exchange)
+        checks = [("output", self.gather_field(out_local.detach(), shard_q), out.detach(), ulps)]
         shards = [shard_q] if self_attention else [shard_q, shard_kv, shard_kv]
         for name, x_local, x, shard in zip("qkv", local, inputs, shards):
-            ok &= compare_tensors(f"input grad {name}", self.gather_field(x_local.grad, shard), x.grad, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, verbose=verbose)
+            checks.append((f"input grad {name}", self.gather_field(x_local.grad, shard), x.grad, ulps))
         n_reduce = batch * max(gin.npoints, gout.npoints)
         for (name, p_serial), (_, p) in zip(serial.named_parameters(), layer.named_parameters()):
-            grad = self._allreduce_param_grad(p.grad)
-            ok &= compare_tensors(f"parameter grad {name}", grad, p_serial.grad, atol=0.0, rtol=0.0, ulps=param_grad_ulps(n_reduce, dtype), eps_dtype=dtype, verbose=verbose)
-        self.assertTrue(reduce_success(ok, self.device), "the distributed layer does not match the serial one")
+            checks.append((f"parameter grad {name}", self._allreduce_param_grad(p.grad), p_serial.grad, param_grad_ulps(n_reduce, dtype)))
+        self._assert_all_match(checks, dtype, verbose=verbose and self.world_rank == 0)
 
     @parameterized.expand(
         [
@@ -204,15 +250,65 @@ class TestDistributedAttentionS2(ShardedFieldMixin, unittest.TestCase):
         layer.load_state_dict(serial.state_dict())
         x = torch.randn(2, 4, *g.shape, device=self.device)
         with torch.no_grad():
-            ok = compare_tensors("eval output", self.gather_field(layer(self.split_field(x, layer.shard_in)), layer.shard_in), serial(x), atol=0.0, rtol=0.0, ulps=_FP32_ULPS)
-        self.assertTrue(reduce_success(ok, self.device))
+            self._assert_all_match([("eval output", self.gather_field(layer(self.split_field(x, layer.shard_in)), layer.shard_in), serial(x), _FP32_ULPS)], torch.float32)
+
+    @parameterized.expand([["all-gather"], ["ring"]], skip_on_empty=True)
+    def test_float64_survives_autocast(self, kv_exchange):
+        """
+        A float64 layer under autocast stays float64, as the serial one does: autocast leaves
+        float64 alone, and so do the exchanges.
+        """
+        g = make_grid("equiangular", (8, 16))
+        set_seed(333)
+        serial = th.AttentionS2(g, g, in_channels=4, num_heads=2).to(self.device, torch.float64)
+        layer = thd.DistributedAttentionS2(g, g, in_channels=4, num_heads=2, kv_exchange=kv_exchange).to(self.device, torch.float64)
+        layer.load_state_dict(serial.state_dict())
+        x = torch.randn(2, 4, *g.shape, device=self.device, dtype=torch.float64, requires_grad=True)
+        x_local = self.split_field(x.detach(), layer.shard_in).requires_grad_()
+        with torch.autocast(self.device.type, dtype=torch.bfloat16):
+            out = serial(x)
+            out_local = layer(x_local)
+        self.assertEqual(out.dtype, torch.float64)
+        self.assertEqual(out_local.dtype, torch.float64)
+        ograd = torch.randn_like(out)
+        out.backward(ograd)
+        out_local.backward(self.split_field(ograd, layer.shard_in))
+
+        ulps = _ulps(torch.float64, kv_exchange)
+        checks = [
+            ("output", self.gather_field(out_local.detach(), layer.shard_in), out.detach(), ulps),
+            ("input grad", self.gather_field(x_local.grad, layer.shard_in), x.grad, ulps),
+        ]
+        n_reduce = 2 * g.npoints
+        for (name, p_serial), (_, p) in zip(serial.named_parameters(), layer.named_parameters()):
+            self.assertEqual(p.grad.dtype, torch.float64)
+            checks.append((f"parameter grad {name}", self._allreduce_param_grad(p.grad), p_serial.grad, param_grad_ulps(n_reduce, torch.float64)))
+        self._assert_all_match(checks, torch.float64)
 
     def test_kv_exchange_is_validated(self):
-        """Only the all-gather exchange exists so far; anything else is refused, and the choice shows in the repr."""
+        """An unknown exchange is refused, and the choice shows in the repr."""
         g = make_grid("equiangular", (8, 16))
         with self.assertRaisesRegex(ValueError, "kv_exchange must be one of"):
-            thd.DistributedAttentionS2(g, g, in_channels=4, num_heads=1, kv_exchange="ring")
+            thd.DistributedAttentionS2(g, g, in_channels=4, num_heads=1, kv_exchange="allgather")
         self.assertIn("kv_exchange='all-gather'", repr(thd.DistributedAttentionS2(g, g, in_channels=4, num_heads=1)))
+        self.assertIn("kv_exchange='ring'", repr(thd.DistributedAttentionS2(g, g, in_channels=4, num_heads=1, kv_exchange="ring")))
+
+    def test_ring_refuses_dropout(self):
+        """The ring keeps no per-block random-number state, so attention dropout is refused up front."""
+        g = make_grid("equiangular", (8, 16))
+        with self.assertRaisesRegex(ValueError, "does not support attention dropout"):
+            thd.DistributedAttentionS2(g, g, in_channels=4, num_heads=1, drop_rate=0.1, kv_exchange="ring")
+
+    def test_ring_refuses_double_backward(self):
+        """The ring's backward runs the kernels' backward ops, which have no gradient: create_graph is refused, not silently wrong."""
+        if not thd.is_distributed_spatial():
+            self.skipTest("on a single rank the ring is not used")
+        g = make_grid("equiangular", (8, 16))
+        layer = thd.DistributedAttentionS2(g, g, in_channels=4, num_heads=1, kv_exchange="ring").to(self.device)
+        x = self.split_field(torch.randn(2, 4, *g.shape, device=self.device), layer.shard_in).requires_grad_()
+        out = layer(x)
+        with self.assertRaisesRegex(RuntimeError, "does not support double backward"):
+            torch.autograd.grad(out.square().sum(), x, create_graph=True)
 
     def test_healpix_refuses_an_azimuthal_decomposition(self):
         """HEALPix decomposes along latitude only, as for every distributed layer."""

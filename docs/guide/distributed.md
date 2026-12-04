@@ -338,14 +338,38 @@ exchange along longitude, and `"all-gather"` is refused.
 `DistributedAttentionS2` computes the query, key and value projections on every
 rank's own points, then brings the keys and values of all ranks together over the
 spatial group, {func}`~torch_harmonics.distributed.spatial_group`, and attends with
-its own queries to all of them, so its output is split like its queries. With
-`kv_exchange="all-gather"`, so far the only exchange, keys and values are gathered
-in one collective and attention is one ordinary call of
+its own queries to all of them, so its output is split like its queries. How the
+keys and values come together is chosen by `kv_exchange`:
+
+| `kv_exchange`            | Forward                                                                 | Backward                                                                   | Holds per rank                  | Not supported            |
+| ------------------------ | ----------------------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------- | ------------------------ |
+| `"all-gather"` (default) | one all-gather of K and V, one `scaled_dot_product_attention` call      | one reduce-scatter of dK and dV                                            | K and V of the whole input grid | —                        |
+| `"ring"`                 | K and V travel around the spatial group, one block per step, overlapped | K and V travel again, with float32 dK and dV accumulators that return home | K and V of at most four blocks  | dropout, double backward |
+
+With `"all-gather"` attention is one ordinary call of
 `scaled_dot_product_attention`, with everything the serial layer offers: the fused
 kernels, cuDNN for the log-weight mask, dropout, autocast. Every rank then holds
 the keys and values of the whole input grid, though never the attention scores
-beyond what the fused kernels hold. The log-weight mask is assembled once, in the
-order in which the gathered keys arrive.
+beyond what the fused kernels hold.
+
+With `"ring"` no rank holds the keys and values of the whole grid, only a few blocks:
+its own, which the backward needs, the one it attends to, the one in flight, and,
+for a moment as each hop completes, a copy of the received block, so at most four
+blocks with three or more spatial ranks (the backward carries float32 dK and dV
+accumulators along with them). Every step attends to one block, with the fused kernel SDPA would
+pick (cuDNN first with the mask), and the partial outputs are merged by the
+log-sum-exps of their blocks. Each hop is posted before the step's attention and so
+overlaps it. The backward runs the kernels' backward per block, with the merged
+output and log-sum-exp, and returns the key and value gradients to their owners
+with the blocks. It takes the memory of the keys and values of the whole grid off
+every rank, at the cost of as many hops as there are spatial ranks, each a
+latency-bound exchange when the blocks are small, and of float32 gradient
+accumulators on the wire in the backward. It does not support attention dropout
+yet (a layer with `drop_rate > 0` is refused) nor double backward.
+
+Either way the log-weight mask is assembled once, in the order of the spatial
+group's ranks, and the result agrees with `AttentionS2` up to the order of
+summation.
 
 ## 6. How the distributed SHT works internally
 
