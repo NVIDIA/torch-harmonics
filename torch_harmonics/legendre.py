@@ -117,8 +117,8 @@ def legpoly(
         Normalization of the Legendre polynomials, by default ``"ortho"``: ``"ortho"`` for the
         orthonormal spherical harmonics, ``"unnorm"`` scales them by :math:`\sqrt{4\pi}`
         (:math:`1/\sqrt{4\pi}` if ``inverse``), and ``"schmidt"`` additionally divides by
-        :math:`\sqrt{2l + 1}` (multiplies if ``inverse``). Any other value is treated like
-        ``"unnorm"``.
+        :math:`\sqrt{2l + 1}` (multiplies if ``inverse``). ``"four-pi"`` is an alias for
+        ``"unnorm"``. Any other value raises a ``ValueError``.
     inverse : Optional[bool]
         Whether to compute the table of the synthesis (inverse SHT) rather than the analysis;
         it differs only for ``norm`` other than ``"ortho"``, see above
