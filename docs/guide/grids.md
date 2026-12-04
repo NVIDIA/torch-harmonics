@@ -382,27 +382,8 @@ an azimuth group of more than one rank is rejected.
 
 Before v1.0.0, layers took a resolution and a grid name. They now take a
 descriptor, usually as the first argument, and calling them the old way raises a
-`TypeError` that shows the replacement.
-
-| before v1.0.0                                                                                         | now                                                                      |
-| ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `RealSHT(nlat, nlon, grid="legendre-gauss")`                                                          | `RealSHT(th.as_grid("legendre-gauss", nlat=nlat, nlon=nlon))`            |
-| `QuadratureS2((nlat, nlon), grid="equiangular")`                                                      | `QuadratureS2(th.as_grid("equiangular", nlat=nlat, nlon=nlon))`          |
-| `ResampleS2(nlat_in, nlon_in, nlat_out, nlon_out, grid_in=..., grid_out=...)`                         | `ResampleS2(grid_in, grid_out)`                                          |
-| `DiscreteContinuousConvS2(c_in, c_out, in_shape, out_shape, kernel_shape, grid_in=..., grid_out=...)` | `DiscreteContinuousConvS2(grid_in, grid_out, c_in, c_out, kernel_shape)` |
-| `NeighborhoodAttentionS2(c_in, in_shape, out_shape, grid_in=..., grid_out=...)`                       | `NeighborhoodAttentionS2(grid_in, grid_out, c_in)`                       |
-| `GaussianRandomFieldS2(nlat, grid=...)` (with `nlon = 2 * nlat`)                                      | `GaussianRandomFieldS2(th.as_grid(..., nlat=nlat, nlon=2 * nlat))`       |
-
-The same pattern applies to the other layers and to their distributed versions.
-Other changes to look out for:
-
-- The grid name `"equiangular-trapezoidal"` is now `"trapezoidal"`.
-- The default `theta_cutoff` of the DISCO convolutions and neighborhood attention
-  is now one node spacing of the grid, `grid.max_node_spacing`, rather than
-  `pi / (nlat - 1)`. The two agree on an equiangular grid with
-  `nlon = 2 * (nlat - 1)` or more; elsewhere a warning tells you the default
-  changed. Pass `theta_cutoff` explicitly to keep the old value, or use
-  `th.truncate_support(grid)` to see the new one.
+`TypeError` that shows the replacement. The {doc}`migration guide <../migration>`
+lists the new calls, and the other changes to check when moving from 0.9.
 
 ## Storing a grid in a config
 
