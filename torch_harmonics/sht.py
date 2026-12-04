@@ -603,8 +603,9 @@ class RealSHT(SharedBufferMixin, nn.Module):
         Non-inclusive upper bound on degree minus order: retain only ``l - m < lmmax``.
         ``None`` leaves this bandwidth unrestricted.
     norm : str
-        Normalization convention, by default ``"ortho"``. The forward and inverse transform
-        must use the same one; their round trip is the identity for every choice.
+        Normalization convention, by default ``"ortho"``. Use the same one for the forward
+        and the inverse transform, so that their round trip carries no extra scale factor;
+        it then recovers band-limited fields within the grid's recovery bounds.
 
         * ``"ortho"``: orthonormal harmonics, :math:`\int_{S^2} |Y_l^m|^2 \, d\Omega = 1`.
         * ``"unnorm"``, also called ``"four-pi"``: the analysis uses :math:`4\pi`-normalized harmonics
@@ -875,8 +876,9 @@ class InverseRealSHT(SharedBufferMixin, nn.Module):
         Non-inclusive upper bound on degree minus order: retain only ``l - m < lmmax``.
         ``None`` leaves this bandwidth unrestricted.
     norm : str
-        Normalization convention, by default ``"ortho"``. The forward and inverse transform
-        must use the same one; their round trip is the identity for every choice.
+        Normalization convention, by default ``"ortho"``. Use the same one for the forward
+        and the inverse transform, so that their round trip carries no extra scale factor;
+        it then recovers band-limited fields within the grid's recovery bounds.
 
         * ``"ortho"``: orthonormal harmonics, :math:`\int_{S^2} |Y_l^m|^2 \, d\Omega = 1`.
         * ``"unnorm"``, also called ``"four-pi"``: the analysis uses :math:`4\pi`-normalized harmonics
@@ -1122,8 +1124,9 @@ class RealVectorSHT(SharedBufferMixin, nn.Module):
         Non-inclusive upper bound on degree minus order: retain only ``l - m < lmmax``.
         ``None`` leaves this bandwidth unrestricted.
     norm : str
-        Normalization convention, by default ``"ortho"``. The forward and inverse transform
-        must use the same one; their round trip is the identity for every choice.
+        Normalization convention, by default ``"ortho"``. Use the same one for the forward
+        and the inverse transform, so that their round trip carries no extra scale factor;
+        it then recovers band-limited fields within the grid's recovery bounds.
 
         * ``"ortho"``: orthonormal harmonics, :math:`\int_{S^2} |Y_l^m|^2 \, d\Omega = 1`.
         * ``"unnorm"``, also called ``"four-pi"``: the analysis uses :math:`4\pi`-normalized harmonics
@@ -1397,8 +1400,9 @@ class InverseRealVectorSHT(SharedBufferMixin, nn.Module):
         Non-inclusive upper bound on degree minus order: retain only ``l - m < lmmax``.
         ``None`` leaves this bandwidth unrestricted.
     norm : str
-        Normalization convention, by default ``"ortho"``. The forward and inverse transform
-        must use the same one; their round trip is the identity for every choice.
+        Normalization convention, by default ``"ortho"``. Use the same one for the forward
+        and the inverse transform, so that their round trip carries no extra scale factor;
+        it then recovers band-limited fields within the grid's recovery bounds.
 
         * ``"ortho"``: orthonormal harmonics, :math:`\int_{S^2} |Y_l^m|^2 \, d\Omega = 1`.
         * ``"unnorm"``, also called ``"four-pi"``: the analysis uses :math:`4\pi`-normalized harmonics

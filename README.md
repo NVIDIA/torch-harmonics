@@ -57,8 +57,8 @@ All of it is provided as `torch.nn.Module`s, differentiable, `torch.compile`-fri
 - **Spectral convolutions**: `SpectralConvS2`, the building block of SFNO.
 - **Discrete-continuous (DISCO) convolutions** [5]: `DiscreteContinuousConvS2` and `DiscreteContinuousConvTransposeS2`, localized convolutions with a choice of filter bases [2].
 - **Attention on the sphere** [6]: global `AttentionS2` and geodesic `NeighborhoodAttentionS2`.
-- **Resampling, integration and random fields**: `ResampleS2`, `QuadratureS2`, `QuadratureVolume` and `random_fields.GaussianRandomFieldS2`.
-- **Grids**: equiangular, Fejér-1, Legendre-Gauss, Lobatto, trapezoidal and HEALPix, radial grids and their products for volumetric data; every layer accepts all of them.
+- **Resampling, integration and random fields**: `ResampleS2`, `QuadratureS2`, `QuadratureVolume` and `GaussianRandomFieldS2`.
+- **Grids**: equiangular, Fejér-1, Legendre-Gauss, Lobatto, trapezoidal and HEALPix, and their products with radial grids for volumetric data. Every layer accepts every angular grid, and all but `GaussianRandomFieldS2` a product grid.
 - **Distributed counterparts** of every layer in `torch_harmonics.distributed`, for model parallelism over a 2D process grid.
 
 torch-harmonics has been used to implement a variety of differentiable PDE solvers, which generated the animations below, and spherical neural operators [1, 2, 6].
@@ -165,7 +165,9 @@ coeffs[..., 0].imag = 0                            # order 0 is real for a real 
 coeffs = torch.tril(coeffs)                        # only l >= m exists
 field = isht(coeffs)                               # (4, 64, 128)
 
-print(torch.allclose(sht(field), coeffs, atol=1e-4))   # True: analysis recovers the coefficients
+# analysis recovers the coefficients: to about 1e-6 in float32, or 1e-3 on GPUs that run
+# float32 matmuls in TF32, as NVIDIA's PyTorch containers do by default
+print((sht(field) - coeffs).abs().max())
 
 # a learnable DISCO convolution on the same grid
 conv = th.DiscreteContinuousConvS2(grid_in=grid, grid_out=grid, in_channels=1, out_channels=8, kernel_shape=3).to(device)
@@ -237,7 +239,7 @@ y = decode(q, key=h, value=h)                          # keys and values on the 
 Volumetric fields on balls, shells or the space outside a sphere use a radial grid
 together with any of the grids above. `th.SphericalProductGrid(angular, radial)` samples
 the same angular grid at every radius, and a field on it is laid out
-`(..., nr, *angular.shape)`. Every layer accepts a product grid and acts on each shell
+`(..., nr, *angular.shape)`. Every layer except `GaussianRandomFieldS2` accepts a product grid and acts on each shell
 alike, treating the radius as a batch axis. `th.QuadratureVolume` integrates over the
 volume:
 
@@ -259,10 +261,14 @@ See [Grids](https://nvidia.github.io/torch-harmonics/api/utilities.html#grids) f
 `torch_harmonics.distributed` has a distributed counterpart of every layer, for model parallelism over a 2D process grid that splits fields along latitude (polar ranks) and longitude (azimuth ranks). Each rank holds its piece of the field; the layers take the *global* grid and derive each rank's shard from it. Register the process groups once, built on every rank:
 
 ```python
+import os
+
+import torch
 import torch.distributed as dist
 import torch_harmonics as th
 import torch_harmonics.distributed as thd
 
+torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))  # bind this rank to its GPU first
 dist.init_process_group(backend="nccl")
 num_polar, num_azimuth = 2, 4                      # world size 8
 rank, size = dist.get_rank(), dist.get_world_size()
@@ -410,26 +416,26 @@ Each script runs with `python train.py`; `--help` lists its options.
 
 ## Remarks on automatic mixed precision (AMP) support
 
-The SHTs use `torch.fft`, whose cuFFT kernels transform `float16` and `bfloat16` tensors only along dimensions whose sizes are powers of two. Inside `torch.autocast` the transforms therefore fail on most grids. Run them in `float32` with autocast disabled:
+The layers run under `torch.autocast` in `float16` and `bfloat16`. The SHTs keep their Legendre contraction in the low precision, and run the FFT in `float32` where they have to: for `bfloat16`, which has no complex type, and for `float16` on HEALPix. On a regular grid, `float16` FFTs run in `float16`, where cuFFT takes only lengths that are powers of two: an SHT on a grid whose `nlon` is not one fails under `float16` autocast. Run it in `float32` with autocast disabled:
 
 ```python
 import torch
 import torch_harmonics as th
 
-grid = th.EquiangularGrid(nlat=361, nlon=720)
+grid = th.EquiangularGrid(nlat=361, nlon=720)      # nlon is not a power of two
 sht = th.RealSHT(grid).cuda()
 proj = torch.nn.Linear(720, 720).cuda()
 x = torch.randn(4, 361, 720, device="cuda")
 
-with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-    y = proj(x)                                    # bfloat16 under autocast
+with torch.autocast(device_type="cuda", dtype=torch.float16):
+    y = proj(x)                                    # float16 under autocast
     with torch.autocast(device_type="cuda", enabled=False):
         coeffs = sht(y.float())                    # the transform in float32
 ```
 
-`SpectralConvS2` and `DistributedSpectralConvS2` already do this internally: both of their SHTs compute in at least `float32`, and only the spectral bias and channel mixing follow autocast.
+The [SHT guide](https://nvidia.github.io/torch-harmonics/guide/spherical_harmonic_transforms.html#sht-precision) lists the precision of each step for every case. `SpectralConvS2` and `DistributedSpectralConvS2` always run their SHTs in at least `float32`, and only the spectral bias and channel mixing follow autocast.
 
-All layers also run in `float64`, which keeps their precomputed tables in double precision.
+The layers also run in `float64`, which keeps their precomputed tables in double precision, except `DistributedNeighborhoodAttentionS2` on regular grids, whose CUDA kernels compute in `float32`.
 
 ## Contributors
 

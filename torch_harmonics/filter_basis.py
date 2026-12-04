@@ -401,7 +401,7 @@ class HarmonicFilterBasis(FilterBasis):
         ``n_y * n_x`` functions.
     normalize : bool, optional
         Whether to divide each basis function by its L2 norm on the disk, by default ``True``.
-        The deprecated ``"morlet"`` basis type is this basis with ``normalize=False``.
+        The ``"morlet"`` basis type, removed in v1.0.0, was this basis with ``normalize=False``.
 
     Raises
     ------

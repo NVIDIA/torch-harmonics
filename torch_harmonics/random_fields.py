@@ -209,8 +209,9 @@ class GaussianRandomFieldS2(torch.nn.Module):
         xi : torch.Tensor, optional
             Complex spectral noise of shape ``(N, lmax, mmax)``, ``lmax`` and ``mmax`` those of
             ``self.isht``, with independent standard-normal real and imaginary parts, to make
-            the sampling reproducible. If ``None`` (default), it is drawn here in the module's
-            dtype.
+            the sampling reproducible: each part of variance 1, unlike
+            ``torch.randn(..., dtype=torch.complex64)``, whose parts have variance 1/2. If
+            ``None`` (default), it is drawn here in the module's dtype.
 
         Returns
         -------
