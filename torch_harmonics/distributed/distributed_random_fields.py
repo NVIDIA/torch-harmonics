@@ -79,7 +79,7 @@ class DistributedGaussianRandomFieldS2(GaussianRandomFieldS2):
     """
 
     def _inverse_sht(self, grid: GridS2) -> torch.nn.Module:
-        return DistributedInverseRealSHT(grid, norm="unnorm")
+        return DistributedInverseRealSHT(grid, norm="ortho")
 
     def _local_spectrum(self, x: torch.Tensor) -> torch.Tensor:
         """This rank's block ``(..., lmax_local, mmax_local)`` of the global spectrum ``(..., lmax, mmax)``."""
