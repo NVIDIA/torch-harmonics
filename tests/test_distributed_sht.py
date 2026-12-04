@@ -1025,6 +1025,12 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
         self.assertEqual(failed, [], f"the distributed transform under bfloat16 autocast does not match the serial one in: {', '.join(failed)}")
 
     @parameterized.expand([[name] for name in ("DistributedRealSHT", "DistributedInverseRealSHT", "DistributedRealVectorSHT", "DistributedInverseRealVectorSHT")])
+    def test_unknown_norm_is_rejected(self, cls_name):
+        """An unknown normalization raises at construction, as in the serial transforms."""
+        with self.assertRaisesRegex(ValueError, "'bogus'"):
+            getattr(thd, cls_name)(th.as_grid("equiangular", nlat=16, nlon=32), norm="bogus")
+
+    @parameterized.expand([[name] for name in ("DistributedRealSHT", "DistributedInverseRealSHT", "DistributedRealVectorSHT", "DistributedInverseRealVectorSHT")])
     def test_healpix_refuses_an_azimuthal_decomposition(self, cls_name):
         """Rings differ in length, so there is no longitude axis to split: the transform says so at construction."""
         if self.grid_size_w == 1:

@@ -39,6 +39,7 @@ from torch_harmonics._field_contract import check_coeffs, check_field
 from torch_harmonics.cache import SharedBufferMixin
 from torch_harmonics.fft import RingFFT, irfft, rfft
 from torch_harmonics.grid import GridS2, RegularGridS2, SpectralGrid, _rejects_legacy_signature
+from torch_harmonics.legendre import _validate_norm
 from torch_harmonics.radial import split_radial
 from torch_harmonics.sht import (
     BLOCK_SIZE_FROM_ENVIRONMENT,
@@ -355,7 +356,7 @@ class DistributedRealSHT(SharedBufferMixin, nn.Module):
         grid, self.radial = split_radial(grid)
         _setup_grid(self, grid)
         _setup_polar_exchange(self, polar_exchange)
-        self.norm = norm
+        self.norm = _validate_norm(norm)
         self.csphase = csphase
         self.iter = _validate_iter(iter)
 
@@ -610,7 +611,7 @@ class DistributedInverseRealSHT(SharedBufferMixin, nn.Module):
         grid, self.radial = split_radial(grid)
         _setup_grid(self, grid)
         _setup_polar_exchange(self, polar_exchange)
-        self.norm = norm
+        self.norm = _validate_norm(norm)
         self.csphase = csphase
 
         self._trunc = truncate_sht(self.grid, lmax, mmax, lmmax)
@@ -824,7 +825,7 @@ class DistributedRealVectorSHT(SharedBufferMixin, nn.Module):
         grid, self.radial = split_radial(grid)
         _setup_grid(self, grid)
         _setup_polar_exchange(self, polar_exchange)
-        self.norm = norm
+        self.norm = _validate_norm(norm)
         self.csphase = csphase
         self.iter = _validate_iter(iter)
 
@@ -1058,7 +1059,7 @@ class DistributedInverseRealVectorSHT(SharedBufferMixin, nn.Module):
         grid, self.radial = split_radial(grid)
         _setup_grid(self, grid)
         _setup_polar_exchange(self, polar_exchange)
-        self.norm = norm
+        self.norm = _validate_norm(norm)
         self.csphase = csphase
 
         self._trunc = truncate_sht(self.grid, lmax, mmax, lmmax)

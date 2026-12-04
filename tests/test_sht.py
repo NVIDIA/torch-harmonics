@@ -738,6 +738,14 @@ class TestLowPrecisionTransforms(unittest.TestCase):
                 forward(field if autocast else field.to(dtype))
         self.assertTrue(seen and all(d == dtype for d in seen), f"the contraction ran in {seen}, not {dtype}")
 
+    @parameterized.expand([["RealSHT"], ["InverseRealSHT"], ["RealVectorSHT"], ["InverseRealVectorSHT"]])
+    def test_unknown_norm_is_rejected(self, cls_name):
+        """An unknown normalization raises at construction, naming the valid ones, instead of acting as "unnorm"."""
+        with self.assertRaisesRegex(ValueError, "'ortho', 'schmidt', 'four-pi', 'unnorm'.*'backward'"):
+            getattr(th, cls_name)(make_grid("legendre-gauss", (8, 16)), norm="backward")
+        with self.assertRaisesRegex(ValueError, "'bogus'"):
+            legpoly(4, 4, torch.linspace(-1, 1, 5, dtype=torch.float64), norm="bogus")
+
     @parameterized.expand([[grid, shape, vector] for grid, shape in (("legendre-gauss", (8, 16)), ("healpix", (2,))) for vector in (False, True)], skip_on_empty=True)
     def test_integer_field(self, grid_type, shape, vector):
         """An integer field is analyzed as its float32 promotion, not cast back to integers after the FFT."""
