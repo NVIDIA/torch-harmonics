@@ -271,7 +271,8 @@ class AttentionWrapper(nn.Module):
     pre_norm : bool, optional
         Whether to apply layer normalization before attention, by default False
     attention_drop_rate : float, optional
-        Dropout rate of the global attention; ignored in neighborhood mode, by default 0.0
+        Dropout rate of the global attention, by default 0.0. Neighborhood attention has none: a positive rate raises
+        ``NotImplementedError`` in neighborhood mode
     drop_path : float, optional
         Drop path rate, by default 0.0
     attention_mode : str, optional
@@ -290,6 +291,9 @@ class AttentionWrapper(nn.Module):
         self.attention_mode = attention_mode
 
         if attention_mode == "neighborhood":
+            # NeighborhoodAttentionS2 has no attention dropout; refuse a rate rather than ignore it
+            if attention_drop_rate > 0.0:
+                raise NotImplementedError("attention dropout is not supported in neighborhood mode; use attention_drop_rate=0.0 or attention_mode='global'")
             if theta_cutoff is None:
                 theta_cutoff = (7.0 / math.sqrt(math.pi)) * math.pi / (grid.nlat - 1)
             self.att = NeighborhoodAttentionS2(
@@ -300,7 +304,6 @@ class AttentionWrapper(nn.Module):
                 bias=bias,
                 theta_cutoff=theta_cutoff,
                 out_channels=channels,
-                # drop_rate=attention_drop_rate,
             )
         else:
             self.att = AttentionS2(
@@ -384,7 +387,8 @@ class TransformerBlock(nn.Module):
     activation : type of nn.Module, optional
         Activation class of the Mix FFNs, by default nn.GELU
     att_drop_rate : float, optional
-        Dropout rate of the global attention; ignored in neighborhood mode, by default 0.0
+        Dropout rate of the global attention, by default 0.0. Neighborhood attention has none: a positive rate raises
+        ``NotImplementedError`` in neighborhood mode
     drop_path_rates : float or list of float, optional
         Drop path rate of each of the ``nrep`` pairs, or a float for rates increasing linearly from 0 to it, by default 0.0
     attention_mode : str, optional
@@ -645,7 +649,8 @@ class SphericalSegformer(nn.Module):
     filter_basis_type : str, optional
         Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "fourier-bessel", "zernike"), by default "harmonic"
     att_drop_rate : float, optional
-        Dropout rate of the global attention; ignored in neighborhood mode, by default 0.0
+        Dropout rate of the global attention, by default 0.0. Neighborhood attention has none: a positive rate raises
+        ``NotImplementedError`` in neighborhood mode
     drop_path_rate : float, optional
         Maximum drop path rate; the rates increase linearly from 0 to this value over all attention and Mix FFN pairs,
         by default 0.1

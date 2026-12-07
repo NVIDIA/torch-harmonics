@@ -441,3 +441,10 @@ class TestExampleFixes(unittest.TestCase):
         self.assertGreater(torch.count_nonzero(narrow[1:, :4, :4]).item(), 0)
         with self.assertRaisesRegex(ValueError, "lmax_ic"):
             solver.random_initial_condition(lmax_ic=0)
+
+    def test_segformer_refuses_attention_dropout_it_cannot_apply(self):
+        """NeighborhoodAttentionS2 has no attention dropout, so a rate for it is refused rather than ignored."""
+        from torch_harmonics.examples.models.s2segformer import AttentionWrapper
+
+        with self.assertRaisesRegex(NotImplementedError, "neighborhood"):
+            AttentionWrapper(4, self.grid, heads=1, attention_drop_rate=0.1, attention_mode="neighborhood")
