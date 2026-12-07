@@ -436,12 +436,14 @@ class ShallowWaterSolver(nn.Module):
 
         return torch.tril(uspec).to(self._complex_dtype(dtype))
 
-    def random_initial_condition(self, mach=0.1, dtype=None) -> torch.Tensor:
+    def random_initial_condition(self, mach=0.1, dtype=None, lmax_ic=120) -> torch.Tensor:
         """
         Generate a random initial condition on the sphere.
 
-        The coefficients of degrees and orders below 120 are drawn from a standard complex
-        normal distribution, scaled by ``sqrt(4 pi / (120 * 121))``. The geopotential is then
+        The coefficients of degrees and orders below ``lmax_ic`` are drawn from a standard complex
+        normal distribution, scaled by ``sqrt(4 pi / (lmax_ic * (lmax_ic + 1)))``. The spectrum does not
+        depend on the solver's resolution: a solver with ``lmax`` or ``mmax`` below ``lmax_ic`` keeps
+        the degrees and orders it has, and one above leaves the higher ones zero. The geopotential is then
         scaled by ``gravity * hamp`` and offset by the mean geopotential ``gravity * havg``,
         vorticity and divergence by ``mach * sqrt(gravity * havg) / radius``.
 
@@ -456,24 +458,27 @@ class ShallowWaterSolver(nn.Module):
             ``sqrt(gravity * havg)``, by default 0.1.
         dtype : torch.dtype, optional
             Real dtype of the fields, by default None, which uses ``torch.get_default_dtype()``.
+        lmax_ic : int, optional
+            Number of degrees and orders the random spectrum extends over, by default 120.
 
         Returns
         -------
         torch.Tensor
             Spectral state of shape ``(3, lmax, mmax)``: geopotential, vorticity, divergence.
             Complex128 if ``dtype`` is float64, complex64 otherwise.
+
+        Raises
+        ------
+        ValueError
+            If ``lmax_ic`` is not positive.
         """
         dtype = torch.get_default_dtype() if dtype is None else dtype
         device = self.lap.device
         ctype = self._complex_dtype(self.lap.dtype)
 
-        # mach number relative to wave speed
-        llimit = mlimit = 120
-
-        # hgrid = self.havg + hamp * torch.randn(self.nlat, self.nlon, device=device, dtype=dtype)
-        # ugrid = uamp * torch.randn(self.nlat, self.nlon, device=device, dtype=dtype)
-        # vgrid = vamp * torch.randn(self.nlat, self.nlon, device=device, dtype=dtype)
-        # ugrid = torch.stack((ugrid, vgrid))
+        if lmax_ic < 1:
+            raise ValueError(f"lmax_ic must be positive, got {lmax_ic}")
+        llimit = mlimit = lmax_ic
 
         # initial geopotential
         uspec = torch.zeros(3, self.lmax, self.mmax, dtype=ctype, device=self.lap.device)
@@ -532,7 +537,7 @@ class ShallowWaterSolver(nn.Module):
         """
         dnew = self.dudtspec(uspec)
 
-        # forward euler, then 2nd-order adams-bashforth time steps to start.
+        # to start, a missing tendency is replaced by the current one: forward Euler at the first step
         dnow = dnew if dnow is None else dnow
         dold = dnew if dold is None else dold
 

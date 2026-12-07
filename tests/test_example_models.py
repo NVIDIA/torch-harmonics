@@ -425,3 +425,19 @@ class TestExampleFixes(unittest.TestCase):
     def test_dataset_refuses_an_unknown_initial_condition(self):
         with self.assertRaisesRegex(ValueError, "galewsky"):
             ShallowWaterDataset(dt=60.0, nsteps=1, grid=self.grid, initial_condition="galewski", num_examples=1, normalize=False)
+
+    def test_random_initial_condition_spectral_extent(self):
+        """lmax_ic sets how far the random spectrum extends; the default keeps the former 120."""
+        solver = ShallowWaterSolver(self.grid, dt=60.0, lmax=16, mmax=16)
+        torch.manual_seed(0)
+        default = solver.random_initial_condition(mach=0.1, dtype=torch.float64)
+        torch.manual_seed(0)
+        explicit = solver.random_initial_condition(mach=0.1, dtype=torch.float64, lmax_ic=120)
+        torch.testing.assert_close(default, explicit, atol=0, rtol=0)
+
+        narrow = solver.random_initial_condition(mach=0.1, dtype=torch.float64, lmax_ic=4)
+        self.assertEqual(torch.count_nonzero(narrow[1:, 4:, :]).item(), 0)
+        self.assertEqual(torch.count_nonzero(narrow[1:, :, 4:]).item(), 0)
+        self.assertGreater(torch.count_nonzero(narrow[1:, :4, :4]).item(), 0)
+        with self.assertRaisesRegex(ValueError, "lmax_ic"):
+            solver.random_initial_condition(lmax_ic=0)
