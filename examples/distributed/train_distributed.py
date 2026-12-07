@@ -177,13 +177,17 @@ def main(steps=5, batch_size=2):
     # the same initialization on every run; across the ranks, broadcast_parameters aligns it
     torch.manual_seed(0)
     model = Model(grid).to(device)
-    # parameters shared by several spatial ranks start alike on them ...
-    thd.broadcast_parameters(model)
-    # resume from the checkpoint of an earlier run, on this process grid or any other
-    if os.path.exists("checkpoint.pt"):
-        load_full_state_dict(model, torch.load("checkpoint.pt"))
+    # resume from the checkpoint of an earlier run, on this process grid or any other. The
+    # first rank wrote it, so the first rank reads it and sends it to all: on another node,
+    # the file may not be there
+    state = [torch.load("checkpoint.pt") if dist.get_rank() == 0 and os.path.exists("checkpoint.pt") else None]
+    dist.broadcast_object_list(state, src=0)
+    if state[0] is not None:
+        load_full_state_dict(model, state[0])
         if dist.get_rank() == 0:
             print("resuming from checkpoint.pt")
+    # parameters shared by several spatial ranks start alike on them ...
+    thd.broadcast_parameters(model)
     # ... and DDP over the data-parallel group makes the replicas start alike and averages
     # their gradients in the backward pass
     model = DistributedDataParallel(model, process_group=data_group)

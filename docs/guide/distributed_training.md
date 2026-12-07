@@ -153,7 +153,8 @@ pyobject: load_full_state_dict
 ```
 
 The example resumes this way from the `checkpoint.pt` of an earlier run, before
-`DistributedDataParallel` is built. It saves only the model; a run that resumes its
+`DistributedDataParallel` is built. The first rank, which wrote the checkpoint, reads it and
+sends it to every rank, since on another node the file may not exist. It saves only the model; a run that resumes its
 optimizer as well saves the optimizer's state the same way, with the state of the
 spectral weights gathered and split like the weights themselves.
 
