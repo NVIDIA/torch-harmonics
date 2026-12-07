@@ -129,18 +129,45 @@ TORCH_HARMONICS_NATIVE_CPU_ARCH=1 TORCH_HARMONICS_ENABLE_OPENMP=1 \
 ### Runtime environment variables
 
 The following environment variables change the behaviour of the installed
-package. The DISCO ones select which kernels a layer may use; they are read
-whenever a layer selects its backend, so they must be set before the layers are
-built or moved to the GPU. See {ref}`disco-backends` for how the backends are
-chosen.
+package. Each applies to one kind of layer, and some only on certain grids. On a
+product grid (a volumetric field) what counts is its angular grid.
 
-| Variable                                      | Default | Description                                                                                                                                                                                                                                                  |
-| --------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `TORCH_HARMONICS_DISCO_ENABLE_FFT_KERNEL`     | `0`     | Allow the frequency-space input gradient of DISCO convolutions (backend `regular-fft`, fp16/bf16, H100 and B200 / GB200; needs `9.0a` / `10.0a` builds). Faster, but uses more memory.                                                                       |
-| `TORCH_HARMONICS_DISCO_ENABLE_KPACKED_KERNEL` | `1`     | Allow the tensor-core forward of DISCO convolutions (backend `regular-kpacked`, fp16/bf16, H100 and B200 / GB200 / GB300; needs `9.0a` / `10.0a` / `10.3a` builds), which `regular-fft` builds on.                                                           |
-| `TORCH_HARMONICS_DISCO_ENABLE_HANKEL_KERNEL`  | `0`     | Allow the Hankel/Toeplitz tensor-core forward in `regular-kpacked` and `regular-fft` (fp16/bf16, H100 and B200 / GB200; needs `9.0a` / `10.0a` builds), which take it where it serves the call. Faster, but takes scratch of about twice the input per call. |
-| `TORCH_HARMONICS_SHT_BLOCK_SIZE`              | `32`    | Default `block_size` of the SHTs, the number of orders per block of their Legendre tables: an integer, or `none` for one dense table. Read when an SHT is built.                                                                                             |
-| `TORCH_HARMONICS_DISTRIBUTED_DEBUG`           | `0`     | With `1`, the distributed transposes and gathers check the shapes of the shards they receive against the split they expect, at the cost of an extra collective per call. Also settable as `torch_harmonics.distributed.config.debug`.                        |
+**SHTs**, on every grid: the scalar and vector SHTs, serial and distributed, and
+the spectral convolutions that use them.
+
+| Variable                         | Default | Description                                                                                                                                                      |
+| -------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TORCH_HARMONICS_SHT_BLOCK_SIZE` | `32`    | Default `block_size` of the SHTs, the number of orders per block of their Legendre tables: an integer, or `none` for one dense table. Read when an SHT is built. |
+
+**DISCO convolutions** with a latitude-longitude grid on both sides, on CUDA in
+fp16 and bf16. With a HEALPix grid on either side a layer takes the ragged
+backends, which these do not touch. They select which kernels a layer may use and
+are read whenever a layer selects its backend, so they must be set before the
+layers are built or moved to the GPU. See {ref}`disco-backends` for how the
+backends are chosen.
+
+| Variable                                      | Default | Description                                                                                                                                                                                                                                       |
+| --------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TORCH_HARMONICS_DISCO_ENABLE_FFT_KERNEL`     | `0`     | Allow the frequency-space input gradient (backend `regular-fft`; H100 and B200 / GB200, needs `9.0a` / `10.0a` builds). Faster, but uses more memory.                                                                                             |
+| `TORCH_HARMONICS_DISCO_ENABLE_KPACKED_KERNEL` | `1`     | Allow the tensor-core forward (backend `regular-kpacked`; H100 and B200 / GB200 / GB300, needs `9.0a` / `10.0a` / `10.3a` builds), which `regular-fft` builds on.                                                                                 |
+| `TORCH_HARMONICS_DISCO_ENABLE_HANKEL_KERNEL`  | `0`     | Allow the Hankel/Toeplitz tensor-core forward in `regular-kpacked` and `regular-fft` (H100 and B200 / GB200, needs `9.0a` / `10.0a` builds), which take it where it serves the call. Faster, but takes scratch of about twice the input per call. |
+
+**Neighborhood attention** on CUDA with a HEALPix grid on at least one side, which
+runs the ragged kernels; between two latitude-longitude grids it runs the regular
+kernels, which these do not touch. They are debugging switches, not tuning knobs,
+and are read once per process.
+
+| Variable                              | Default | Description                                                                                                                                                                                                                |
+| ------------------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TORCH_HARMONICS_RAGGED_GENERIC`      | `0`     | With `1`, the forward uses its generic kernel instead of the register-blocked one.                                                                                                                                         |
+| `TORCH_HARMONICS_RAGGED_BWD_GENERIC`  | `0`     | The same for the backward, independently of the forward, so that a wrong gradient can be traced to one of them without a rebuild.                                                                                          |
+| `TORCH_HARMONICS_RAGGED_BWD_TWO_PASS` | unset   | `1` forces the two-pass formulation of the backward, `0` the single pass; unset, the kernel chooses. The two are equal in exact arithmetic but group the float32 sums differently, so gradients differ in their last bits. |
+
+**Distributed layers**, on every grid.
+
+| Variable                            | Default | Description                                                                                                                                                                                                                           |
+| ----------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TORCH_HARMONICS_DISTRIBUTED_DEBUG` | `0`     | With `1`, the distributed transposes and gathers check the shapes of the shards they receive against the split they expect, at the cost of an extra collective per call. Also settable as `torch_harmonics.distributed.config.debug`. |
 
 (docker)=
 
