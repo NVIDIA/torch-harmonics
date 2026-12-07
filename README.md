@@ -428,8 +428,8 @@ reports the slowest rank's time and the memory per rank; `--update` merges the r
 further decompositions into the same CSV:
 
 ```bash
-torchrun --nproc_per_node=8 benchmarks/run_distributed.py --polar 8 --save-csv dist.csv
-torchrun --nproc_per_node=8 benchmarks/run_distributed.py --polar 4 --azimuth 2 --save-csv dist.csv --update
+torchrun --nproc_per_node=8 benchmarks/run_distributed.py --grid_size_polar 8 --save-csv dist.csv
+torchrun --nproc_per_node=8 benchmarks/run_distributed.py --grid_size_polar 4 --grid_size_azimuth 2 --save-csv dist.csv --update
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md#running-benchmarks) for the full workflow expected

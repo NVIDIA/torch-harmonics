@@ -355,8 +355,8 @@ one CSV with `--update`. Each entry runs in every communication mode it has, and
 the slowest rank's:
 
 ```bash
-torchrun --nproc_per_node=4 benchmarks/run_distributed.py --polar 4 --save-csv dist.csv
-torchrun --nproc_per_node=4 benchmarks/run_distributed.py --polar 2 --azimuth 2 --save-csv dist.csv --update
+torchrun --nproc_per_node=4 benchmarks/run_distributed.py --grid_size_polar 4 --save-csv dist.csv
+torchrun --nproc_per_node=4 benchmarks/run_distributed.py --grid_size_polar 2 --grid_size_azimuth 2 --save-csv dist.csv --update
 ```
 
 New distributed entries go in their own module (see `benchmarks/dist_sht.py`), registered with

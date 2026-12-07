@@ -32,10 +32,12 @@ Run the distributed benchmarks on one polar x azimuth process grid.
 
 Launch on every rank, e.g. 8 GPUs split 4 x 2::
 
-    torchrun --nproc_per_node=8 benchmarks/run_distributed.py --polar 4 --azimuth 2 --save-csv dist.csv
+    torchrun --nproc_per_node=8 benchmarks/run_distributed.py --grid_size_polar 4 --grid_size_azimuth 2 --save-csv dist.csv
 
 or with srun, which sets ``SLURM_PROCID``, ``SLURM_NTASKS`` and ``SLURM_LOCALID`` in place of
-torchrun's variables. Without GPUs the ranks run on the CPU over gloo. One launch measures
+torchrun's variables. The options name the process grid as the distributed tests do, and
+default, like them, to ``GRID_POLAR`` and ``GRID_AZIMUTH`` from the environment. Without
+GPUs the ranks run on the CPU over gloo. One launch measures
 one decomposition, every entry in each of its modes; ``--update`` merges a launch's rows
 into an existing CSV, so a sweep over decompositions fills one file. Rows are keyed by
 name, architecture, backend, decomposition and mode.
@@ -66,6 +68,11 @@ def _env(name: str, fallback: str) -> str:
     return os.environ.get(name, os.environ.get(fallback, ""))
 
 
+def _env_int(name: str):
+    value = os.environ.get(name)
+    return int(value) if value else None
+
+
 def setup(polar: int, azimuth: int, force_cpu: bool) -> torch.device:
     """Initialize torch.distributed and torch_harmonics.distributed on a polar x azimuth grid, rank = polar index * azimuth + azimuth index."""
     # torchrun's variables, or srun's
@@ -81,7 +88,7 @@ def setup(polar: int, azimuth: int, force_cpu: bool) -> torch.device:
     dist.init_process_group(backend="nccl" if cuda else "gloo")
     rank, world = dist.get_rank(), dist.get_world_size()
     if polar * azimuth != world:
-        raise SystemExit(f"--polar {polar} x --azimuth {azimuth} = {polar * azimuth} ranks, but the world has {world}")
+        raise SystemExit(f"--grid_size_polar {polar} x --grid_size_azimuth {azimuth} = {polar * azimuth} ranks, but the world has {world}")
 
     polar_group = azimuth_group = None
     for p in range(polar):
@@ -190,8 +197,8 @@ def print_table(results: list[DistributedBenchmarkResult]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--polar", type=int, default=None, help="ranks of the polar group (default: world size / --azimuth)")
-    parser.add_argument("--azimuth", type=int, default=1, help="ranks of the azimuth group")
+    parser.add_argument("-p", "--grid_size_polar", type=int, default=_env_int("GRID_POLAR"), help="ranks of the polar group (default: GRID_POLAR, else world size / azimuth ranks)")
+    parser.add_argument("-a", "--grid_size_azimuth", type=int, default=_env_int("GRID_AZIMUTH"), help="ranks of the azimuth group (default: GRID_AZIMUTH, else 1)")
     parser.add_argument("--name", default=None, help="substring filter on benchmark name")
     parser.add_argument("--tags", nargs="*", default=None, help="keep only entries whose tags contain any of these")
     parser.add_argument("--cpu", action="store_true", help="run on the CPU over gloo even where GPUs are visible")
@@ -208,8 +215,9 @@ def main() -> int:
         parser.error(str(e))
 
     world = int(_env("WORLD_SIZE", "SLURM_NTASKS") or "1")
-    polar = args.polar if args.polar is not None else world // args.azimuth
-    device = setup(polar, args.azimuth, args.cpu)
+    azimuth = args.grid_size_azimuth if args.grid_size_azimuth is not None else 1
+    polar = args.grid_size_polar if args.grid_size_polar is not None else world // azimuth
+    device = setup(polar, azimuth, args.cpu)
     rank0 = dist.get_rank() == 0
 
     entries = [e for e in get_entries(args.name, args.tags) if e.device == device.type]
