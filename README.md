@@ -290,6 +290,27 @@ sht = thd.DistributedRealSHT(grid).cuda()          # takes and returns this rank
 
 HEALPix grids are split along latitude only. The [distributed guide](https://nvidia.github.io/torch-harmonics/guide/distributed.html) covers the process grid, how fields and coefficients are split, the communication options (`polar_exchange`, `polar_mode`, `kv_exchange`) and which layer supports what.
 
+### Training
+
+Training a model on a process grid takes three steps beyond a serial run, none of which an error message points out when it is missing:
+
+```python
+model = MyModel(grid).cuda()                       # distributed layers, and pointwise layers of your own
+thd.broadcast_parameters(model)                    # shared parameters start alike on the ranks that share them
+integrate = thd.DistributedQuadratureS2(grid, normalize=True).cuda()
+
+for x, y in loader:                                # this rank's tile of each field
+    loss = integrate((model(x) - y) ** 2).mean()   # the integral over the whole sphere, on every rank
+    optimizer.zero_grad()
+    loss.backward()
+    thd.reduce_parameter_gradients(model)          # complete the gradients across the spatial ranks
+    optimizer.step()
+```
+
+A backward pass leaves in each parameter's gradient only the contribution of this rank's points. `reduce_parameter_gradients` sums each gradient over the ranks that share its parameter, which depends on the layer: the weights of `DistributedSpectralConvS2`, for example, are split along the degrees across the polar ranks and summed over the azimuth ranks only. Frameworks that reduce the gradients themselves, in a communication hook for example, can read each parameter's rule from `thd.gradient_reduction`. Data parallelism over replicas of the process grid works as usual, with `DistributedDataParallel` over the ranks that hold the same tile.
+
+The [distributed training guide](https://nvidia.github.io/torch-harmonics/guide/distributed_training.html) walks through a complete run, from the process groups to a checkpoint the serial model loads, with data parallelism on top; its script is [`examples/distributed/train_distributed.py`](./examples/distributed/train_distributed.py).
+
 ## Tutorials
 
 A series of notebooks shows torch-harmonics in use; they are also rendered in the [documentation](https://nvidia.github.io/torch-harmonics/tutorials/index.html):
@@ -412,6 +433,8 @@ The `examples` folder contains training scripts for three distinct tasks:
 * [semantic segmentation on the sphere](./examples/segmentation/train.py)
 
 Each script runs with `python train.py`; `--help` lists its options.
+
+[`examples/distributed/train_distributed.py`](./examples/distributed/train_distributed.py) trains a small model on 8 ranks, a 2 x 2 process grid with data parallelism over two replicas; launch it with `torchrun --nproc_per_node=8`. The [distributed training guide](https://nvidia.github.io/torch-harmonics/guide/distributed_training.html) explains it step by step.
 
 ## Remarks on automatic mixed precision (AMP) support
 
