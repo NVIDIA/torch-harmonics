@@ -35,8 +35,11 @@ Launch on every rank, e.g. 8 GPUs split 4 x 2::
     torchrun --nproc_per_node=8 benchmarks/run_distributed.py --grid_size_polar 4 --grid_size_azimuth 2 --save-csv dist.csv
 
 or with srun, which sets ``SLURM_PROCID``, ``SLURM_NTASKS`` and ``SLURM_LOCALID`` in place of
-torchrun's variables. The options name the process grid as the distributed tests do, and
-default, like them, to ``GRID_POLAR`` and ``GRID_AZIMUTH`` from the environment. Without
+torchrun's variables; without ``MASTER_ADDR``, the first host of ``SLURM_JOB_NODELIST`` is
+the rendezvous, so that the ranks of every node meet there. The options name the process
+grid as the distributed tests do (``-lat`` and ``-lon`` work as well), and default, like
+them, to ``GRID_POLAR`` and ``GRID_AZIMUTH`` from the environment, or the earlier
+``GRID_H`` and ``GRID_W``. Without
 GPUs the ranks run on the CPU over gloo. One launch measures
 one decomposition, every entry in each of its modes; ``--update`` merges a launch's rows
 into an existing CSV, so a sweep over decompositions fills one file. Rows are keyed by
@@ -51,6 +54,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import argparse
 import csv
+import subprocess
 import tempfile
 
 import dist_sht  # noqa: F401  registers the entries
@@ -68,9 +72,26 @@ def _env(name: str, fallback: str) -> str:
     return os.environ.get(name, os.environ.get(fallback, ""))
 
 
-def _env_int(name: str):
-    value = os.environ.get(name)
+def _grid_env(name: str, legacy: str):
+    """A process-grid size from the environment as the distributed tests read it: ``name``, else its earlier name ``legacy``; both set to different values is refused."""
+    value, old = os.environ.get(name), os.environ.get(legacy)
+    if value and old and int(value) != int(old):
+        raise SystemExit(f"{name}={value} and its earlier name {legacy}={old} disagree; set {name} only")
+    value = value or old
     return int(value) if value else None
+
+
+def _slurm_master_addr():
+    """The first host of the Slurm job, where rank 0 runs, or None outside Slurm or where it cannot be resolved."""
+    nodelist = os.environ.get("SLURM_JOB_NODELIST")
+    if not nodelist:
+        return None
+    try:
+        hosts = subprocess.check_output(["scontrol", "show", "hostnames", nodelist], text=True, stderr=subprocess.DEVNULL).split()
+    except (OSError, subprocess.CalledProcessError):
+        # a single host needs no expansion
+        hosts = [nodelist] if not any(c in nodelist for c in "[],") else []
+    return hosts[0] if hosts else None
 
 
 def setup(polar: int, azimuth: int, force_cpu: bool) -> torch.device:
@@ -79,7 +100,11 @@ def setup(polar: int, azimuth: int, force_cpu: bool) -> torch.device:
     for name, fallback in (("RANK", "SLURM_PROCID"), ("WORLD_SIZE", "SLURM_NTASKS"), ("LOCAL_RANK", "SLURM_LOCALID")):
         if name not in os.environ and fallback in os.environ:
             os.environ[name] = os.environ[fallback]
-    os.environ.setdefault("MASTER_ADDR", "localhost")
+    if "MASTER_ADDR" not in os.environ:
+        master = _slurm_master_addr()
+        if master is None and int(os.environ.get("SLURM_NNODES", "1")) > 1:
+            raise SystemExit("a multi-node Slurm job needs MASTER_ADDR, the host of rank 0: export it, or make scontrol available to resolve SLURM_JOB_NODELIST")
+        os.environ["MASTER_ADDR"] = master or "localhost"
     os.environ.setdefault("MASTER_PORT", "29500")
 
     cuda = torch.cuda.is_available() and not force_cpu
@@ -197,8 +222,26 @@ def print_table(results: list[DistributedBenchmarkResult]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("-p", "--grid_size_polar", type=int, default=_env_int("GRID_POLAR"), help="ranks of the polar group (default: GRID_POLAR, else world size / azimuth ranks)")
-    parser.add_argument("-a", "--grid_size_azimuth", type=int, default=_env_int("GRID_AZIMUTH"), help="ranks of the azimuth group (default: GRID_AZIMUTH, else 1)")
+    parser.add_argument(
+        "-p",
+        "--grid_size_polar",
+        "-lat",
+        "--grid_size_lat",
+        dest="grid_size_polar",
+        type=int,
+        default=_grid_env("GRID_POLAR", "GRID_H"),
+        help="ranks of the polar group (default: GRID_POLAR, else world size / azimuth ranks)",
+    )
+    parser.add_argument(
+        "-a",
+        "--grid_size_azimuth",
+        "-lon",
+        "--grid_size_lon",
+        dest="grid_size_azimuth",
+        type=int,
+        default=_grid_env("GRID_AZIMUTH", "GRID_W"),
+        help="ranks of the azimuth group (default: GRID_AZIMUTH, else 1)",
+    )
     parser.add_argument("--name", default=None, help="substring filter on benchmark name")
     parser.add_argument("--tags", nargs="*", default=None, help="keep only entries whose tags contain any of these")
     parser.add_argument("--cpu", action="store_true", help="run on the CPU over gloo even where GPUs are visible")

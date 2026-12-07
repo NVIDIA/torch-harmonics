@@ -95,7 +95,7 @@ class DistributedBenchmarkResult:
     fwd_ms: float  # mean over the iterations of the slowest rank's time
     bwd_ms: Optional[float]
     buffers_mib: Optional[float]  # buffers of the state's module on the rank with the most, e.g. the SHT tables
-    peak_mib: Optional[float]  # peak CUDA memory allocated on any rank; None on the CPU
+    peak_mib: Optional[float]  # peak CUDA memory allocated during the timed runs on any rank; None on the CPU
 
 
 def format_mode(mode: dict) -> str:
@@ -129,12 +129,15 @@ def get_entries(name_filter: Optional[str] = None, tags: Optional[list] = None) 
 
 
 def local_field(grid, leading: tuple, device: torch.device, dtype: torch.dtype, seed: int = 0) -> torch.Tensor:
-    """This rank's tile of a random field of shape ``(*leading, *grid.shape)``, drawn alike on every rank and then cut."""
-    generator = torch.Generator().manual_seed(seed)
-    full = torch.randn(*leading, *grid.shape, generator=generator, dtype=dtype)
+    """
+    A random tile of shape ``(*leading, nlat, nlon)`` of this rank's piece of ``grid``.
+
+    Drawn on the tile alone, so that setup memory shrinks with the decomposition; the ranks'
+    tiles do not form one consistent global field, which timing does not need.
+    """
     shard = grid.shard(polar=(thd.polar_group_rank(), thd.polar_group_size()), azimuth=(thd.azimuth_group_rank(), thd.azimuth_group_size()))
-    tile = full[..., shard.lat_offset : shard.lat_offset + shard.nlat, shard.lon_offset : shard.lon_offset + shard.nlon]
-    return tile.contiguous().to(device)
+    generator = torch.Generator().manual_seed(seed + dist.get_rank())
+    return torch.randn(*leading, shard.nlat, shard.nlon, generator=generator, dtype=dtype).to(device)
 
 
 # ------------------------------------------------------------------------------
@@ -173,7 +176,6 @@ def run_entry(entry: DistributedBenchmarkEntry, mode: dict, device: torch.device
     """
     if device.type == "cuda":
         torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats(device)
         arch = torch.cuda.get_device_properties(device).name
     else:
         arch = _get_cpu_name()
@@ -186,6 +188,11 @@ def run_entry(entry: DistributedBenchmarkEntry, mode: dict, device: torch.device
             _zero_grads(state)
             entry.backward(state, out)
         del out
+
+    # the peak of the timed runs: what setup and warmup allocated and freed again does not count,
+    # what they keep, the layer's tables and the inputs, does
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
 
     fwd_times = []
     for _ in range(iters):
