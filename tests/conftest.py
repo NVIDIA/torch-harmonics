@@ -31,12 +31,13 @@
 """
 Pytest hooks shared across the test suite.
 
-Surfaces the GRID_H x GRID_W decomposition used by the distributed tests when
-the suite is launched in distributed mode (GRID_H or GRID_W > 1):
+Surfaces the GRID_POLAR x GRID_AZIMUTH decomposition used by the distributed tests
+when the suite is launched in distributed mode (GRID_POLAR or GRID_AZIMUTH > 1; the
+earlier names GRID_H and GRID_W are read where the new ones are not set):
   * `pytest_report_header`: one line at the top of the pytest session output.
-  * `pytest_collection_modifyitems`: appends `[h=H,w=W]` to each distributed test's
-    node-id so the grid is visible alongside every test name in `-v` output (e.g.
-    `test_distributed_neighborhood_attention_00[h=2,w=4]`).
+  * `pytest_collection_modifyitems`: appends `[polar=P,azimuth=A]` to each distributed
+    test's node-id so the grid is visible alongside every test name in `-v` output (e.g.
+    `test_distributed_neighborhood_attention_00[polar=2,azimuth=4]`).
 
 It also keeps rank 0 the single source of console output:
   * `pytest_configure`: on any non-zero rank (see testutils.world_rank), unregisters pytest's terminal
@@ -46,7 +47,7 @@ It also keeps rank 0 the single source of console output:
     -- the silenced ranks can never hide a failure. Each rank still returns its own
     process exit code to the launcher.
 
-The grid hooks no-op when GRID_H == GRID_W == 1, and the reporter is only silenced
+The grid hooks no-op on a 1 x 1 grid, and the reporter is only silenced
 on non-zero ranks, so plain non-distributed pytest invocations see zero change in
 output. The per-test suffix additionally filters on filenames starting with
 `test_distributed_`.
@@ -63,17 +64,12 @@ Finally, it isolates each test's torch.compile state:
     every test, so compiled artifacts never leak between test cases.
 """
 
-import os
 
 import pytest
 import torch
-from testutils import disable_tf32, world_rank
+from testutils import disable_tf32, process_grid, world_rank
 
 from torch_harmonics.utils import torch_compile_supported
-
-
-def _grid():
-    return int(os.getenv("GRID_H", 1)), int(os.getenv("GRID_W", 1))
 
 
 @pytest.hookimpl(trylast=True)
@@ -97,10 +93,10 @@ def pytest_configure(config):
 
 
 def pytest_report_header(config):
-    h, w = _grid()
-    if h == 1 and w == 1:
+    polar, azimuth = process_grid()
+    if polar == 1 and azimuth == 1:
         return None
-    return f"distributed grid: GRID_H x GRID_W = {h} x {w}"
+    return f"distributed grid: GRID_POLAR x GRID_AZIMUTH = {polar} x {azimuth}"
 
 
 @pytest.fixture(autouse=True)
@@ -130,10 +126,10 @@ def reset_dynamo():
 
 
 def pytest_collection_modifyitems(config, items):
-    h, w = _grid()
-    if h == 1 and w == 1:
+    polar, azimuth = process_grid()
+    if polar == 1 and azimuth == 1:
         return
-    suffix = f"[h={h},w={w}]"
+    suffix = f"[polar={polar},azimuth={azimuth}]"
     for item in items:
         if item.fspath.basename.startswith("test_distributed_"):
             item._nodeid = item.nodeid + suffix

@@ -171,10 +171,25 @@ def world_rank() -> int:
     return int(rank)
 
 
+def process_grid():
+    """
+    The polar x azimuth decomposition the distributed tests run on, from ``GRID_POLAR`` and ``GRID_AZIMUTH``.
+
+    The earlier names ``GRID_H`` and ``GRID_W`` are read where the new ones are not set; both
+    forms set to different values is refused. Each defaults to 1, as in a serial run.
+    """
+    sizes = []
+    for name, legacy in (("GRID_POLAR", "GRID_H"), ("GRID_AZIMUTH", "GRID_W")):
+        value, old = os.getenv(name), os.getenv(legacy)
+        if value is not None and old is not None and int(value) != int(old):
+            raise RuntimeError(f"{name}={value} and its earlier name {legacy}={old} disagree; set {name} only")
+        sizes.append(int(value if value is not None else old if old is not None else 1))
+    return tuple(sizes)
+
+
 def setup_distributed_context(ctx):
     ctx.world_rank = world_rank()
-    ctx.grid_size_h = int(os.getenv("GRID_H", 1))
-    ctx.grid_size_w = int(os.getenv("GRID_W", 1))
+    ctx.grid_size_h, ctx.grid_size_w = process_grid()
     port = int(os.getenv("MASTER_PORT", "29501"))
     master_address = os.getenv("MASTER_ADDR", "localhost")
     ctx.world_size = ctx.grid_size_h * ctx.grid_size_w
@@ -183,7 +198,7 @@ def setup_distributed_context(ctx):
     # process per grid cell; otherwise the process group can never form.
     launched = os.getenv("WORLD_SIZE")
     if launched is not None and int(launched) != ctx.world_size:
-        raise RuntimeError(f"WORLD_SIZE={launched} processes were launched, but GRID_H * GRID_W = {ctx.world_size}")
+        raise RuntimeError(f"WORLD_SIZE={launched} processes were launched, but GRID_POLAR * GRID_AZIMUTH = {ctx.world_size}")
 
     if torch.cuda.is_available():
         if ctx.world_rank == 0:

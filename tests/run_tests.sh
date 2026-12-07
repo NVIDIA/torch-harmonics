@@ -66,8 +66,8 @@ if [ "$run_distributed" = "true" ]; then
         export RANK=\${OMPI_COMM_WORLD_RANK};
         export MASTER_ADDR=localhost;
         export MASTER_PORT=29501;
-        export GRID_H=${grid_size_lat};
-        export GRID_W=${grid_size_lon};
+        export GRID_POLAR=${grid_size_lat};
+        export GRID_AZIMUTH=${grid_size_lon};
         python3 -m pytest tests/test_distributed_sht.py
         python3 -m pytest tests/test_distributed_convolution.py
         python3 -m pytest tests/test_distributed_resample.py
