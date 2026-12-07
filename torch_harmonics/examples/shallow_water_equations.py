@@ -49,7 +49,14 @@ class ShallowWaterSolver(nn.Module):
     Shallow Water Equations (SWE) solver class for spherical geometry.
 
     Interface inspired by pyspharm and SHTns. Solves the shallow water equations
-    on a rotating sphere using spectral methods.
+    on a rotating sphere using spectral methods, in vorticity-divergence form with a
+    third-order Adams-Bashforth time step and implicit hyperdiffusion on the vorticity
+    and divergence.
+
+    The state is a complex tensor of shape ``(3, lmax, mmax)`` holding the spectral
+    coefficients of the geopotential (``gravity`` times the height, in m²/s²), the
+    relative vorticity (1/s) and the divergence (1/s), in this order. It has no batch
+    dimension.
 
     Parameters
     ----------
@@ -58,21 +65,23 @@ class ShallowWaterSolver(nn.Module):
         Its quadrature must support an SHT, so ``"equiangular"``, ``"fejer1"``,
         ``"legendre-gauss"`` or ``"lobatto"``.
     dt : float
-        Time step size
+        Time step in seconds.
     lmax : int, optional
-        Maximum l mode for spherical harmonics, by default None
+        Number of spherical harmonic degrees, by default None, which uses the default of
+        :class:`~torch_harmonics.RealSHT` for the grid.
     mmax : int, optional
-        Maximum m mode for spherical harmonics, by default None
+        Number of spherical harmonic orders, by default None, which uses the default of
+        :class:`~torch_harmonics.RealSHT` for the grid.
     radius : float, optional
-        Radius of the sphere in meters, by default 6.37122E6 (Earth radius)
+        Radius of the sphere in meters, by default 6.37122e6 (Earth radius).
     omega : float, optional
-        Angular velocity of rotation in rad/s, by default 7.292E-5 (Earth)
+        Angular velocity of rotation in rad/s, by default 7.292e-5 (Earth).
     gravity : float, optional
-        Gravitational acceleration in m/s², by default 9.80616
+        Gravitational acceleration in m/s², by default 9.80616.
     havg : float, optional
-        Average height in meters, by default 10.e3
+        Mean fluid height in meters, by default 10.0e3.
     hamp : float, optional
-        Height amplitude in meters, by default 120.
+        Amplitude of the height perturbation of the initial conditions in meters, by default 120.0.
 
     Notes
     -----
@@ -169,20 +178,72 @@ class ShallowWaterSolver(nn.Module):
         return torch.complex128 if dtype == torch.float64 else torch.complex64
 
     def grid2spec(self, ugrid):
-        """Convert spatial data to spectral coefficients."""
+        """
+        Convert spatial data to spectral coefficients with the scalar SHT.
+
+        Parameters
+        ----------
+        ugrid : torch.Tensor
+            Real fields on the grid, shape ``(..., nlat, nlon)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Complex spectral coefficients, shape ``(..., lmax, mmax)``.
+        """
         return self.sht(ugrid)
 
     def spec2grid(self, uspec):
-        """Convert spectral coefficients to spatial data."""
+        """
+        Convert spectral coefficients to spatial data with the inverse scalar SHT.
+
+        Parameters
+        ----------
+        uspec : torch.Tensor
+            Complex spectral coefficients, shape ``(..., lmax, mmax)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Real fields on the grid, shape ``(..., nlat, nlon)``.
+        """
         return self.isht(uspec)
 
     def vrtdivspec(self, ugrid):
-        """Compute vorticity and divergence from velocity field."""
+        """
+        Compute the spectral coefficients of vorticity and divergence of a wind field.
+
+        Parameters
+        ----------
+        ugrid : torch.Tensor
+            Wind on the grid in m/s, shape ``(..., 2, nlat, nlon)``, with the eastward
+            component ``u`` first and the northward component ``v`` second.
+
+        Returns
+        -------
+        torch.Tensor
+            Complex coefficients of the vorticity and the divergence, in this order, in 1/s,
+            shape ``(..., 2, lmax, mmax)``.
+        """
         vrtdivspec = self._cast(self.lap, ugrid) * self.radius * self.vsht(ugrid)
         return vrtdivspec
 
     def divspec(self, ugrid):
-        """Compute only the divergence from velocity field, i.e. vrtdivspec(ugrid)[1] without the vorticity contractions."""
+        """
+        Compute only the spectral coefficients of the divergence of a wind field.
+
+        Equal to ``vrtdivspec(ugrid)[..., 1, :, :]``, without the contractions for the vorticity.
+
+        Parameters
+        ----------
+        ugrid : torch.Tensor
+            Wind on the grid in m/s, shape ``(..., 2, nlat, nlon)``, ``u`` (eastward) first.
+
+        Returns
+        -------
+        torch.Tensor
+            Complex coefficients of the divergence in 1/s, shape ``(..., lmax, mmax)``.
+        """
         x = rfft(ugrid, nmodes=self.vsht.mmax, dim=-1, norm="forward")
         x = _real_and_imaginary(_scale_nyquist(x, self.nlon, 0.5).transpose(-1, -2))
         tables = [w.to(x.dtype) for w in _blocks(self.vsht)]
@@ -195,30 +256,102 @@ class ShallowWaterSolver(nn.Module):
         return self._cast(self.lap, ugrid) * self.radius * torch.complex(t_re, t_im)
 
     def getuv(self, vrtdivspec):
-        """Compute wind vector from spectral coefficients of vorticity and divergence."""
+        """
+        Compute the wind on the grid from the spectral coefficients of vorticity and divergence.
+
+        Inverse of :meth:`vrtdivspec`.
+
+        Parameters
+        ----------
+        vrtdivspec : torch.Tensor
+            Complex coefficients of the vorticity and the divergence, in this order, in 1/s,
+            shape ``(..., 2, lmax, mmax)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Wind in m/s, shape ``(..., 2, nlat, nlon)``, eastward ``u`` first and northward ``v`` second.
+        """
         return self.ivsht(self._cast(self.invlap, vrtdivspec) * vrtdivspec / self.radius)
 
     def gethuv(self, uspec):
-        """Compute height and wind vector from spectral coefficients."""
+        """
+        Compute the geopotential and the wind on the grid from the spectral state.
+
+        Parameters
+        ----------
+        uspec : torch.Tensor
+            Spectral state, shape ``(3, lmax, mmax)``: geopotential, vorticity, divergence.
+
+        Returns
+        -------
+        torch.Tensor
+            Real fields of shape ``(3, nlat, nlon)``: the geopotential in m²/s² (not the
+            height; divide by ``gravity`` for it), and the eastward and northward wind in m/s.
+        """
         hgrid = self.spec2grid(uspec[:1])
         uvgrid = self.getuv(uspec[1:])
         return torch.cat((hgrid, uvgrid), dim=-3)
 
     def potential_vorticity(self, uspec):
-        """Compute potential vorticity from spectral coefficients."""
+        """
+        Compute the potential vorticity on the grid from the spectral state.
+
+        The absolute vorticity divided by the geopotential, scaled by
+        ``havg * gravity / (2 * omega)`` so that it is dimensionless.
+
+        Parameters
+        ----------
+        uspec : torch.Tensor
+            Spectral state, shape ``(3, lmax, mmax)``: geopotential, vorticity, divergence.
+
+        Returns
+        -------
+        torch.Tensor
+            Dimensionless potential vorticity, shape ``(nlat, nlon)``.
+        """
         ugrid = self.spec2grid(uspec)
         pvrt = (0.5 * self.havg * self.gravity / self.omega) * (ugrid[1] + self._cast(self.coriolis, ugrid)) / ugrid[0]
         return pvrt
 
     def dimensionless(self, uspec):
-        """Remove dimensions from variables for dimensionless analysis."""
+        """
+        Scale the spectral state to dimensionless variables, in place.
+
+        Every coefficient of the geopotential is shifted by ``havg * gravity`` and divided by
+        ``hamp * gravity``; vorticity and divergence are multiplied by ``radius / sqrt(gravity * havg)``.
+
+        Parameters
+        ----------
+        uspec : torch.Tensor
+            Spectral state, shape ``(3, lmax, mmax)``: geopotential, vorticity, divergence.
+            Modified in place.
+
+        Returns
+        -------
+        torch.Tensor
+            The scaled ``uspec``, the same tensor that was passed in.
+        """
         uspec[0] = (uspec[0] - self.havg * self.gravity) / self.hamp / self.gravity
         # vorticity is measured in 1/s so we normalize using sqrt(g h) / r
         uspec[1:] = uspec[1:] * self.radius / torch.sqrt(self.gravity * self.havg)
         return uspec
 
     def dudtspec(self, uspec):
-        """Compute time derivatives from solution represented in spectral coefficients."""
+        """
+        Compute the time derivative of the spectral state, without the hyperdiffusion.
+
+        Parameters
+        ----------
+        uspec : torch.Tensor
+            Spectral state, shape ``(3, lmax, mmax)``: geopotential, vorticity, divergence.
+
+        Returns
+        -------
+        torch.Tensor
+            Tendencies of the geopotential, vorticity and divergence, in this order, same
+            shape and dtype as ``uspec``.
+        """
         dudtspec = torch.zeros_like(uspec)
 
         # compute the derivatives - this should be incorporated into the solver.
@@ -241,10 +374,24 @@ class ShallowWaterSolver(nn.Module):
 
     def galewsky_initial_condition(self, dtype=None):
         """
-        Initialize non-linear barotropically unstable shallow water test case.
+        Initial condition of the barotropically unstable jet test case of Galewsky et al. (2004).
+
+        A balanced mid-latitude zonal jet with a peak speed of 80 m/s and an unbalanced
+        Gaussian height bump of amplitude ``hamp`` added to the mean height ``havg``.
 
         Computed in the precision of the solver's buffers and returned as the spectral
-        coefficients of fields in `dtype`, by default the default dtype.
+        coefficients of fields in ``dtype``.
+
+        Parameters
+        ----------
+        dtype : torch.dtype, optional
+            Real dtype of the fields, by default None, which uses ``torch.get_default_dtype()``.
+
+        Returns
+        -------
+        torch.Tensor
+            Spectral state of shape ``(3, lmax, mmax)``: geopotential, vorticity, divergence.
+            Complex128 if ``dtype`` is float64, complex64 otherwise.
         """
         dtype = torch.get_default_dtype() if dtype is None else dtype
         device = self.lap.device
@@ -289,11 +436,30 @@ class ShallowWaterSolver(nn.Module):
 
     def random_initial_condition(self, mach=0.1, dtype=None) -> torch.Tensor:
         """
-        Generate random initial condition on the sphere.
+        Generate a random initial condition on the sphere.
+
+        The coefficients of degrees and orders below 120 are drawn from a standard complex
+        normal distribution, scaled by ``sqrt(4 pi / (120 * 121))``. The geopotential is then
+        scaled by ``gravity * hamp`` and offset by the mean geopotential ``gravity * havg``,
+        vorticity and divergence by ``mach * sqrt(gravity * havg) / radius``.
 
         Drawn in the precision of the solver's buffers and returned as the spectral
-        coefficients of fields in `dtype`, by default the default dtype, so the same draw
-        gives the same initial condition in any precision, rounded.
+        coefficients of fields in ``dtype``, so the same draw gives the same initial
+        condition in any precision, rounded.
+
+        Parameters
+        ----------
+        mach : float, optional
+            Amplitude of vorticity and divergence relative to the gravity wave speed
+            ``sqrt(gravity * havg)``, by default 0.1.
+        dtype : torch.dtype, optional
+            Real dtype of the fields, by default None, which uses ``torch.get_default_dtype()``.
+
+        Returns
+        -------
+        torch.Tensor
+            Spectral state of shape ``(3, lmax, mmax)``: geopotential, vorticity, divergence.
+            Complex128 if ``dtype`` is float64, complex64 otherwise.
         """
         dtype = torch.get_default_dtype() if dtype is None else dtype
         device = self.lap.device
@@ -350,7 +516,7 @@ class ShallowWaterSolver(nn.Module):
         Parameters
         ----------
         uspec : torch.Tensor
-            Current solution in spectral coefficients
+            Current spectral state, shape ``(3, lmax, mmax)``: geopotential, vorticity, divergence.
         dnow : torch.Tensor, optional
             Tendency from the previous step. None at the first step, which reduces the scheme to forward Euler.
         dold : torch.Tensor, optional
@@ -378,7 +544,24 @@ class ShallowWaterSolver(nn.Module):
         return uspec, dnew
 
     def timestep(self, uspec: torch.Tensor, nsteps: int) -> torch.Tensor:
-        """Integrate the solution using Adams-Bashforth / forward Euler for nsteps steps."""
+        """
+        Advance the solution by ``nsteps`` time steps of :meth:`forward`.
+
+        Starts with forward Euler and second-order Adams-Bashforth, then continues with
+        third-order Adams-Bashforth; no tendencies are carried over between calls.
+
+        Parameters
+        ----------
+        uspec : torch.Tensor
+            Initial spectral state, shape ``(3, lmax, mmax)``: geopotential, vorticity, divergence.
+        nsteps : int
+            Number of time steps of length ``dt``.
+
+        Returns
+        -------
+        torch.Tensor
+            Spectral state after ``nsteps`` steps, same shape and dtype as ``uspec``.
+        """
         dnow = dold = None
         for _ in range(nsteps):
             uspec, dnew = self(uspec, dnow, dold)
@@ -387,7 +570,23 @@ class ShallowWaterSolver(nn.Module):
         return uspec
 
     def integrate_grid(self, ugrid, dimensionless=False, polar_opt=0):
-        """Integrate the solution on the grid."""
+        """
+        Integrate fields over the sphere with the quadrature weights of the grid.
+
+        Parameters
+        ----------
+        ugrid : torch.Tensor
+            Real fields on the grid, shape ``(..., nlat, nlon)``.
+        dimensionless : bool, optional
+            Integrate over the unit sphere instead of the sphere of radius ``radius``, by default False.
+        polar_opt : int, optional
+            Number of latitude rings to leave out at each pole, by default 0.
+
+        Returns
+        -------
+        torch.Tensor
+            Integrals, shape ``(...)``; in units of the field times m² unless ``dimensionless``.
+        """
         # no dlon here: self.quad_weights is the per-point solid angle and already
         # carries the longitudinal factor, per ring
         radius = 1 if dimensionless else self.radius
@@ -399,7 +598,38 @@ class ShallowWaterSolver(nn.Module):
         return out
 
     def plot_griddata(self, data, fig, cmap="twilight_shifted", vmax=None, vmin=None, projection="3d", title=None, antialiased=False):
-        """Plotting routine for data on the grid. Requires cartopy for 3d plots."""
+        """
+        Plot data on the grid. Requires matplotlib, and cartopy for the "3d" and "robinson" projections.
+
+        Parameters
+        ----------
+        data : torch.Tensor
+            Real data on the grid, shape ``(nlat, nlon)``.
+        fig : matplotlib.figure.Figure
+            Figure to add the plot to as a new subplot.
+        cmap : str, optional
+            Colormap name, by default "twilight_shifted".
+        vmax : float, optional
+            Maximum value for color scaling, by default None.
+        vmin : float, optional
+            Minimum value for color scaling, by default None.
+        projection : str, optional
+            Map projection, one of "mollweide", "3d" (orthographic) or "robinson", by default "3d".
+        title : str, optional
+            Plot title, by default None.
+        antialiased : bool, optional
+            Whether to antialias the mesh, by default False. Ignored by the "mollweide" projection.
+
+        Returns
+        -------
+        matplotlib.collections.QuadMesh
+            The plotted mesh.
+
+        Raises
+        ------
+        NotImplementedError
+            If the projection is not supported.
+        """
         import matplotlib.pyplot as plt
 
         lons = self.lons.squeeze() - torch.pi
@@ -460,4 +690,21 @@ class ShallowWaterSolver(nn.Module):
         return im
 
     def plot_specdata(self, data, fig, **kwargs):
+        """
+        Plot a field given by its spectral coefficients; see :meth:`plot_griddata`.
+
+        Parameters
+        ----------
+        data : torch.Tensor
+            Complex spectral coefficients, shape ``(lmax, mmax)``.
+        fig : matplotlib.figure.Figure
+            Figure to add the plot to as a new subplot.
+        **kwargs
+            Passed on to :meth:`plot_griddata`.
+
+        Returns
+        -------
+        matplotlib.collections.QuadMesh
+            The plotted mesh.
+        """
         return self.plot_griddata(self.isht(data), fig, **kwargs)

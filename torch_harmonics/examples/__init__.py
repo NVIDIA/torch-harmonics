@@ -29,6 +29,13 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""
+Example solvers, datasets, losses and metrics used by the torch-harmonics examples and notebooks.
+
+Losses and metrics live in the submodules :mod:`torch_harmonics.examples.losses` and :mod:`torch_harmonics.examples.metrics`, example networks in
+:mod:`torch_harmonics.examples.models`.
+"""
+
 from .pde_dataset import ShallowWaterDataset
 from .pde_sphere import SphereSolver
 from .poisson_dataset import RadialPoissonDataset

@@ -63,8 +63,9 @@ class DiscreteContinuousEncoder(nn.Module):
     """
     Discrete-continuous encoder for spherical neural operators.
 
-    This module performs downsampling using discrete-continuous convolutions on the sphere,
-    reducing the spatial resolution while maintaining the spectral properties of the data.
+    A single :class:`~torch_harmonics.DiscreteContinuousConvS2` from ``grid_in`` to ``grid_out``,
+    usually a downsampling one. The cutoff radius of the filters is set by a heuristic from
+    ``grid_in.nlat``, ``kernel_shape`` and ``basis_type``.
 
     Parameters
     ----------
@@ -76,14 +77,14 @@ class DiscreteContinuousEncoder(nn.Module):
         Number of input channels, by default 2
     out_chans : int, optional
         Number of output channels, by default 2
-    kernel_shape : tuple, optional
-        Kernel shape for convolution, by default (3, 3)
+    kernel_shape : tuple of int, optional
+        Kernel shape of the filter basis, by default (3, 3)
     basis_type : str, optional
-        Filter basis type, by default "harmonic"
+        Filter basis type: ``"piecewise linear"``, ``"harmonic"`` or ``"zernike"``, by default "harmonic"
     groups : int, optional
         Number of groups for grouped convolution, by default 1
     bias : bool, optional
-        Whether to use bias, by default False
+        Whether the convolution learns a bias, by default False
     """
 
     def __init__(
@@ -113,6 +114,19 @@ class DiscreteContinuousEncoder(nn.Module):
         )
 
     def forward(self, x):
+        """
+        Apply the encoder. The convolution runs in float32 with CUDA autocast disabled.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input of shape ``(batch, inp_chans, *grid_in.shape)``
+
+        Returns
+        -------
+        torch.Tensor
+            Output of shape ``(batch, out_chans, *grid_out.shape)``, in the dtype of ``x``
+        """
 
         dtype = x.dtype
 
@@ -128,8 +142,10 @@ class DiscreteContinuousDecoder(nn.Module):
     """
     Discrete-continuous decoder for spherical neural operators.
 
-    This module performs upsampling using either spherical harmonic transforms or resampling,
-    followed by discrete-continuous convolutions to restore spatial resolution.
+    Upsamples from ``grid_in`` to ``grid_out``, by a spherical harmonic transform round trip or by
+    :class:`~torch_harmonics.ResampleS2` interpolation, followed by a
+    :class:`~torch_harmonics.DiscreteContinuousConvS2` on ``grid_out``. The cutoff radius of the filters
+    is set by a heuristic from ``grid_in.nlat``, ``kernel_shape`` and ``basis_type``.
 
     Parameters
     ----------
@@ -141,16 +157,17 @@ class DiscreteContinuousDecoder(nn.Module):
         Number of input channels, by default 2
     out_chans : int, optional
         Number of output channels, by default 2
-    kernel_shape : tuple, optional
-        Kernel shape for convolution, by default (3, 3)
+    kernel_shape : tuple of int, optional
+        Kernel shape of the filter basis, by default (3, 3)
     basis_type : str, optional
-        Filter basis type, by default "harmonic"
+        Filter basis type: ``"piecewise linear"``, ``"harmonic"`` or ``"zernike"``, by default "harmonic"
     groups : int, optional
         Number of groups for grouped convolution, by default 1
     bias : bool, optional
-        Whether to use bias, by default False
+        Unused: the convolution has no bias regardless of this flag, by default False
     upsample_sht : bool, optional
-        Whether to use SHT for upsampling, by default False
+        Whether to upsample with ``ISHT(SHT(x))`` at the full resolution of ``grid_in``; otherwise with
+        bilinear interpolation by :class:`~torch_harmonics.ResampleS2`, by default False
     """
 
     def __init__(
@@ -189,6 +206,19 @@ class DiscreteContinuousDecoder(nn.Module):
         )
 
     def forward(self, x):
+        """
+        Apply the decoder. The upsampling and convolution run in float32 with CUDA autocast disabled.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input of shape ``(batch, inp_chans, *grid_in.shape)``
+
+        Returns
+        -------
+        torch.Tensor
+            Output of shape ``(batch, out_chans, *grid_out.shape)``, in the dtype of ``x``
+        """
 
         dtype = x.dtype
 
@@ -203,8 +233,12 @@ class DiscreteContinuousDecoder(nn.Module):
 
 class SphericalNeuralOperatorBlock(nn.Module):
     """
-    Helper module for a single block of the local spherical neural operator: a DISCO
-    convolution, or the library's :class:`~torch_harmonics.SpectralConvS2`.
+    A single block of the local spherical neural operator, around a DISCO convolution or the
+    library's :class:`~torch_harmonics.SpectralConvS2`.
+
+    The block applies the convolution, a normalization, an optional inner skip, an optional MLP,
+    drop path, and an optional outer skip. Unlike :class:`SphericalFourierNeuralOperatorBlock`, the
+    skips take the input as it is, so ``grid_in`` and ``grid_out`` must be the same grid when a skip is used.
 
     Parameters
     ----------
@@ -213,42 +247,40 @@ class SphericalNeuralOperatorBlock(nn.Module):
     grid_out : RegularGridS2
         Grid of the block's output
     input_dim : int
-        Input dimension
+        Number of input channels
     output_dim : int
-        Output dimension
+        Number of output channels of the convolution. The MLP maps them back to ``input_dim``,
+        so with ``use_mlp=True`` the block returns ``input_dim`` channels.
     lmax : int
-        Maximum degree (non-inclusive) of the spectral convolution
+        Maximum degree (non-inclusive) of the spectral convolution, used with ``conv_type="global"``
     mmax : int
-        Maximum order (non-inclusive) of the spectral convolution
+        Maximum order (non-inclusive) of the spectral convolution, used with ``conv_type="global"``
     conv_type : str, optional
-        Type of convolution to use, by default "local"
+        ``"local"`` for a :class:`~torch_harmonics.DiscreteContinuousConvS2`, ``"global"`` for a
+        spectral convolution, by default "local"
     mlp_ratio : float, optional
-        MLP expansion ratio, by default 2.0
+        Ratio of the MLP hidden channels to ``output_dim``, by default 2.0
     drop_rate : float, optional
-        Dropout rate, by default 0.0
+        Dropout rate inside the MLP, by default 0.0
     drop_path : float, optional
-        Drop path rate, by default 0.0
-    act_layer : torch.nn.Module, optional
-        Activation function to use, by default nn.GELU
+        Drop path (stochastic depth) rate, by default 0.0
+    act_layer : type, optional
+        Activation layer class used in the MLP, by default ``nn.GELU``. ``nn.Identity`` also changes
+        the gain of the weight initialization.
     norm_layer : str, optional
-        Type of normalization to use, by default "none"
+        Normalization after the convolution: ``"layer_norm"``, ``"instance_norm"`` or ``"none"``, by default "none"
     inner_skip : str, optional
-        Type of inner skip connection to use, by default "none"
+        Skip connection around the convolution: ``"none"``, ``"identity"`` or ``"linear"`` (1x1 convolution), by default "none"
     outer_skip : str, optional
-        Type of outer skip connection to use, by default "identity"
+        Skip connection around the whole block: ``"none"``, ``"identity"`` or ``"linear"`` (1x1 convolution), by default "identity"
     use_mlp : bool, optional
-        Whether to use MLP layers, by default True
-    disco_kernel_shape : tuple, optional
-        Kernel shape for discrete-continuous convolution, by default (3, 3)
+        Whether to apply an MLP after the convolution, by default True
+    disco_kernel_shape : tuple of int, optional
+        Kernel shape of the DISCO filter basis, by default (3, 3)
     disco_basis_type : str, optional
-        Filter basis type for discrete-continuous convolution, by default "harmonic"
+        Filter basis type of the DISCO convolution: ``"piecewise linear"``, ``"harmonic"`` or ``"zernike"``, by default "harmonic"
     bias : bool, optional
-        Whether to use bias, by default False
-
-    Returns
-    -------
-    torch.Tensor
-        Output tensor
+        Whether the convolution learns a bias (a spectral bias for ``conv_type="global"``), by default False
     """
 
     def __init__(
@@ -354,6 +386,20 @@ class SphericalNeuralOperatorBlock(nn.Module):
             raise ValueError(f"Unknown skip connection type {outer_skip}")
 
     def forward(self, x):
+        """
+        Apply the block.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input of shape ``(batch, input_dim, *grid_in.shape)``
+
+        Returns
+        -------
+        torch.Tensor
+            Output of shape ``(batch, input_dim, *grid_out.shape)``, or ``(batch, output_dim, *grid_out.shape)``
+            with ``use_mlp=False``
+        """
 
         residual = x
 
@@ -380,10 +426,14 @@ class SphericalNeuralOperatorBlock(nn.Module):
 
 class LocalSphericalNeuralOperator(nn.Module):
     """
-    LocalSphericalNeuralOperator module. A spherical neural operator which uses both local and global integral
-    operators to accureately model both types of solution operators :cite:`LiuSchiaffini2024`. The architecture is based on the Spherical
-    Fourier Neural Operator :cite:`Bonev2023` and improves upon it with local integral operators in both the Neural Operator blocks,
-    as well as in the encoder and decoders.
+    Local Spherical Neural Operator (LSNO), which combines local and global integral operators :cite:`LiuSchiaffini2024`.
+
+    The architecture is based on the Spherical Fourier Neural Operator :cite:`Bonev2023` and adds local
+    integral operators, DISCO convolutions, both in the blocks and in the encoder and decoder. A
+    :class:`DiscreteContinuousEncoder` maps the input onto ``grid_internal``, a stack of
+    :class:`SphericalNeuralOperatorBlock` processes it, every ``sfno_block_frequency``-th of them with a
+    spectral convolution and the others with a DISCO convolution, and a :class:`DiscreteContinuousDecoder`
+    maps the result back onto ``grid``.
 
     Parameters
     ----------
@@ -399,39 +449,43 @@ class LocalSphericalNeuralOperator(nn.Module):
     out_chans : int, optional
         Number of output channels, by default 3
     embed_dim : int, optional
-        Embedding dimension, by default 256
+        Number of channels inside the network, by default 256
     num_layers : int, optional
-        Number of layers, by default 4
+        Number of blocks, by default 4
     activation_function : str, optional
-        Activation function name, by default "gelu"
-    kernel_shape : tuple, optional
-        Kernel shape for convolutions, by default (3, 3)
-    encoder_kernel_shape : tuple, optional
-        Kernel shape for encoder, by default (3, 3)
+        Activation function: ``"relu"``, ``"gelu"`` or ``"identity"``, by default "gelu"
+    kernel_shape : tuple of int, optional
+        Kernel shape of the DISCO convolutions in the blocks, by default (3, 3)
+    encoder_kernel_shape : tuple of int, optional
+        Kernel shape of the DISCO convolutions in the encoder and decoder, by default (3, 3)
     filter_basis_type : str, optional
-        Filter basis type, by default "harmonic"
+        Filter basis type of all DISCO convolutions: ``"piecewise linear"``, ``"harmonic"`` or ``"zernike"``, by default "harmonic"
     use_mlp : bool, optional
-        Whether to use MLP layers, by default True
+        Whether to use MLPs in the blocks, by default True
     mlp_ratio : float, optional
-        MLP expansion ratio, by default 2.0
+        Ratio of the hidden channels to ``embed_dim`` in the block MLPs, by default 2.0
     drop_rate : float, optional
-        Dropout rate, by default 0.0
+        Dropout rate after the encoder and inside the block MLPs, by default 0.0
     drop_path_rate : float, optional
-        Drop path rate, by default 0.0
+        Drop path rate of the last block; the rate grows linearly from 0 over the blocks, by default 0.0
     normalization_layer : str, optional
-        Type of normalization layer to use ("layer_norm", "instance_norm", "none"), by default "instance_norm"
+        Normalization in the blocks: ``"layer_norm"``, ``"instance_norm"`` or ``"none"``, by default "none"
     sfno_block_frequency : int, optional
-        Frequency of SFNO blocks, by default 2
+        Every ``sfno_block_frequency``-th block (block ``i`` with ``i % sfno_block_frequency == sfno_block_frequency - 1``)
+        uses a spectral convolution, the others a DISCO convolution, by default 2
     hard_thresholding_fraction : float, optional
-        Hard thresholding fraction, by default 1.0
+        Fraction of the spectral modes the spectral blocks keep. Both ``lmax`` and ``mmax`` are set to
+        ``int(min(nlat, nlon // 2) * hard_thresholding_fraction)`` of ``grid_internal``, by default 1.0
     residual_prediction : bool, optional
-        Whether to use residual prediction, by default False
+        Whether to add the input to the output; requires ``in_chans == out_chans``, by default False
     pos_embed : str, optional
-        Position embedding type, by default "none"
+        Position embedding on ``grid_internal``, added after the encoder: ``"none"``, ``"sequence"``,
+        ``"spectral"``, ``"learnable lat"`` or ``"learnable latlon"``, by default "none"
     upsample_sht : bool, optional
-        Use SHT upsampling if true, else linear interpolation
+        Whether the decoder upsamples with a spherical harmonic transform round trip instead of bilinear
+        interpolation, by default False
     bias : bool, optional
-        Whether to use a bias, by default False
+        Whether the convolutions in the blocks learn a bias; the encoder and decoder have none, by default False
 
     Examples
     --------
@@ -581,9 +635,30 @@ class LocalSphericalNeuralOperator(nn.Module):
 
     @torch.compiler.disable
     def no_weight_decay(self):
+        """
+        Names of the parameters to exclude from weight decay.
+
+        Returns
+        -------
+        set of str
+            ``{"pos_embed", "cls_token"}``
+        """
         return {"pos_embed", "cls_token"}
 
     def forward_features(self, x):
+        """
+        Apply the dropout after the encoder and the blocks.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Encoded input of shape ``(batch, embed_dim, nlat, nlon)`` on ``grid_internal``
+
+        Returns
+        -------
+        torch.Tensor
+            Output of the blocks, of shape ``(batch, embed_dim, nlat, nlon)`` on ``grid_internal``
+        """
         x = self.pos_drop(x)
 
         for blk in self.blocks:
@@ -592,6 +667,19 @@ class LocalSphericalNeuralOperator(nn.Module):
         return x
 
     def forward(self, x):
+        """
+        Apply the model.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input of shape ``(batch, in_chans, nlat, nlon)`` on ``grid``
+
+        Returns
+        -------
+        torch.Tensor
+            Output of shape ``(batch, out_chans, nlat, nlon)`` on ``grid``
+        """
 
         if self.residual_prediction:
             residual = x
