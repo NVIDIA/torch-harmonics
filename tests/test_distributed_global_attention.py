@@ -306,7 +306,7 @@ class TestDistributedAttentionS2(ShardedFieldMixin, unittest.TestCase):
 
     def test_healpix_refuses_an_azimuthal_decomposition(self):
         """HEALPix decomposes along latitude only, as for every distributed layer."""
-        if self.grid_size_w == 1:
+        if self.grid_size_azimuth == 1:
             self.skipTest("needs an azimuth group of more than one rank")
         hp = make_grid("healpix", (4,))
         with self.assertRaises(NotImplementedError):

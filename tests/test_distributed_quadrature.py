@@ -33,7 +33,7 @@ import unittest
 
 import torch
 from parameterized import parameterized
-from testutils import compare_tensors, gather_tensor_hw, range_atol, reduce_success, set_seed, setup_class_from_context, setup_module, split_tensor_hw, teardown_module
+from testutils import compare_tensors, gather_tensor_spatial, range_atol, reduce_success, set_seed, setup_class_from_context, setup_module, split_tensor_spatial, teardown_module
 
 import torch_harmonics as th
 import torch_harmonics.distributed as thd
@@ -63,22 +63,24 @@ class TestDistributedQuadrature(unittest.TestCase):
         setup_class_from_context(cls, _DIST_CTX)
 
     def _split_helper(self, tensor):
-        return split_tensor_hw(tensor, hdim=-2, wdim=-1, hsize=self.grid_size_h, wsize=self.grid_size_w, hrank=self.hrank, wrank=self.wrank)
+        return split_tensor_spatial(
+            tensor, lat_dim=-2, lon_dim=-1, polar_size=self.grid_size_polar, azimuth_size=self.grid_size_azimuth, polar_rank=self.polar_rank, azimuth_rank=self.azimuth_rank
+        )
 
     def _gather_helper(self, tensor, quadrature_dist):
 
-        tensor_gather = gather_tensor_hw(
+        tensor_gather = gather_tensor_spatial(
             tensor,
-            hdim=-2,
-            wdim=-1,
-            hshapes=quadrature_dist.lat_shapes,
-            wshapes=quadrature_dist.lon_shapes,
-            hsize=self.grid_size_h,
-            wsize=self.grid_size_w,
-            hrank=self.hrank,
-            wrank=self.wrank,
-            hgroup=self.h_group,
-            wgroup=self.w_group,
+            lat_dim=-2,
+            lon_dim=-1,
+            polar_shapes=quadrature_dist.lat_shapes,
+            azimuth_shapes=quadrature_dist.lon_shapes,
+            polar_size=self.grid_size_polar,
+            azimuth_size=self.grid_size_azimuth,
+            polar_rank=self.polar_rank,
+            azimuth_rank=self.azimuth_rank,
+            polar_group=self.polar_group,
+            azimuth_group=self.azimuth_group,
         )
 
         return tensor_gather
@@ -151,7 +153,7 @@ class TestDistributedQuadrature(unittest.TestCase):
     )
     def test_distributed_quadrature_healpix(self, nside, batch_size, num_chan, normalize, verbose=False):
         """A HEALPix field is a flat pixel axis split into bands of rings along the polar group."""
-        if self.grid_size_w > 1:
+        if self.grid_size_azimuth > 1:
             self.skipTest("HEALPix decomposes along latitude only")
 
         set_seed(333)
@@ -174,7 +176,7 @@ class TestDistributedQuadrature(unittest.TestCase):
         # distributed quadrature: the shard knows how many pixels every rank holds
         pixel_shapes = quad_dist.pixel_shapes
         self.assertEqual(sum(pixel_shapes), grid.npoints)
-        inp_local = torch.split(inp_full.detach().clone(), pixel_shapes, dim=-1)[self.hrank].contiguous()
+        inp_local = torch.split(inp_full.detach().clone(), pixel_shapes, dim=-1)[self.polar_rank].contiguous()
         self.assertEqual(inp_local.shape[-1], quad_dist.shard.npoints)
         inp_local.requires_grad = True
         out_local = quad_dist(inp_local)
@@ -191,18 +193,18 @@ class TestDistributedQuadrature(unittest.TestCase):
         ok = compare_tensors("output", out_local, out_full, atol=atol, rtol=0.0, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "output")
 
-        igrad_gather_full = gather_tensor_hw(
+        igrad_gather_full = gather_tensor_spatial(
             igrad_local,
-            hdim=-1,
-            wdim=-1,
-            hshapes=pixel_shapes,
-            wshapes=[],
-            hsize=self.grid_size_h,
-            wsize=1,
-            hrank=self.hrank,
-            wrank=self.wrank,
-            hgroup=self.h_group,
-            wgroup=self.w_group,
+            lat_dim=-1,
+            lon_dim=-1,
+            polar_shapes=pixel_shapes,
+            azimuth_shapes=[],
+            polar_size=self.grid_size_polar,
+            azimuth_size=1,
+            polar_rank=self.polar_rank,
+            azimuth_rank=self.azimuth_rank,
+            polar_group=self.polar_group,
+            azimuth_group=self.azimuth_group,
         )
         ok = compare_tensors("gradients", igrad_gather_full, igrad_full, atol=0.0, rtol=0.0, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "gradients")
@@ -232,7 +234,7 @@ class TestDistributedQuadrature(unittest.TestCase):
 
     def test_a_healpix_grid_refuses_an_azimuthal_decomposition(self):
         """With azimuth ranks the rings would be cut mid-ring; the layer says so at construction."""
-        if self.grid_size_w == 1:
+        if self.grid_size_azimuth == 1:
             self.skipTest("needs an azimuth group of more than one rank")
         with self.assertRaises(NotImplementedError):
             thd.DistributedQuadratureS2(th.HealpixGrid(nside=8))

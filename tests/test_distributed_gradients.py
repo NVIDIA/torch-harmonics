@@ -52,7 +52,7 @@ from testutils import (
     setup_class_from_context,
     setup_module,
     split_tensor_dim,
-    split_tensor_hw,
+    split_tensor_spatial,
     teardown_module,
 )
 
@@ -110,10 +110,10 @@ class TestReduceParameterGradients(ShardedFieldMixin, unittest.TestCase):
     def _piece(self, name, serial, distributed):
         """This rank's piece of a serial parameter (or its gradient): the spectral convolution splits its weights along l, and m in diagonal mode, and its bias along l and m."""
         if name.startswith("spectral."):
-            hw = dict(hsize=self.grid_size_h, wsize=self.grid_size_w, hrank=self.hrank, wrank=self.wrank)
+            sharding = dict(polar_size=self.grid_size_polar, azimuth_size=self.grid_size_azimuth, polar_rank=self.polar_rank, azimuth_rank=self.azimuth_rank)
             if name == "spectral.spectral_bias" or distributed.spectral.operator_type == "diagonal":
-                return split_tensor_hw(serial, **hw)
-            return split_tensor_dim(serial, dim=-1, dimsize=self.grid_size_h, dimrank=self.hrank)
+                return split_tensor_spatial(serial, **sharding)
+            return split_tensor_dim(serial, dim=-1, dimsize=self.grid_size_polar, dimrank=self.polar_rank)
         return serial
 
     @parameterized.expand(

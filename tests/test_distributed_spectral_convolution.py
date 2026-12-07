@@ -46,7 +46,7 @@ from testutils import (
     setup_class_from_context,
     setup_module,
     split_tensor_dim,
-    split_tensor_hw,
+    split_tensor_spatial,
     teardown_module,
 )
 
@@ -78,7 +78,7 @@ class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
         grid = th.as_grid("legendre-gauss", nlat=8, nlon=16)
         conv = thd.DistributedSpectralConvS2(grid, grid, in_channels=2, out_channels=2, bias=bias).to(self.device)
 
-        owns_constant_mode = self.hrank == 0 and self.wrank == 0
+        owns_constant_mode = self.polar_rank == 0 and self.azimuth_rank == 0
         with torch.no_grad():
             identity = torch.eye(2, device=self.device, dtype=conv.weight.dtype).reshape(1, 2, 2, 1)
             conv.weight.copy_(identity.expand_as(conv.weight))
@@ -128,12 +128,14 @@ class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
             conv_dist = thd.DistributedSpectralConvS2(grid, grid, in_channels=channels, out_channels=channels, **kwargs)
         expected_scale = torch.full_like(conv_dist.weight, math.sqrt(1.0 / channels))
         if operator_type == "diagonal":
-            expected = split_tensor_hw(conv_local.weight, hsize=self.grid_size_h, wsize=self.grid_size_w, hrank=self.hrank, wrank=self.wrank)
-            if self.wrank == 0:
+            expected = split_tensor_spatial(
+                conv_local.weight, polar_size=self.grid_size_polar, azimuth_size=self.grid_size_azimuth, polar_rank=self.polar_rank, azimuth_rank=self.azimuth_rank
+            )
+            if self.azimuth_rank == 0:
                 expected_scale[..., 0] *= math.sqrt(2.0)
         else:
-            expected = split_tensor_dim(conv_local.weight, dim=-1, dimsize=self.grid_size_h, dimrank=self.hrank)
-            if operator_type == "complex-degree" and self.hrank == 0:
+            expected = split_tensor_dim(conv_local.weight, dim=-1, dimsize=self.grid_size_polar, dimrank=self.polar_rank)
+            if operator_type == "complex-degree" and self.polar_rank == 0:
                 expected_scale[..., 0] *= math.sqrt(2.0)
         expected_dtype = torch.float32 if operator_type == "driscoll-healy" else torch.complex64
         self.assertTrue(reduce_success(conv_dist.weight.dtype == expected_dtype, self.device), "weight dtype")
@@ -161,16 +163,16 @@ class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
         kwargs = dict(in_channels=4, out_channels=6, num_groups=2, lmax=9, mmax=7, lmmax=6, bias=True, operator_type=operator_type)
         serial = th.SpectralConvS2(grid, grid, **kwargs).to(self.device)
         parallel = thd.DistributedSpectralConvS2(grid, grid, polar_exchange=polar_exchange, **kwargs).to(self.device)
-        sharding = dict(hsize=self.grid_size_h, wsize=self.grid_size_w, hrank=self.hrank, wrank=self.wrank)
+        sharding = dict(polar_size=self.grid_size_polar, azimuth_size=self.grid_size_azimuth, polar_rank=self.polar_rank, azimuth_rank=self.azimuth_rank)
         with torch.no_grad():
             set_seed(333)
             serial.spectral_bias.normal_(std=0.01)
             if operator_type == "diagonal":
-                local_weight = split_tensor_hw(serial.weight, **sharding)
+                local_weight = split_tensor_spatial(serial.weight, **sharding)
             else:
-                local_weight = split_tensor_dim(serial.weight, dim=-1, dimsize=self.grid_size_h, dimrank=self.hrank)
+                local_weight = split_tensor_dim(serial.weight, dim=-1, dimsize=self.grid_size_polar, dimrank=self.polar_rank)
             parallel.weight.copy_(local_weight)
-            parallel.spectral_bias.copy_(split_tensor_hw(serial.spectral_bias, **sharding))
+            parallel.spectral_bias.copy_(split_tensor_spatial(serial.spectral_bias, **sharding))
 
         compute_dtype = torch.promote_types(dtype, torch.float32)
         field = torch.randn(1, 4, *grid.shape, dtype=compute_dtype, device=self.device, requires_grad=True)
@@ -186,16 +188,16 @@ class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
         thd.reduce_parameter_gradients(parallel)
         weight_grad = parallel.weight.grad
         if operator_type == "diagonal":
-            expected_weight_grad = split_tensor_hw(serial.weight.grad, **sharding)
+            expected_weight_grad = split_tensor_spatial(serial.weight.grad, **sharding)
         else:
-            expected_weight_grad = split_tensor_dim(serial.weight.grad, dim=-1, dimsize=self.grid_size_h, dimrank=self.hrank)
+            expected_weight_grad = split_tensor_dim(serial.weight.grad, dim=-1, dimsize=self.grid_size_polar, dimrank=self.polar_rank)
         verbose = verbose and self.world_rank == 0
         amp_budget = amp_ulps(dtype)
         for name, value, reference in (
             ("output", self.gather_field(actual, parallel.isht.shard), expected),
             ("input gradient", self.gather_field(local_field.grad, parallel.sht.shard), field.grad),
             ("weight gradient", weight_grad, expected_weight_grad),
-            ("bias gradient", parallel.spectral_bias.grad, split_tensor_hw(serial.spectral_bias.grad, **sharding)),
+            ("bias gradient", parallel.spectral_bias.grad, split_tensor_spatial(serial.spectral_bias.grad, **sharding)),
         ):
             ok = compare_tensors(name, value, reference, atol=0.0, rtol=0.0, ulps=amp_budget or 8, eps_dtype=dtype if amp_budget else None, verbose=verbose)
             self.assertTrue(reduce_success(ok, self.device), name)
@@ -250,10 +252,18 @@ class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
 
         # copy weights: split local weight along l dimension
         with torch.no_grad():
-            weight_split = split_tensor_dim(conv_local.weight.clone(), dim=-1, dimsize=self.grid_size_h, dimrank=self.hrank)
+            weight_split = split_tensor_dim(conv_local.weight.clone(), dim=-1, dimsize=self.grid_size_polar, dimrank=self.polar_rank)
             conv_dist.weight.copy_(weight_split)
             if bias:
-                bias_split = split_tensor_hw(conv_local.spectral_bias.clone(), hdim=-2, wdim=-1, hsize=self.grid_size_h, wsize=self.grid_size_w, hrank=self.hrank, wrank=self.wrank)
+                bias_split = split_tensor_spatial(
+                    conv_local.spectral_bias.clone(),
+                    lat_dim=-2,
+                    lon_dim=-1,
+                    polar_size=self.grid_size_polar,
+                    azimuth_size=self.grid_size_azimuth,
+                    polar_rank=self.polar_rank,
+                    azimuth_rank=self.azimuth_rank,
+                )
                 conv_dist.spectral_bias.copy_(bias_split)
 
         # generate input tensor. Reseed first: the distributed weight holds only the local l
@@ -326,10 +336,18 @@ class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
 
         # copy weights: split along l
         with torch.no_grad():
-            weight_split = split_tensor_dim(conv_local.weight.clone(), dim=-1, dimsize=self.grid_size_h, dimrank=self.hrank)
+            weight_split = split_tensor_dim(conv_local.weight.clone(), dim=-1, dimsize=self.grid_size_polar, dimrank=self.polar_rank)
             conv_dist.weight.copy_(weight_split)
             if bias:
-                bias_split = split_tensor_hw(conv_local.spectral_bias.clone(), hdim=-2, wdim=-1, hsize=self.grid_size_h, wsize=self.grid_size_w, hrank=self.hrank, wrank=self.wrank)
+                bias_split = split_tensor_spatial(
+                    conv_local.spectral_bias.clone(),
+                    lat_dim=-2,
+                    lon_dim=-1,
+                    polar_size=self.grid_size_polar,
+                    azimuth_size=self.grid_size_azimuth,
+                    polar_rank=self.polar_rank,
+                    azimuth_rank=self.azimuth_rank,
+                )
                 conv_dist.spectral_bias.copy_(bias_split)
 
         # reseed: the ranks drew different amounts of random numbers above, see test_distributed_spectral_conv
@@ -367,7 +385,7 @@ class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
     )
     def test_healpix_refuses_an_azimuthal_decomposition(self, grid_in, grid_out):
         """A HEALPix grid on either side cannot be cut along the azimuth; the layer says so at construction."""
-        if self.grid_size_w == 1:
+        if self.grid_size_azimuth == 1:
             self.skipTest("needs an azimuth group of more than one rank")
         gin = make_grid(grid_in, (8,) if grid_in == "healpix" else (17, 32))
         gout = make_grid(grid_out, (8,) if grid_out == "healpix" else (17, 32))

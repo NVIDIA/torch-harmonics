@@ -796,7 +796,7 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
 
         # psi does not depend on the channels, but the layer has to be buildable: its azimuth
         # all-to-all needs at least one channel per azimuth rank
-        C = self.grid_size_w
+        C = self.grid_size_azimuth
 
         g_in, g_out = th.as_grid(grid_in, nlat=nlat_in, nlon=nlon_in), th.as_grid(grid_out, nlat=nlat_out, nlon=nlon_out)
         theta_cutoff = theta_cutoff_scale * compute_theta_cutoff(nlat_out if not transpose else nlat_in, grid=grid_out if not transpose else grid_in)
@@ -819,8 +819,8 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
         # other one: output rows over input columns in the forward, input rows over output
         # columns in the transpose
         nlon_col = nlon_out if transpose else nlon_in
-        row_shapes = compute_split_shapes(nlat_in if transpose else nlat_out, self.grid_size_h)
-        col_shapes = compute_split_shapes(nlat_out if transpose else nlat_in, self.grid_size_h)
+        row_shapes = compute_split_shapes(nlat_in if transpose else nlat_out, self.grid_size_polar)
+        col_shapes = compute_split_shapes(nlat_out if transpose else nlat_in, self.grid_size_polar)
         row_starts, col_starts = [0, *accumulate(row_shapes)], [0, *accumulate(col_shapes)]
         ser_col_lat = ser_col // nlon_col
 
@@ -836,11 +836,11 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
             owned_lat, reached_lat = (ser_col_lat, ser_row) if transpose else (ser_row, ser_col_lat)
             owned_starts, reached_starts = (col_starts, row_starts) if transpose else (row_starts, col_starts)
             halo_servable = True
-            for r in range(self.grid_size_h):
+            for r in range(self.grid_size_polar):
                 sel = (owned_lat >= owned_starts[r]) & (owned_lat < owned_starts[r + 1])
                 if sel.any():
                     lo, hi = int(reached_lat[sel].min()), int(reached_lat[sel].max()) + 1
-                    halo_servable &= lo >= reached_starts[max(r - 1, 0)] and hi <= reached_starts[min(r + 2, self.grid_size_h)]
+                    halo_servable &= lo >= reached_starts[max(r - 1, 0)] and hi <= reached_starts[min(r + 2, self.grid_size_polar)]
             if not halo_servable:
                 with self.assertRaises(ValueError) as ctx:
                     build()
@@ -860,7 +860,7 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
         owned_is_row = conv_dist.use_halo != transpose
         owned_lat = ser_row if owned_is_row else ser_col_lat
         starts = row_starts if owned_is_row else col_starts
-        keep = (owned_lat >= starts[self.hrank]) & (owned_lat < starts[self.hrank + 1])
+        keep = (owned_lat >= starts[self.polar_rank]) & (owned_lat < starts[self.polar_rank + 1])
 
         # the layer's block, lifted back to global coordinates
         dist_ker, dist_row, dist_col, dist_vals = conv_dist._psi_coo()
@@ -878,7 +878,7 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
         use_halo = conv_dist.use_halo
 
         if verbose:
-            print(f"psi block on rank ({self.hrank},{self.wrank}), use_halo={use_halo}: {got[0].numel()} vs {ref[0].numel()} entries")
+            print(f"psi block on rank ({self.polar_rank},{self.azimuth_rank}), use_halo={use_halo}: {got[0].numel()} vs {ref[0].numel()} entries")
 
         self.assertEqual(got[0].numel(), ref[0].numel(), "number of local psi entries")
         names = ("kernel index", "row index", "column index", "values")
@@ -891,8 +891,8 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
         # counts over the polar group and comparing to the serial total catches a partition that
         # drops or duplicates entries, which is the failure that would quietly change results.
         local_nnz = torch.tensor([dist_vals.numel()], device=self.device, dtype=torch.int64)
-        if self.grid_size_h > 1:
-            dist.all_reduce(local_nnz, group=self.h_group)
+        if self.grid_size_polar > 1:
+            dist.all_reduce(local_nnz, group=self.polar_group)
         self.assertEqual(int(local_nnz.item()), int(ser_vals.numel()), "polar ranks together must hold every serial psi entry exactly once")
 
     @parameterized.expand(
@@ -984,8 +984,8 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
             shard, owned = conv_dist.shard_out, (ser_col if transpose else ser_row)
         else:
             shard, owned = conv_dist.shard_in, (ser_row if transpose else ser_col)
-        lo = sum(shard.pixel_shapes[: self.hrank])
-        keep = (owned >= lo) & (owned < lo + shard.pixel_shapes[self.hrank])
+        lo = sum(shard.pixel_shapes[: self.polar_rank])
+        keep = (owned >= lo) & (owned < lo + shard.pixel_shapes[self.polar_rank])
 
         def sorted_entries(ker, row, col, vals):
             key = (ker.to(torch.int64) * fine.npoints + row.to(torch.int64)) * fine.npoints + col.to(torch.int64)
@@ -1000,8 +1000,8 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
             self.assertTrue(reduce_success(ok, self.device), f"psi {name}")
 
         local_nnz = torch.tensor([dist_vals.numel()], device=self.device, dtype=torch.int64)
-        if self.grid_size_h > 1:
-            dist.all_reduce(local_nnz, group=self.h_group)
+        if self.grid_size_polar > 1:
+            dist.all_reduce(local_nnz, group=self.polar_group)
         self.assertEqual(int(local_nnz.item()), int(ser_vals.numel()), "polar ranks together must hold every serial psi entry exactly once")
 
     @parameterized.expand([["forward"], ["transpose"]])
@@ -1010,7 +1010,7 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
         A support reaching past the neighbouring bands is refused on every rank, at construction,
         naming reduce-scatter, which serves it.
         """
-        if self.grid_size_h < 3:
+        if self.grid_size_polar < 3:
             self.skipTest("with fewer than three polar ranks every band is a neighbour")
         grid = th.HealpixGrid(nside=4)
         self.skip_unless_decomposable(grid)
@@ -1030,7 +1030,7 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
     )
     def test_healpix_refuses_an_azimuthal_decomposition(self, direction, grid_in, grid_out):
         """A HEALPix grid on either side cannot be cut along the azimuth; the layer says so at construction."""
-        if self.grid_size_w == 1:
+        if self.grid_size_azimuth == 1:
             self.skipTest("needs an azimuth group of more than one rank")
         gin = make_grid(grid_in, (8,) if grid_in == "healpix" else (17, 32))
         gout = make_grid(grid_out, (8,) if grid_out == "healpix" else (17, 32))

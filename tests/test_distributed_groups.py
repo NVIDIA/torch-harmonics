@@ -83,7 +83,7 @@ class TestSpatialGroup(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         setup_class_from_context(cls, _DIST_CTX)
-        cls.block_size = cls.grid_size_h * cls.grid_size_w
+        cls.block_size = cls.grid_size_polar * cls.grid_size_azimuth
 
     def _all_gather(self, values, group):
         return _utils._all_gather_ints(values, group)
@@ -100,13 +100,13 @@ class TestSpatialGroup(unittest.TestCase):
     def test_one_split_axis_is_its_own_group(self):
         """With one axis split there is nothing to create: the spatial group is that axis' group."""
         group = thd.spatial_group()
-        if self.grid_size_h > 1 and self.grid_size_w == 1:
-            self.assertIs(group, self.h_group)
-        elif self.grid_size_w > 1 and self.grid_size_h == 1:
-            self.assertIs(group, self.w_group)
+        if self.grid_size_polar > 1 and self.grid_size_azimuth == 1:
+            self.assertIs(group, self.polar_group)
+        elif self.grid_size_azimuth > 1 and self.grid_size_polar == 1:
+            self.assertIs(group, self.azimuth_group)
         elif self.block_size > 1:
-            self.assertIsNot(group, self.h_group)
-            self.assertIsNot(group, self.w_group)
+            self.assertIsNot(group, self.polar_group)
+            self.assertIsNot(group, self.azimuth_group)
             self.assertTrue(_utils._SPATIAL_GROUP_OWNED)
 
     def test_rank_grid_names_the_chunk_holders(self):
@@ -119,7 +119,7 @@ class TestSpatialGroup(unittest.TestCase):
             chunks = self._all_gather(chunks[0], thd.spatial_group())
             flat_grids = self._all_gather(flat_grids[0], thd.spatial_group())
 
-        self.assertEqual((len(grid), len(grid[0])), (self.grid_size_h, self.grid_size_w))
+        self.assertEqual((len(grid), len(grid[0])), (self.grid_size_polar, self.grid_size_azimuth))
         self.assertEqual(grid[thd.polar_group_rank()][thd.azimuth_group_rank()], thd.spatial_group_rank())
         for spatial_rank, (p, a) in enumerate(chunks):
             self.assertEqual(grid[p][a], spatial_rank)
@@ -129,10 +129,10 @@ class TestSpatialGroup(unittest.TestCase):
         """One all-reduce over the spatial group is the two chained ones over the axes."""
         x = torch.full((3,), float(self.world_rank + 1), device=self.device, dtype=torch.float64)
         two_step = x.clone()
-        if self.h_group is not None:
-            dist.all_reduce(two_step, group=self.h_group)
-        if self.w_group is not None:
-            dist.all_reduce(two_step, group=self.w_group)
+        if self.polar_group is not None:
+            dist.all_reduce(two_step, group=self.polar_group)
+        if self.azimuth_group is not None:
+            dist.all_reduce(two_step, group=self.azimuth_group)
         one_step = x.clone()
         if thd.is_distributed_spatial():
             dist.all_reduce(one_step, group=thd.spatial_group())
@@ -172,7 +172,7 @@ class TestSpatialGroup(unittest.TestCase):
         """A spatial group passed to init is used as it is, and keeps the rank grid."""
         given = dist.new_group(ranks=list(range(self.block_size)))
         with _restored_setup():
-            thd.init(self.h_group, self.w_group, spatial_process_group=given)
+            thd.init(self.polar_group, self.azimuth_group, spatial_process_group=given)
             self.assertIs(thd.spatial_group(), given)
             self.assertEqual(thd.spatial_group_size(), self.block_size)
             grid = thd.spatial_rank_grid()
@@ -195,13 +195,13 @@ class TestSpatialGroup(unittest.TestCase):
         """
         world = dist.group.WORLD
         with _restored_setup():
-            thd.init(self.h_group, self.w_group, spatial_process_group=world)
+            thd.init(self.polar_group, self.azimuth_group, spatial_process_group=world)
             self.assertIs(thd.spatial_group(), world)
             self.assertFalse(_utils._SPATIAL_GROUP_OWNED)
             destroyed, state = self._finalize_destroys()
 
         self.assertFalse(any(group is world for group in destroyed), "finalize destroyed the default group")
-        expected = [group for group in (self.h_group, self.w_group) if group is not None]
+        expected = [group for group in (self.polar_group, self.azimuth_group) if group is not None]
         self.assertEqual(len(destroyed), len(expected))
         self.assertTrue(all(any(group is e for e in expected) for group in destroyed))
         self.assertEqual(
@@ -210,7 +210,7 @@ class TestSpatialGroup(unittest.TestCase):
 
     def test_default_group_as_an_axis_is_never_destroyed(self):
         """The same for the default group passed as the polar group, the only split axis: it is then the spatial group too."""
-        if self.grid_size_h == 1 or self.grid_size_w > 1:
+        if self.grid_size_polar == 1 or self.grid_size_azimuth > 1:
             raise unittest.SkipTest("needs the polar axis alone split, so that its group can be the whole world")
         world = dist.group.WORLD
         with _restored_setup():
@@ -227,7 +227,7 @@ class TestSpatialGroup(unittest.TestCase):
         singletons = [dist.new_group(ranks=[r]) for r in range(self.block_size)]
         before = (thd.spatial_group(), thd.spatial_rank_grid())
         with self.assertRaisesRegex(ValueError, "does not hold exactly the ranks"):
-            thd.init(self.h_group, self.w_group, spatial_process_group=singletons[self.world_rank])
+            thd.init(self.polar_group, self.azimuth_group, spatial_process_group=singletons[self.world_rank])
         self.assertEqual((thd.spatial_group(), thd.spatial_rank_grid()), before)
 
     def test_without_torch_distributed(self):

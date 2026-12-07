@@ -55,7 +55,7 @@ jobs:
         path: dist/*.whl
 
   distributed:
-    name: Grid ${{ matrix.grid_h }}x${{ matrix.grid_w }}
+    name: Grid ${{ matrix.grid_polar }}x${{ matrix.grid_azimuth }}
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -64,14 +64,14 @@ jobs:
       matrix:
         # polar x azimuth ranks: 1, 2 and 4 per direction, at most 8 ranks
         include:
-          - {grid_h: 1, grid_w: 1}
-          - {grid_h: 1, grid_w: 2}
-          - {grid_h: 2, grid_w: 1}
-          - {grid_h: 2, grid_w: 2}
-          - {grid_h: 1, grid_w: 4}
-          - {grid_h: 4, grid_w: 1}
-          - {grid_h: 2, grid_w: 4}
-          - {grid_h: 4, grid_w: 2}
+          - {grid_polar: 1, grid_azimuth: 1}
+          - {grid_polar: 1, grid_azimuth: 2}
+          - {grid_polar: 2, grid_azimuth: 1}
+          - {grid_polar: 2, grid_azimuth: 2}
+          - {grid_polar: 1, grid_azimuth: 4}
+          - {grid_polar: 4, grid_azimuth: 1}
+          - {grid_polar: 2, grid_azimuth: 4}
+          - {grid_polar: 4, grid_azimuth: 2}
 
     steps:
     - uses: actions/checkout@v5
@@ -96,17 +96,17 @@ jobs:
     - name: Runner info
       uses: ./.github/actions/runner-info
 
-    - name: Run the distributed tests on ${{ matrix.grid_h }}x${{ matrix.grid_w }} ranks
+    - name: Run the distributed tests on ${{ matrix.grid_polar }}x${{ matrix.grid_azimuth }} ranks
       env:
-        GRID_H: ${{ matrix.grid_h }}
-        GRID_W: ${{ matrix.grid_w }}
+        GRID_POLAR: ${{ matrix.grid_polar }}
+        GRID_AZIMUTH: ${{ matrix.grid_azimuth }}
         MASTER_ADDR: localhost
         MASTER_PORT: "29501"
         # the ranks share the runner's vCPUs; threads per rank would oversubscribe them further
         OMP_NUM_THREADS: "1"
       run: |
         # One process per rank, as the cluster scripts launch them: tests/testutils.py reads
-        # WORLD_RANK, GRID_H and GRID_W. Each file gets a fresh set of ranks, so a failure in
+        # WORLD_RANK, GRID_POLAR and GRID_AZIMUTH. Each file gets a fresh set of ranks, so a failure in
         # one cannot poison the next. The timeout turns a hang -- the way a rank-divergent
         # collective fails -- into a red mark instead of a stuck job.
         #
@@ -118,7 +118,7 @@ jobs:
         # tests.yml combines them across ranks and grids, and with the serial suite's. --cov takes the installed package's directory:
         # given the bare name, coverage would match the source tree in the checkout instead,
         # which these tests never execute.
-        nranks=$((GRID_H * GRID_W))
+        nranks=$((GRID_POLAR * GRID_AZIMUTH))
         status=0
         mkdir -p covdata
         pkg=$(cd / && python3 -c "import os, torch_harmonics; print(os.path.dirname(torch_harmonics.__file__))")
@@ -127,7 +127,7 @@ jobs:
           pids=()
           name=$(basename "$f" .py)
           for r in $(seq 0 $((nranks - 1))); do
-            WORLD_RANK=$r COVERAGE_FILE="$PWD/covdata/.coverage.${GRID_H}x${GRID_W}.$name.rank$r" \
+            WORLD_RANK=$r COVERAGE_FILE="$PWD/covdata/.coverage.${GRID_POLAR}x${GRID_AZIMUTH}.$name.rank$r" \
               timeout 900 pytest -ra -q --cov="$pkg" --cov-config=.coveragerc --cov-report= \
               "$f" > "rank$r.log" 2>&1 &
             pids+=($!)
@@ -147,6 +147,6 @@ jobs:
     - uses: actions/upload-artifact@v4
       if: ${{ !cancelled() }}
       with:
-        name: coverage-distributed-${{ matrix.grid_h }}x${{ matrix.grid_w }}
+        name: coverage-distributed-${{ matrix.grid_polar }}x${{ matrix.grid_azimuth }}
         path: covdata/
         include-hidden-files: true  # the data files are .coverage.*

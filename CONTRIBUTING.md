@@ -273,16 +273,17 @@ backend, on process grids from 1x1 to 4x2 (up to 8 ranks). CUDA and NCCL paths a
 there, so run the tests on GPUs yourself when you change them.
 
 Each rank is a separate pytest process. Tests read the rank from `WORLD_RANK`, or from `RANK`
-as torchrun sets it, the grid from `GRID_H` and `GRID_W`, and `MASTER_ADDR` and `MASTER_PORT`
-from the environment; the world size is `GRID_H * GRID_W` (see `world_rank` and
+as torchrun sets it, the polar x azimuth grid from `GRID_POLAR` and `GRID_AZIMUTH` (the earlier
+names `GRID_H` and `GRID_W` still work), and `MASTER_ADDR` and `MASTER_PORT` from the environment;
+the world size is `GRID_POLAR * GRID_AZIMUTH` (see `world_rank`, `process_grid` and
 `setup_distributed_context` in `tests/testutils.py`). If `WORLD_SIZE` is set, it must equal
-`GRID_H * GRID_W`. Set the rank for every process: it defaults to 0. To run one file on a 2x2
+`GRID_POLAR * GRID_AZIMUTH`. Set the rank for every process: it defaults to 0. To run one file on a 2x2
 grid on CPU the way CI does:
 
 ```bash
-export CUDA_VISIBLE_DEVICES="" GRID_H=2 GRID_W=2 MASTER_ADDR=localhost MASTER_PORT=29501
+export CUDA_VISIBLE_DEVICES="" GRID_POLAR=2 GRID_AZIMUTH=2 MASTER_ADDR=localhost MASTER_PORT=29501
 pids=()
-for r in $(seq 0 $((GRID_H * GRID_W - 1))); do
+for r in $(seq 0 $((GRID_POLAR * GRID_AZIMUTH - 1))); do
   WORLD_RANK=$r python3 -m pytest -q tests/test_distributed_sht.py > rank$r.log 2>&1 &
   pids+=($!)
 done
@@ -300,14 +301,14 @@ and NCCL does not support several ranks on one GPU.
 Alternatively, launch with `torchrun`, one process per grid cell:
 
 ```bash
-GRID_H=2 GRID_W=2 torchrun --nproc-per-node 4 --master-addr 127.0.0.1 --master-port 29500 \
+GRID_POLAR=2 GRID_AZIMUTH=2 torchrun --nproc-per-node 4 --master-addr 127.0.0.1 --master-port 29500 \
   -m pytest tests/test_distributed_sht.py
 ```
 
 Pass `--master-addr` and `--master-port` explicitly: on hosts whose hostname does not resolve,
 torchrun's default rendezvous never starts the workers.
 
-`tests/run_tests.sh -d --grid_size_lat 2 --grid_size_lon 2` launches the same through `mpirun`
+`tests/run_tests.sh -d --grid_size_polar 2 --grid_size_azimuth 2` launches the same through `mpirun`
 (Open MPI), but covers only the SHT, convolution, and resample suites. If you change distributed
 routines, run the tests for several combinations of grid sizes.
 
