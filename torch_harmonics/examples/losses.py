@@ -101,6 +101,11 @@ class DiceLossS2(nn.Module):
     mode : str, optional
         Aggregation over classes, ``"micro"`` or ``"macro"``, by default ``"micro"``. ``"micro"`` combines intersection and union over classes before forming the score,
         ``"macro"`` forms the score per class and then averages it.
+
+    Raises
+    ------
+    ValueError
+        If ``mode`` is neither ``"micro"`` nor ``"macro"``.
     """
 
     @_rejects_legacy_signature(
@@ -113,6 +118,8 @@ class DiceLossS2(nn.Module):
 
         self.smooth = smooth
         self.ignore_index = ignore_index
+        if mode not in ("micro", "macro"):
+            raise ValueError(f"mode must be 'micro' or 'macro', got {mode!r}")
         self.mode = mode
 
         # area weights
@@ -258,15 +265,16 @@ class FocalLossS2(nn.Module):
     """
     Focal loss for spherical classification tasks.
 
-    The pointwise focal term ``alpha * (1 - exp(-ce))**gamma * ce`` is built from the cross entropy ``ce``, integrated over the sphere with the normalized
-    quadrature weights of ``grid`` and averaged over the batch.
+    The pointwise focal term ``alpha * (1 - p_t)**gamma * ce``, with ``p_t`` the predicted probability of the true class and ``ce`` the cross
+    entropy, is integrated over the sphere with the normalized quadrature weights of ``grid`` and averaged over the batch. Class weights and
+    label smoothing enter ``ce`` only.
 
     Parameters
     ----------
     grid : RegularGridS2
         Descriptor of the grid the fields are sampled on. It carries the resolution and the quadrature rule. Build one with :func:`torch_harmonics.as_grid`.
     weight : torch.Tensor, optional
-        Class weights of shape ``(num_classes,)``, passed to :func:`torch.nn.functional.cross_entropy`, by default None. They enter ``ce`` and therefore also the
+        Class weights of shape ``(num_classes,)``, passed to :func:`torch.nn.functional.cross_entropy`, by default None. They enter ``ce``, not the
         focusing factor.
     smooth : float, optional
         Label smoothing factor, by default 0
@@ -317,12 +325,13 @@ class FocalLossS2(nn.Module):
             Scalar loss, the quadrature-weighted sum over ``(nlat, nlon)`` averaged over the batch.
         """
 
-        # w = (1.0 - nn.functional.softmax(prd, dim=-3)).pow(gamma)
-        # w = torch.where(tar == self.ignore_index, 0.0, w.gather(-3, tar.unsqueeze(-3)).squeeze(-3))
         # cross_entropy takes unnormalized logits and applies the log softmax itself
         ce = nn.functional.cross_entropy(prd, tar, weight=self.weight, reduction="none", ignore_index=self.ignore_index, label_smoothing=self.smooth)
-        fl = alpha * (1 - torch.exp(-ce)) ** gamma * ce
-        # fl = w * ce
+        # the probability of the true class, from the softmax itself: exp(-ce) is it only without class
+        # weights and label smoothing. Ignored points have ce = 0, whatever p_t they get
+        valid = tar != self.ignore_index
+        log_pt = nn.functional.log_softmax(prd, dim=-3).gather(-3, torch.where(valid, tar, 0).unsqueeze(-3)).squeeze(-3)
+        fl = alpha * (1 - torch.exp(log_pt)) ** gamma * ce
         fl = (fl * self.quad_weights).sum(dim=(-1, -2))
         fl = fl.mean()
 

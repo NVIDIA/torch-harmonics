@@ -540,7 +540,7 @@ class Stanford2D3DSDownloader:
                 tmp_max = np.max(r_data, axis=(1, 2))
                 # mean/var
                 tmp_mean = np.sum(r_data * quad_weights[np.newaxis, :, :], axis=(1, 2))
-                tmp_m2 = np.sum(np.square(r_data - tmp_mean[:, np.newaxis, np.newaxis]) * quad_weights[np.newaxis, :, :])
+                tmp_m2 = np.sum(np.square(r_data - tmp_mean[:, np.newaxis, np.newaxis]) * quad_weights[np.newaxis, :, :], axis=(1, 2))
                 if count == 0:
                     # min/max
                     min_vals = tmp_min
@@ -551,7 +551,7 @@ class Stanford2D3DSDownloader:
                 else:
                     # min/max
                     min_vals = np.minimum(min_vals, tmp_min)
-                    max_vals = np.minimum(max_vals, tmp_max)
+                    max_vals = np.maximum(max_vals, tmp_max)
                     # mean/var
                     delta = tmp_mean - mean_vals
                     mean_vals += delta / float(count + 1)
@@ -578,9 +578,10 @@ class Stanford2D3DSDownloader:
 
                 if downsampling_factor != 1:
                     dep = dep.resize(size=(img_shape[1], img_shape[0]), resample=Image.NEAREST)
-                dep_data = np.array(dep)
+                # the depth as stored, the raw 16-bit values divided by 65536; the statistics below are of it
+                dep_data = np.array(dep) / 65536.0
 
-                depth_data[count, ...] = dep_data[...] / 65536.0
+                depth_data[count, ...] = dep_data[...]
 
                 # compute stats -> depth
                 # min/max
@@ -596,7 +597,7 @@ class Stanford2D3DSDownloader:
                     m2_vals_depth = tmp_m2_depth
                 else:
                     min_vals_depth = np.minimum(min_vals_depth, tmp_min_depth)
-                    max_vals_depth = np.minimum(max_vals_depth, tmp_max_depth)
+                    max_vals_depth = np.maximum(max_vals_depth, tmp_max_depth)
                     delta = tmp_mean_depth - mean_vals_depth
                     mean_vals_depth += delta / float(count + 1)
                     m2_vals_depth += tmp_m2_depth + delta * delta * float(count / (count + 1))
@@ -676,7 +677,8 @@ class StanfordSegmentationDataset(Dataset):
     Spherical segmentation dataset from :cite:`Armeni2017`.
 
     Reads the HDF5 file written by :meth:`Stanford2D3DSDownloader.convert_dataset`. Each item is a pair ``(rgb, semantic)`` of numpy arrays: the RGB input of shape
-    ``input_shape`` and the integer class indices of shape ``target_shape``. Class indices outside ``[0, num_classes)`` are set to -100.
+    ``input_shape`` and the integer class indices of shape ``target_shape``. Class indices outside ``[0, num_classes)`` are set to -100. With :meth:`set_return_index`, items
+    are ``(rgb, semantic, index)``.
 
     Parameters
     ----------
@@ -746,10 +748,7 @@ class StanfordSegmentationDataset(Dataset):
 
     def set_return_index(self, return_index: bool):
         """
-        Set the ``return_index`` attribute.
-
-        ``__getitem__`` of this class does not read it and always returns ``(rgb, semantic)``; wrap the dataset in :class:`StanfordDatasetSubset` to get the
-        sample index returned.
+        Set whether items include their index, ``(rgb, semantic, index)`` instead of ``(rgb, semantic)``.
 
         Parameters
         ----------
@@ -790,12 +789,6 @@ class StanfordSegmentationDataset(Dataset):
         """
         return self.tar_filepath[idx]
 
-    def _id_to_class(self, class_id):
-        if class_id > self.num_classes:
-            print("WARNING: ID > number of classes!")
-            return None
-        return self.segmentation_classes[class_id]
-
     def _mask_invalid(self, tar):
         return np.where(tar >= self.num_classes, -100, tar)
 
@@ -835,6 +828,8 @@ class StanfordSegmentationDataset(Dataset):
                 sem[0:hcut, :] = -100
                 sem[-hcut:, :] = -100
 
+        if self.return_index:
+            return rgb, sem, idx
         return rgb, sem
 
 

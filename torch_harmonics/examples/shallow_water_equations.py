@@ -318,8 +318,8 @@ class ShallowWaterSolver(nn.Module):
         """
         Scale the spectral state to dimensionless variables, in place.
 
-        Every coefficient of the geopotential is shifted by ``havg * gravity`` and divided by
-        ``hamp * gravity``; vorticity and divergence are multiplied by ``radius / sqrt(gravity * havg)``.
+        The mean geopotential ``havg * gravity`` is subtracted from the geopotential, which is then
+        divided by ``hamp * gravity``; vorticity and divergence are multiplied by ``radius / sqrt(gravity * havg)``.
 
         Parameters
         ----------
@@ -332,7 +332,9 @@ class ShallowWaterSolver(nn.Module):
         torch.Tensor
             The scaled ``uspec``, the same tensor that was passed in.
         """
-        uspec[0] = (uspec[0] - self.havg * self.gravity) / self.hamp / self.gravity
+        # the mean geopotential is a constant field, which lives in the coefficients of degree 0 only
+        mean = self._cast(self.havg * self.gravity, uspec).expand(self.nlat, self.nlon).clone()
+        uspec[0] = (uspec[0] - self.grid2spec(mean)) / self._cast(self.hamp * self.gravity, uspec)
         # vorticity is measured in 1/s so we normalize using sqrt(g h) / r
         uspec[1:] = uspec[1:] * self.radius / torch.sqrt(self.gravity * self.havg)
         return uspec
@@ -374,7 +376,7 @@ class ShallowWaterSolver(nn.Module):
 
     def galewsky_initial_condition(self, dtype=None):
         """
-        Initial condition of the barotropically unstable jet test case of Galewsky et al. (2004).
+        Initial condition of the barotropically unstable jet test case of :cite:`Galewsky2004`.
 
         A balanced mid-latitude zonal jet with a peak speed of 80 m/s and an unbalanced
         Gaussian height bump of amplitude ``hamp`` added to the mean height ``havg``.

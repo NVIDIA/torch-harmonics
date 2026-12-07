@@ -36,22 +36,19 @@ import torch.amp as amp
 import torch.nn as nn
 
 from torch_harmonics import AttentionS2, DiscreteContinuousConvS2, InverseRealSHT, NeighborhoodAttentionS2, RealSHT, ResampleS2
-from torch_harmonics.examples.models._layers import MLP, DropPath, LayerNorm, LearnablePositionEmbedding, SequencePositionEmbedding, SpectralPositionEmbedding
-from torch_harmonics.filter_basis import get_filter_basis
+from torch_harmonics.examples.models._layers import (
+    MLP,
+    DropPath,
+    LayerNorm,
+    LearnablePositionEmbedding,
+    SequencePositionEmbedding,
+    SpectralPositionEmbedding,
+    _compute_cutoff_radius,
+)
 from torch_harmonics.grid import require_regular_grid
 
 
 # heuristic for finding theta_cutoff
-def _compute_cutoff_radius(nlat, kernel_shape, basis_type):
-    theta_cutoff_factor = {"piecewise linear": 0.5, "harmonic": 0.5, "zernike": math.sqrt(2.0)}
-    if basis_type not in theta_cutoff_factor:
-        # let the library reject an unknown or removed basis type with its own message, e.g. the
-        # replacement of "morlet", rather than with a KeyError here
-        get_filter_basis(kernel_shape, basis_type)
-
-    return (kernel_shape[0] + 1) * theta_cutoff_factor[basis_type] * math.pi / float(nlat - 1)
-
-
 class DiscreteContinuousEncoder(nn.Module):
     """
     Discrete-continuous encoder for spherical transformers.
@@ -69,10 +66,10 @@ class DiscreteContinuousEncoder(nn.Module):
         Number of input channels, by default 2
     out_chans : int, optional
         Number of output channels, by default 2
-    kernel_shape : tuple of int, optional
-        Kernel shape of the DISCO convolution, by default (3, 3)
+    kernel_shape : int or tuple of int, optional
+        Kernel shape of the DISCO convolution, by default (3, 3); an int for ``"zernike"``
     basis_type : str, optional
-        Filter basis type of the DISCO convolution ("piecewise linear", "harmonic", "zernike"), by default "harmonic"
+        Filter basis type of the DISCO convolution ("piecewise linear", "harmonic", "fourier-bessel", "zernike"), by default "harmonic"
     groups : int, optional
         Number of groups of the DISCO convolution, by default 1
     bias : bool, optional
@@ -147,14 +144,14 @@ class DiscreteContinuousDecoder(nn.Module):
         Number of input channels, by default 2
     out_chans : int, optional
         Number of output channels, by default 2
-    kernel_shape : tuple of int, optional
-        Kernel shape of the DISCO convolution, by default (3, 3)
+    kernel_shape : int or tuple of int, optional
+        Kernel shape of the DISCO convolution, by default (3, 3); an int for ``"zernike"``
     basis_type : str, optional
-        Filter basis type of the DISCO convolution ("piecewise linear", "harmonic", "zernike"), by default "harmonic"
+        Filter basis type of the DISCO convolution ("piecewise linear", "harmonic", "fourier-bessel", "zernike"), by default "harmonic"
     groups : int, optional
         Number of groups of the DISCO convolution, by default 1
     bias : bool, optional
-        Unused; the DISCO convolution never has a bias, by default False
+        Whether the DISCO convolution learns a bias, by default False
     upsample_sht : bool, optional
         Whether to upsample with a forward SHT on ``grid_in`` and an inverse SHT on ``grid_out`` instead of
         :class:`~torch_harmonics.ResampleS2`, by default False
@@ -191,7 +188,8 @@ class DiscreteContinuousDecoder(nn.Module):
             kernel_shape=kernel_shape,
             basis_type=basis_type,
             groups=groups,
-            bias=False,
+            bias=bias,
+            # the support is sized on the coarse input grid: the upsampled field carries only its resolution
             theta_cutoff=_compute_cutoff_radius(grid_in.nlat, kernel_shape, basis_type),
         )
 
@@ -410,10 +408,10 @@ class SphericalTransformer(nn.Module):
         Number of layers in the network, by default 4
     activation_function : str, optional
         Activation function of the block MLPs ("relu", "gelu", "identity"), by default "gelu"
-    encoder_kernel_shape : tuple of int, optional
-        Kernel shape of the DISCO convolutions in the encoder and the decoder, by default (3, 3)
+    encoder_kernel_shape : int or tuple of int, optional
+        Kernel shape of the DISCO convolutions in the encoder and the decoder, by default (3, 3); an int for ``"zernike"``
     filter_basis_type : str, optional
-        Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "zernike"), by default "harmonic"
+        Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "fourier-bessel", "zernike"), by default "harmonic"
     num_heads : int, optional
         Number of attention heads, by default 1
     use_mlp : bool, optional
@@ -426,8 +424,6 @@ class SphericalTransformer(nn.Module):
         Maximum drop path rate; the rates increase linearly from 0 to this value over the layers, by default 0.0
     normalization_layer : str, optional
         Type of normalization layer to use ("layer_norm", "instance_norm", "none"), by default "none"
-    hard_thresholding_fraction : float, optional
-        Stored as an attribute but unused by the model, by default 1.0
     residual_prediction : bool, optional
         Whether to add the input to the output, which requires ``in_chans == out_chans``, by default False
     pos_embed : str, optional
@@ -476,7 +472,6 @@ class SphericalTransformer(nn.Module):
         drop_rate=0.0,
         drop_path_rate=0.0,
         normalization_layer="none",
-        hard_thresholding_fraction=1.0,
         residual_prediction=False,
         pos_embed="spectral",
         upsample_sht=False,
@@ -493,7 +488,6 @@ class SphericalTransformer(nn.Module):
         self.embed_dim = embed_dim
         self.num_layers = num_layers
         self.encoder_kernel_shape = encoder_kernel_shape
-        self.hard_thresholding_fraction = hard_thresholding_fraction
         self.normalization_layer = normalization_layer
         self.use_mlp = use_mlp
         self.residual_prediction = residual_prediction
@@ -578,14 +572,15 @@ class SphericalTransformer(nn.Module):
     @torch.compiler.disable
     def no_weight_decay(self):
         """
-        Names of the parameters to exclude from weight decay.
+        Names of the parameters to exclude from weight decay: those of a learnable position embedding.
 
         Returns
         -------
         set of str
-            ``{"pos_embed", "cls_token"}``
+            Parameter names as :meth:`named_parameters` gives them, e.g. ``{"pos_embed.position_embeddings"}``;
+            empty for the fixed position embeddings or none.
         """
-        return {"pos_embed", "cls_token"}
+        return {f"pos_embed.{name}" for name, _ in self.pos_embed.named_parameters()}
 
     def forward_features(self, x):
         """
@@ -628,9 +623,7 @@ class SphericalTransformer(nn.Module):
 
         x = self.encoder(x)
 
-        if self.pos_embed is not None:
-            # x = x + self.pos_embed
-            x = self.pos_embed(x)
+        x = self.pos_embed(x)
 
         x = self.forward_features(x)
 

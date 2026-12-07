@@ -39,8 +39,24 @@ import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
 from torch_harmonics import InverseRealSHT, RealSHT, SpectralConvS2
+from torch_harmonics.filter_basis import get_filter_basis
 from torch_harmonics.grid import require_regular_grid
 from torch_harmonics.utils import check
+
+
+def _compute_cutoff_radius(nlat, kernel_shape, basis_type):
+    """
+    The cutoff radius the example models give their DISCO filters: ``(n + 1) * factor * pi / (nlat - 1)``,
+    with ``n`` the number of radial functions, ``kernel_shape[0]``, or for ``"zernike"`` the integer
+    ``kernel_shape`` itself, and a factor per basis type.
+    """
+    # validate first: the library rejects an unknown or removed basis type with its own message,
+    # e.g. the replacement of "morlet", and a kernel_shape that does not suit the basis
+    get_filter_basis(kernel_shape, basis_type)
+    theta_cutoff_factor = {"piecewise linear": 0.5, "harmonic": 0.5, "fourier-bessel": 0.5, "zernike": math.sqrt(2.0)}
+    # "zernike" takes a single integer, the other bases (n_radial, n_angular)
+    n = kernel_shape[0] if isinstance(kernel_shape, (tuple, list)) else kernel_shape
+    return (n + 1) * theta_cutoff_factor[basis_type] * math.pi / float(nlat - 1)
 
 
 def _no_grad_trunc_normal_(tensor, mean, std, a, b):
@@ -150,11 +166,10 @@ class DropPath(nn.Module):
     Parameters
     ----------
     drop_prob : float, optional
-        Probability of dropping a path, by default None. None works in evaluation mode only;
-        pass a float for training.
+        Probability of dropping a path, by default 0.0
     """
 
-    def __init__(self, drop_prob=None):
+    def __init__(self, drop_prob=0.0):
         super(DropPath, self).__init__()
         self.drop_prob = drop_prob
 
@@ -490,7 +505,7 @@ class LayerNorm(nn.Module):
     in_channels : int
         Number of input channels
     eps : float, optional
-        Unused: the normalization always uses an epsilon of 1e-6, by default 1e-05
+        Value added to the variance for numerical stability, by default 1e-05
     elementwise_affine : bool, optional
         Whether to use learnable affine parameters, by default True
     bias : bool, optional
@@ -506,7 +521,7 @@ class LayerNorm(nn.Module):
 
         self.channel_dim = -3
 
-        self.norm = nn.LayerNorm(normalized_shape=in_channels, eps=1e-6, elementwise_affine=elementwise_affine, bias=bias, device=device, dtype=dtype)
+        self.norm = nn.LayerNorm(normalized_shape=in_channels, eps=eps, elementwise_affine=elementwise_affine, bias=bias, device=device, dtype=dtype)
 
     def forward(self, x):
         """

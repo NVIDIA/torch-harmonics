@@ -29,28 +29,16 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
-import math
 
 import torch
 import torch.nn as nn
 
 from torch_harmonics import DiscreteContinuousConvS2, DiscreteContinuousConvTransposeS2, ResampleS2
-from torch_harmonics.examples.models._layers import DropPath
-from torch_harmonics.filter_basis import get_filter_basis
+from torch_harmonics.examples.models._layers import DropPath, _compute_cutoff_radius
 from torch_harmonics.grid import require_regular_grid
 
 
 # heuristic for finding theta_cutoff
-def _compute_cutoff_radius(nlat, kernel_shape, basis_type):
-    theta_cutoff_factor = {"piecewise linear": 0.5, "harmonic": 0.5, "zernike": math.sqrt(2.0)}
-    if basis_type not in theta_cutoff_factor:
-        # let the library reject an unknown or removed basis type with its own message, e.g. the
-        # replacement of "morlet", rather than with a KeyError here
-        get_filter_basis(kernel_shape, basis_type)
-
-    return (kernel_shape[0] + 1) * theta_cutoff_factor[basis_type] * math.pi / float(nlat - 1)
-
-
 class DownsamplingBlock(nn.Module):
     """
     Downsampling block of the spherical U-Net: a residual stack of DISCO convolutions followed by downsampling.
@@ -70,10 +58,10 @@ class DownsamplingBlock(nn.Module):
         Number of output channels
     nrep : int, optional
         Number of convolution, batch norm and activation repetitions in the main path, by default 1
-    kernel_shape : tuple of int, optional
-        Kernel shape of the DISCO convolutions, by default (3, 3)
+    kernel_shape : int or tuple of int, optional
+        Kernel shape of the DISCO convolutions, by default (3, 3); an int for ``"zernike"``
     basis_type : str, optional
-        Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "zernike"), by default "harmonic"
+        Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "fourier-bessel", "zernike"), by default "harmonic"
     activation : type of nn.Module, optional
         Activation class, instantiated without arguments, by default nn.ReLU
     transform_skip : bool, optional
@@ -237,10 +225,10 @@ class UpsamplingBlock(nn.Module):
         Number of output channels
     nrep : int, optional
         Number of convolution, batch norm and activation repetitions in the main path, by default 1
-    kernel_shape : tuple of int, optional
-        Kernel shape of the DISCO convolutions, by default (3, 3)
+    kernel_shape : int or tuple of int, optional
+        Kernel shape of the DISCO convolutions, by default (3, 3); an int for ``"zernike"``
     basis_type : str, optional
-        Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "zernike"), by default "harmonic"
+        Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "fourier-bessel", "zernike"), by default "harmonic"
     activation : type of nn.Module, optional
         Activation class, instantiated without arguments, by default nn.ReLU
     transform_skip : bool, optional
@@ -301,7 +289,8 @@ class UpsamplingBlock(nn.Module):
                     ),
                     nn.BatchNorm2d(out_channels, eps=1e-05, momentum=0.1, affine=True, track_running_stats=True),
                     activation(),
-                    # after the upsampling the data lives on grid_out
+                    # after the upsampling the data lives on grid_out; the support stays sized on the
+                    # coarse grid_in, whose resolution is all the upsampled field carries
                     DiscreteContinuousConvS2(
                         grid_in=grid_out,
                         grid_out=grid_out,
@@ -437,10 +426,10 @@ class SphericalUNet(nn.Module):
         The decoder stages use a single repetition.
     activation_function : str, optional
         Activation function ("relu", "gelu", "identity"), by default "relu"
-    kernel_shape : tuple of int, optional
-        Kernel shape of the DISCO convolutions, by default (3, 3)
+    kernel_shape : int or tuple of int, optional
+        Kernel shape of the DISCO convolutions, by default (3, 3); an int for ``"zernike"``
     filter_basis_type : str, optional
-        Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "zernike"), by default "harmonic"
+        Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "fourier-bessel", "zernike"), by default "harmonic"
     transform_skip : bool, optional
         Whether to always apply a 1x1 convolution to the skip connections of the blocks, by default False
     drop_conv_rate : float, optional

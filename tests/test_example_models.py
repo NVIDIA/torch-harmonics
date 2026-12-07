@@ -343,3 +343,85 @@ class TestExampleSolvers(unittest.TestCase):
         self.assertFalse(float64_buffers(solver))
         # the buffers were cast to float32 at use before the move, so the step agrees
         torch.testing.assert_close(solver.timestep(uspec, 2), expected)
+
+
+class TestExampleFixes(unittest.TestCase):
+    """Behaviour fixed after an audit of the examples against their documentation."""
+
+    def setUp(self):
+        self.grid = as_grid("equiangular", nlat=16, nlon=32)
+
+    def test_sfno_block_refuses_an_unknown_norm(self):
+        from torch_harmonics.examples.models.sfno import SphericalFourierNeuralOperatorBlock
+
+        with self.assertRaisesRegex(NotImplementedError, "batch_norm"):
+            SphericalFourierNeuralOperatorBlock(self.grid, self.grid, 4, 4, 8, 8, norm_layer="batch_norm")
+
+    def test_lsno_block_refuses_a_linear_outer_skip_it_cannot_add(self):
+        from torch_harmonics.examples.models.lsno import SphericalNeuralOperatorBlock
+
+        with self.assertRaisesRegex(ValueError, "without an MLP"):
+            SphericalNeuralOperatorBlock(self.grid, self.grid, 4, 6, 8, 8, outer_skip="linear", use_mlp=False)
+
+    @parameterized.expand([("zernike", 3), ("fourier-bessel", (3, 3)), ("harmonic", (3, 3)), ("piecewise linear", (3, 3))])
+    def test_cutoff_radius_for_every_basis(self, basis_type, kernel_shape):
+        from torch_harmonics.examples.models._layers import _compute_cutoff_radius
+
+        self.assertGreater(_compute_cutoff_radius(16, kernel_shape, basis_type), 0.0)
+
+    def test_cutoff_radius_refuses_a_removed_basis_with_the_library_message(self):
+        from torch_harmonics.examples.models._layers import _compute_cutoff_radius
+
+        with self.assertRaisesRegex(ValueError, "morlet"):
+            _compute_cutoff_radius(16, (3, 3), "morlet")
+
+    def test_lsno_with_a_zernike_basis(self):
+        model = LocalSphericalNeuralOperator(
+            grid=self.grid,
+            grid_internal=as_grid("legendre-gauss", nlat=8, nlon=16),
+            in_chans=2,
+            out_chans=2,
+            embed_dim=4,
+            num_layers=1,
+            kernel_shape=3,
+            encoder_kernel_shape=3,
+            filter_basis_type="zernike",
+        )
+        self.assertEqual(model(torch.randn(1, 2, 16, 32)).shape, (1, 2, 16, 32))
+
+    def test_decoder_bias(self):
+        from torch_harmonics.examples.models.lsno import DiscreteContinuousDecoder
+
+        coarse = as_grid("legendre-gauss", nlat=8, nlon=16)
+        self.assertIsNotNone(DiscreteContinuousDecoder(coarse, self.grid, 2, 2, bias=True).conv.bias)
+        self.assertIsNone(DiscreteContinuousDecoder(coarse, self.grid, 2, 2, bias=False).conv.bias)
+
+    @parameterized.expand([("learnable latlon", True), ("spectral", False), ("none", False)])
+    def test_no_weight_decay_names_the_learnable_embedding(self, pos_embed, learnable):
+        model = SphericalFourierNeuralOperator(grid=self.grid, grid_internal=self.grid, in_chans=2, out_chans=2, embed_dim=4, num_layers=1, pos_embed=pos_embed)
+        names = model.no_weight_decay()
+        self.assertEqual(bool(names), learnable)
+        self.assertLessEqual(names, set(dict(model.named_parameters())))
+
+    def test_layer_norm_uses_its_eps(self):
+        from torch_harmonics.examples.models._layers import LayerNorm
+
+        self.assertEqual(LayerNorm(4, eps=1e-3).norm.eps, 1e-3)
+
+    def test_drop_path_default_trains(self):
+        from torch_harmonics.examples.models._layers import DropPath
+
+        x = torch.randn(2, 3, 4, 4)
+        torch.testing.assert_close(DropPath().train()(x), x)
+
+    def test_dimensionless_shifts_only_the_mean(self):
+        """A state at rest with the mean geopotential everywhere is zero in dimensionless variables."""
+        solver = ShallowWaterSolver(self.grid, dt=60.0, lmax=8, mmax=8)
+        rest = torch.zeros(3, *self.grid.shape, dtype=torch.float32)
+        rest[0] = float(solver.havg * solver.gravity)
+        scaled = solver.spec2grid(solver.dimensionless(solver.grid2spec(rest)))
+        torch.testing.assert_close(scaled, torch.zeros_like(scaled), atol=1e-4, rtol=0)
+
+    def test_dataset_refuses_an_unknown_initial_condition(self):
+        with self.assertRaisesRegex(ValueError, "galewsky"):
+            ShallowWaterDataset(dt=60.0, nsteps=1, grid=self.grid, initial_condition="galewski", num_examples=1, normalize=False)

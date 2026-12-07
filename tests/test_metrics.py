@@ -209,23 +209,8 @@ class TestMetricConventions(unittest.TestCase):
         # the concrete consequence: an accuracy above one
         self.assertGreater(AccuracyS2(as_grid("equiangular", nlat=8, nlon=16), weight=10 * small, mode="macro")(logits, target).item(), 1.0)
 
-    def test_an_unrecognized_mode_yields_neither_micro_nor_macro(self):
-        """A mistyped mode is a silent misconfiguration with its own behavior.
-
-        The two branches test for different strings: ``_forward`` reduces only when the
-        mode is exactly "micro", while ``forward`` applies the class reduction only when
-        it is exactly "macro". Anything else falls between them -- the per-class scores
-        are returned unreduced, and the NaN handling that macro applies is skipped. A
-        caller expecting a scalar silently receives a vector of length num_classes.
-        """
-        generator = torch.Generator().manual_seed(53)
-        target = torch.randint(0, 3, (1, 8, 16), generator=generator)
-        logits = torch.randn((1, 3, 8, 16), generator=generator)
-
-        mistyped = AccuracyS2(as_grid("equiangular", nlat=8, nlon=16), mode="Micro")(logits, target)
-        macro = AccuracyS2(as_grid("equiangular", nlat=8, nlon=16), mode="macro")(logits, target)
-
-        self.assertEqual(macro.shape, torch.Size([]))
-        self.assertEqual(mistyped.shape, torch.Size([3]))
-        # it is the unreduced macro vector: averaging it by hand recovers the macro score
-        self.assertTrue(compare_tensors("mistyped mode is the unreduced macro vector", mistyped.mean(), macro, atol=1e-6, rtol=1e-5))
+    @parameterized.expand([(AccuracyS2,), (IntersectionOverUnionS2,)])
+    def test_an_unrecognized_mode_is_refused(self, metric):
+        """A mistyped mode used to fall between the micro and macro branches and return the unreduced per-class scores."""
+        with self.assertRaisesRegex(ValueError, "micro"):
+            metric(as_grid("equiangular", nlat=8, nlon=16), mode="Micro")
