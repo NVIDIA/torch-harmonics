@@ -349,6 +349,19 @@ Run the float64/CPU reference error check (slower, opt-in):
 python benchmarks/run.py --check-outputs --name disco_s2_opt_1deg
 ```
 
+For changes to the distributed layers or their communication, run the distributed benchmarks
+on every rank, once per process-grid decomposition you care about, and merge the launches into
+one CSV with `--update`. Each entry runs in every communication mode it has, and the times are
+the slowest rank's:
+
+```bash
+torchrun --nproc_per_node=4 benchmarks/run_distributed.py --polar 4 --save-csv dist.csv
+torchrun --nproc_per_node=4 benchmarks/run_distributed.py --polar 2 --azimuth 2 --save-csv dist.csv --update
+```
+
+New distributed entries go in their own module (see `benchmarks/dist_sht.py`), registered with
+`dist_bench.register` and imported by `run_distributed.py`.
+
 ## Code style and pre-commit
 
 We use [pre-commit](https://pre-commit.com/) on pull requests (`.github/workflows/style.yml`).
