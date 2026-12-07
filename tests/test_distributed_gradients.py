@@ -177,7 +177,7 @@ class TestReduceParameterGradients(ShardedFieldMixin, unittest.TestCase):
         failed = []
         for name, p in model.named_parameters():
             mod_name, _, attr = name.rpartition(".")
-            rule = thd.gradients.gradient_reduction(model.get_submodule(mod_name), attr)
+            rule = thd.gradient_reduction(model.get_submodule(mod_name), attr)
             if rule is None:
                 ok = torch.equal(p, before[name])
             else:
@@ -211,8 +211,24 @@ class TestReduceParameterGradients(ShardedFieldMixin, unittest.TestCase):
 
     def test_the_rules_survive_copies(self):
         """The spectral convolution's reduction rules live on the module, so a deep copy and a move keep them."""
-        layer = thd.DistributedSpectralConvS2(th.as_grid("equiangular", nlat=17, nlon=32), th.as_grid("equiangular", nlat=17, nlon=32), 2, 2)
+        layer = thd.DistributedSpectralConvS2(th.as_grid("equiangular", nlat=17, nlon=32), th.as_grid("equiangular", nlat=17, nlon=32), 2, 2, bias=True)
         for copied in (copy.deepcopy(layer), layer.to(self.device)):
-            self.assertEqual(thd.gradients.gradient_reduction(copied, "weight"), "azimuth")
-            self.assertIsNone(thd.gradients.gradient_reduction(copied, "spectral_bias"))
-        self.assertEqual(thd.gradients.gradient_reduction(nn.Linear(2, 2), "weight"), "spatial")
+            self.assertEqual(thd.gradient_reduction(copied, "weight"), "azimuth")
+            self.assertIsNone(thd.gradient_reduction(copied, "spectral_bias"))
+        self.assertEqual(thd.gradient_reduction(nn.Linear(2, 2), "weight"), "spatial")
+
+    def test_gradient_reduction_refuses_what_it_cannot_answer(self):
+        """A parameter the module does not hold itself, or a rule naming no process group, is refused rather than defaulted."""
+        model = nn.Sequential(nn.Linear(2, 2))
+        with self.assertRaisesRegex(ValueError, "no parameter"):
+            thd.gradient_reduction(model, "0.weight")
+        with self.assertRaisesRegex(ValueError, "no parameter"):
+            thd.gradient_reduction(model[0], "wieght")
+        layer = nn.Linear(2, 2)
+        layer._gradient_reduction = {"weight": "azimut"}
+        with self.assertRaisesRegex(ValueError, "azimut"):
+            thd.gradient_reduction(layer, "weight")
+        with self.assertRaisesRegex(ValueError, "azimut"):
+            thd.reduce_parameter_gradients(layer)
+        with self.assertRaisesRegex(ValueError, "azimut"):
+            thd.broadcast_parameters(layer)

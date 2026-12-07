@@ -47,15 +47,57 @@ _GROUPS = {"spatial": spatial_group, "polar": polar_group, "azimuth": azimuth_gr
 
 
 def gradient_reduction(module: nn.Module, name: str) -> Optional[str]:
-    """
+    r"""
     The process group the gradient of parameter ``name`` of ``module`` has to be summed over.
 
-    ``"spatial"`` for a parameter every spatial rank holds alike, the default; ``"polar"`` or
-    ``"azimuth"`` for one split along the other axis; ``None`` for one each rank holds alone.
-    A distributed layer whose parameters are not all replicated says so in a dictionary
-    ``_gradient_reduction`` from parameter name to group name.
+    This is the rule :func:`reduce_parameter_gradients` and :func:`broadcast_parameters` follow,
+    for frameworks that reduce the gradients themselves, for example in a communication hook of
+    :class:`~torch.nn.parallel.DistributedDataParallel`:
+
+    - ``"spatial"``: every spatial rank holds the parameter alike, so its gradient is summed
+      over :func:`spatial_group`. This is the default, for every parameter of a layer that
+      states no rule, which includes every layer that is not a distributed one.
+    - ``"polar"`` or ``"azimuth"``: the parameter is split across the ranks of the other
+      axis, so its gradient is summed over :func:`polar_group` or :func:`azimuth_group` only.
+    - ``None``: each rank holds its own piece, and the gradient is not summed.
+
+    The rule does not depend on the process grid: on a single rank along an axis, summing over
+    it does nothing. A distributed layer whose parameters are not all held alike states their
+    rules in a dictionary ``_gradient_reduction`` from parameter name to group name.
+
+    Parameters
+    ----------
+    module : torch.nn.Module
+        The module that holds the parameter itself, not one of its parents.
+    name : str
+        The name of the parameter in ``module``, without a prefix, as
+        ``module.named_parameters(recurse=False)`` gives it.
+
+    Returns
+    -------
+    str or None
+        ``"spatial"``, ``"polar"``, ``"azimuth"`` or ``None``.
+
+    Raises
+    ------
+    ValueError
+        If ``module`` has no parameter ``name`` of its own, or if the layer states a rule that
+        is none of the above.
+
+    Examples
+    --------
+    The rule of every parameter of a model::
+
+        for mod_name, mod in model.named_modules():
+            for name, param in mod.named_parameters(recurse=False):
+                group = thd.gradient_reduction(mod, name)
     """
-    return getattr(module, "_gradient_reduction", {}).get(name, "spatial")
+    if name not in dict(module.named_parameters(recurse=False)):
+        raise ValueError(f"{type(module).__name__} has no parameter {name!r} of its own; pass the module that holds it, and the name without a prefix")
+    group = getattr(module, "_gradient_reduction", {}).get(name, "spatial")
+    if group is not None and group not in _GROUPS:
+        raise ValueError(f"{type(module).__name__}.{name} asks for its gradient to be summed over {group!r}, which is none of {', '.join(_GROUPS)} or None")
+    return group
 
 
 @torch.compiler.disable()
@@ -116,8 +158,6 @@ def reduce_parameter_gradients(module: nn.Module) -> None:
             group = gradient_reduction(mod, name)
             if group is None:
                 continue
-            if group not in _GROUPS:
-                raise ValueError(f"{type(mod).__name__}.{name} asks for its gradient to be summed over {group!r}, which is none of {', '.join(_GROUPS)}")
             groups.setdefault(group, []).append(param)
 
     for group_name, params in groups.items():
@@ -182,8 +222,6 @@ def broadcast_parameters(module: nn.Module) -> None:
             group_name = gradient_reduction(mod, name)
             if group_name is None:
                 continue
-            if group_name not in _GROUPS:
-                raise ValueError(f"{type(mod).__name__}.{name} names the process group {group_name!r}, which is none of {', '.join(_GROUPS)}")
             group = _GROUPS[group_name]()
             if group is None or dist.get_world_size(group) == 1:
                 continue

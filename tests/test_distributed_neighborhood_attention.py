@@ -127,20 +127,6 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         if self.device.type == "cuda":
             torch.cuda.synchronize()
 
-    def _allreduce_param_grad(self, tensor):
-        """
-        Sum a per-rank parameter gradient over the spatial group, the whole polar x azimuth block.
-
-        The distributed layers leave parameter gradients partial: each rank's holds the
-        contribution of its own spatial chunk, and reducing them is the caller's job, as
-        for the distributed convolution (see test_distributed_convolution). Returns a
-        clone, since all_reduce is in place.
-        """
-        out = tensor.clone()
-        if thd.is_distributed_spatial():
-            dist.all_reduce(out, group=thd.spatial_group())
-        return out
-
     @parameterized.expand(
         [
             # grid_in, in_shape, grid_out, out_shape, batch_size, in_channels, num_heads, k_channels, out_channels, use_qknorm, dtype[, trainable_scale, optimized_kernel, theta_cutoff]
@@ -975,6 +961,11 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         local = {n: self.split_field(full[n], shards[n]).to(param_dtype).requires_grad_(True) for n in "qkv"}
         got = penalty_grads(attn_dist, local["q"], local["k"], local["v"], autocast_dtype=autocast_dtype)
         self._sync()
+        # the second-order parameter gradients are completed across the ranks like first-order ones
+        for p, g in zip(attn_dist.parameters(), got[3:]):
+            p.grad = g.detach()
+        thd.reduce_parameter_gradients(attn_dist)
+        got = list(got[:3]) + [p.grad for p in attn_dist.parameters()]
 
         verbose = verbose and self.world_rank == 0
         # the file's budgets: _ulps for the inputs, param_grad_ulps for the parameters, of the
@@ -996,7 +987,7 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         for (name, _), g, e in zip(attn_dist.named_parameters(), got[3:], expected[3:]):
             ok = compare_tensors(
                 f"{name} second-order grad",
-                self._allreduce_param_grad(g).to(torch.float64),
+                g.to(torch.float64),
                 e.to(torch.float64),
                 atol=0.0,
                 rtol=0.0,

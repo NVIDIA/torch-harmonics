@@ -33,7 +33,6 @@
 import unittest
 
 import torch
-import torch.distributed as dist
 from parameterized import param, parameterized
 from testutils import (
     ShardedFieldMixin,
@@ -130,13 +129,6 @@ class TestDistributedAttentionS2(ShardedFieldMixin, unittest.TestCase):
                 compare_tensors(name, result, reference, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, report=True)
                 failing.append(name)
         self.assertFalse(failing, f"the distributed layer does not match the serial one in: {', '.join(failing)}")
-
-    def _allreduce_param_grad(self, tensor):
-        """The global parameter gradient: every rank's holds its own points' share, summed over the spatial group."""
-        out = tensor.contiguous().clone()
-        if thd.is_distributed_spatial():
-            dist.all_reduce(out, group=thd.spatial_group())
-        return out
 
     @parameterized.expand(
         _with_every_exchange(

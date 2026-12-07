@@ -162,30 +162,6 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
         if torch.cuda.is_available():
             torch.cuda.synchronize()
 
-    def _allreduce_param_grad(self, tensor):
-        """Sum a per-rank parameter gradient over the spatial group, the
-        whole polar x azimuth block, to recover the global gradient.
-
-        Each rank's parameter gradient holds the local-spatial contribution
-        to the global gradient (see e.g. the einsum in the bwd grad_w
-        path: it reduces over local b/H_out/W_out only). To compare against
-        a serial reference we have to sum across both split dimensions, in
-        one all-reduce over thd.spatial_group(), which holds exactly the
-        block whatever the (h, w) layout and does not assume the world group
-        equals h × w.
-
-        Returns a contiguous clone: allreduce is in-place, so the caller's
-        ``conv_dist.weight.grad`` and friends must not be mutated, and NCCL
-        rejects non-contiguous tensors. A gradient from ``torch.autograd.grad``
-        keeps the layout of the backward that produced it (the transpose
-        convolution's weight gradient is a permuted view); only ``.grad`` is
-        laid out like the parameter.
-        """
-        out = tensor.contiguous().clone()
-        if thd.is_distributed_spatial():
-            dist.all_reduce(out, group=thd.spatial_group())
-        return out
-
     @parameterized.expand(
         [
             # ---- fused=False : standard a2a (K-expanded saved for backward) ----
@@ -1125,5 +1101,8 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
         ok = compare_tensors("penalty input grad", self.gather_field(hx_local, conv_dist.shard_in), hx_full, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=dtype, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "penalty input grad")
         pg_ulps = param_grad_ulps(B * max(grid_in.npoints, grid_out.npoints), dtype)
-        ok = compare_tensors("penalty weight grad", self._allreduce_param_grad(hw_local), hw_full, atol=0.0, rtol=0.0, ulps=pg_ulps, eps_dtype=dtype, verbose=verbose)
+        # the second-order weight gradient is completed across the ranks like a first-order one
+        conv_dist.weight.grad = hw_local.detach()
+        thd.reduce_parameter_gradients(conv_dist)
+        ok = compare_tensors("penalty weight grad", conv_dist.weight.grad, hw_full, atol=0.0, rtol=0.0, ulps=pg_ulps, eps_dtype=dtype, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "penalty weight grad")

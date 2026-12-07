@@ -49,7 +49,9 @@ walkthrough.
 Parameters that several spatial ranks share have to start alike on them, which
 `broadcast_parameters` ensures once after the model is built. Each rank's backward
 pass leaves only its own points' contribution in a parameter's gradient, which
-`reduce_parameter_gradients` completes before every optimizer step.
+`reduce_parameter_gradients` completes before every optimizer step. Frameworks that
+reduce the gradients themselves, in a communication hook for example, can read the rule
+of each parameter from `gradient_reduction`.
 
 ```{eval-rst}
 .. currentmodule:: torch_harmonics.distributed
@@ -59,6 +61,7 @@ pass leaves only its own points' contribution in a parameter's gradient, which
    :nosignatures:
 
    broadcast_parameters
+   gradient_reduction
    reduce_parameter_gradients
 ```
 
