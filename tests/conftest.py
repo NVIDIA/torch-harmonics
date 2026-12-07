@@ -35,9 +35,10 @@ Surfaces the GRID_POLAR x GRID_AZIMUTH decomposition used by the distributed tes
 when the suite is launched in distributed mode (GRID_POLAR or GRID_AZIMUTH > 1; the
 earlier names GRID_H and GRID_W are read where the new ones are not set):
   * `pytest_report_header`: one line at the top of the pytest session output.
-  * `pytest_collection_modifyitems`: appends `[polar=P,azimuth=A]` to each distributed
-    test's node-id so the grid is visible alongside every test name in `-v` output (e.g.
-    `test_distributed_neighborhood_attention_00[polar=2,azimuth=4]`).
+  * `pytest_report_teststatus`: appends `[polar=P,azimuth=A]` to the status of each
+    distributed test, so the grid is visible alongside every test name in `-v` output
+    (e.g. `test_distributed_sht_00 PASSED [polar=2,azimuth=4]`). Through the public report
+    hook rather than the node id, which pytest 9 no longer prints from `item._nodeid`.
 
 It also keeps rank 0 the single source of console output:
   * `pytest_configure`: on any non-zero rank (see testutils.world_rank), unregisters pytest's terminal
@@ -64,6 +65,8 @@ Finally, it isolates each test's torch.compile state:
     every test, so compiled artifacts never leak between test cases.
 """
 
+
+import os
 
 import pytest
 import torch
@@ -125,11 +128,21 @@ def reset_dynamo():
     yield
 
 
-def pytest_collection_modifyitems(config, items):
+@pytest.hookimpl(hookwrapper=True)
+def pytest_report_teststatus(report, config):
+    outcome = yield
     polar, azimuth = process_grid()
     if polar == 1 and azimuth == 1:
         return
-    suffix = f"[polar={polar},azimuth={azimuth}]"
-    for item in items:
-        if item.fspath.basename.startswith("test_distributed_"):
-            item._nodeid = item.nodeid + suffix
+    if not os.path.basename(report.fspath).startswith("test_distributed_"):
+        return
+    category, letter, word = outcome.get_result()
+    # an empty word is a passing setup or teardown, which prints nothing
+    if not word:
+        return
+    suffix = f" [polar={polar},azimuth={azimuth}]"
+    if isinstance(word, tuple):
+        word = (word[0] + suffix, word[1])
+    else:
+        word = word + suffix
+    outcome.force_result((category, letter, word))
