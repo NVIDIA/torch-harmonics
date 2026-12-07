@@ -421,6 +421,24 @@ python benchmarks/run.py --save-csv before.csv
 python benchmarks/run.py --reference-csv before.csv
 ```
 
+The distributed layers have their own runner, launched on every rank. One launch measures
+one polar x azimuth decomposition, each entry in every communication mode it has (for the
+SHTs and the spectral convolution, `polar_exchange="reduce-scatter"` and `"transpose"`), and
+reports the slowest rank's time and the memory per rank; `--update` merges the rows of
+further decompositions into the same CSV:
+
+```bash
+torchrun --nproc_per_node=8 benchmarks/run_distributed.py --grid_size_polar 8 --save-csv dist.csv
+torchrun --nproc_per_node=8 benchmarks/run_distributed.py --grid_size_polar 4 --grid_size_azimuth 2 --save-csv dist.csv --update
+```
+
+Under Slurm, `srun` launches the ranks directly, on one node or several; the first node of
+the job is the rendezvous unless `MASTER_ADDR` is set:
+
+```bash
+srun -N 2 --ntasks-per-node=4 --gpus-per-node=4 python benchmarks/run_distributed.py --grid_size_polar 8 --save-csv dist.csv
+```
+
 See [CONTRIBUTING.md](CONTRIBUTING.md#running-benchmarks) for the full workflow expected
 in performance-related PRs.
 

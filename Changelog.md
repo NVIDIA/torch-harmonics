@@ -98,6 +98,7 @@
 * TF32 is switched off once per session in `tests/conftest.py`; the test files have no `unittest.main()` and are run with pytest.
 * The README and the guides describe HEALPix support and its latitude-only decomposition, the SHT's reduce-scatter scheme, and the K/V exchanges of the distributed attention layers.
 * New API page *Examples*: the example models, PDE solvers and their datasets in `torch_harmonics.examples`, marked as reference implementations outside the stable API.
+* New distributed benchmarks, `benchmarks/run_distributed.py`: the distributed SHT, inverse SHT and spectral convolution in both `polar_exchange` modes, on the polar x azimuth decomposition of the launch, with the slowest rank's time and the buffer and peak memory per rank, written to a CSV of their own.
 
 ### v0.9.3
 
