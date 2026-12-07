@@ -333,6 +333,8 @@ HEALPix included, and a field on it has shape `(..., nr, *angular.shape)`, the r
 directly in front of the angular axes:
 
 ```python
+import torch
+
 shells = th.as_radial_grid("legendre-gauss", nr=8, r_inner=1.0, r_outer=2.0)
 grid = th.SphericalProductGrid(th.as_grid("legendre-gauss", nlat=32, nlon=64), shells)
 
@@ -347,9 +349,9 @@ are available, `radial_grid_types()` lists them:
 
 - `"legendre-gauss"` (`LegendreGaussRadialGrid`): Gauss nodes on a bounded domain, exact
   for polynomials in `r` of degree `2 nr - 1`. Neither bound is a node.
-- `"geometric"` (`GeometricRadialGrid`): nodes in geometric progression between `r_min` and
-  `r_max`, crowding towards the inner boundary, for unbounded domains: a few dozen nodes
-  cover several decades. It integrates only over `[r_min, r_max]`, so these should span
+- `"geometric"` (`GeometricRadialGrid`): nodes between `r_min` and `r_max` whose distances
+  from the inner boundary, `r - r_inner`, are in geometric progression, so they crowd
+  towards it; for unbounded domains: a few dozen nodes cover several decades. It integrates only over `[r_min, r_max]`, so these should span
   the radii the field lives on.
 
 The radial rules have a registry of their own: `as_radial_grid("legendre-gauss", ...)` is
