@@ -33,7 +33,6 @@
 import unittest
 
 import torch
-import torch.distributed as dist
 from parameterized import param, parameterized
 from testutils import (
     ShardedFieldMixin,
@@ -131,13 +130,6 @@ class TestDistributedAttentionS2(ShardedFieldMixin, unittest.TestCase):
                 failing.append(name)
         self.assertFalse(failing, f"the distributed layer does not match the serial one in: {', '.join(failing)}")
 
-    def _allreduce_param_grad(self, tensor):
-        """The global parameter gradient: every rank's holds its own points' share, summed over the spatial group."""
-        out = tensor.contiguous().clone()
-        if thd.is_distributed_spatial():
-            dist.all_reduce(out, group=thd.spatial_group())
-        return out
-
     @parameterized.expand(
         _with_every_exchange(
             [
@@ -209,8 +201,9 @@ class TestDistributedAttentionS2(ShardedFieldMixin, unittest.TestCase):
         for name, x_local, x, shard in zip("qkv", local, inputs, shards):
             checks.append((f"input grad {name}", self.gather_field(x_local.grad, shard), x.grad, ulps))
         n_reduce = batch * max(gin.npoints, gout.npoints)
+        thd.reduce_parameter_gradients(layer)
         for (name, p_serial), (_, p) in zip(serial.named_parameters(), layer.named_parameters()):
-            checks.append((f"parameter grad {name}", self._allreduce_param_grad(p.grad), p_serial.grad, param_grad_ulps(n_reduce, dtype)))
+            checks.append((f"parameter grad {name}", p.grad, p_serial.grad, param_grad_ulps(n_reduce, dtype)))
         self._assert_all_match(checks, dtype, verbose=verbose and self.world_rank == 0)
 
     @parameterized.expand(
@@ -280,9 +273,10 @@ class TestDistributedAttentionS2(ShardedFieldMixin, unittest.TestCase):
             ("input grad", self.gather_field(x_local.grad, layer.shard_in), x.grad, ulps),
         ]
         n_reduce = 2 * g.npoints
+        thd.reduce_parameter_gradients(layer)
         for (name, p_serial), (_, p) in zip(serial.named_parameters(), layer.named_parameters()):
             self.assertEqual(p.grad.dtype, torch.float64)
-            checks.append((f"parameter grad {name}", self._allreduce_param_grad(p.grad), p_serial.grad, param_grad_ulps(n_reduce, torch.float64)))
+            checks.append((f"parameter grad {name}", p.grad, p_serial.grad, param_grad_ulps(n_reduce, torch.float64)))
         self._assert_all_match(checks, torch.float64)
 
     def test_kv_exchange_is_validated(self):

@@ -34,7 +34,6 @@ import unittest
 from unittest import mock
 
 import torch
-import torch.distributed as dist
 from parameterized import parameterized
 from testutils import (
     ShardedFieldMixin,
@@ -184,14 +183,12 @@ class TestDistributedSpectralConvolution(ShardedFieldMixin, unittest.TestCase):
             actual = parallel(local_field)
         actual.backward(self.split_field(gradient, parallel.isht.shard))
 
+        thd.reduce_parameter_gradients(parallel)
         weight_grad = parallel.weight.grad
         if operator_type == "diagonal":
             expected_weight_grad = split_tensor_hw(serial.weight.grad, **sharding)
         else:
             expected_weight_grad = split_tensor_dim(serial.weight.grad, dim=-1, dimsize=self.grid_size_h, dimrank=self.hrank)
-            if self.grid_size_w > 1:
-                weight_grad = weight_grad.clone()
-                dist.all_reduce(torch.view_as_real(weight_grad) if weight_grad.is_complex() else weight_grad, group=self.w_group)
         verbose = verbose and self.world_rank == 0
         amp_budget = amp_ulps(dtype)
         for name, value, reference in (

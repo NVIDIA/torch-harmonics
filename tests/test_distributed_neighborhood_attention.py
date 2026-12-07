@@ -127,20 +127,6 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         if self.device.type == "cuda":
             torch.cuda.synchronize()
 
-    def _allreduce_param_grad(self, tensor):
-        """
-        Sum a per-rank parameter gradient over the spatial group, the whole polar x azimuth block.
-
-        The distributed layers leave parameter gradients partial: each rank's holds the
-        contribution of its own spatial chunk, and reducing them is the caller's job, as
-        for the distributed convolution (see test_distributed_convolution). Returns a
-        clone, since all_reduce is in place.
-        """
-        out = tensor.clone()
-        if thd.is_distributed_spatial():
-            dist.all_reduce(out, group=thd.spatial_group())
-        return out
-
     @parameterized.expand(
         [
             # grid_in, in_shape, grid_out, out_shape, batch_size, in_channels, num_heads, k_channels, out_channels, use_qknorm, dtype[, trainable_scale, optimized_kernel, theta_cutoff]
@@ -454,7 +440,7 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
 
         # ---- compare parameter gradients ----
         # summed over the spatial ranks first, which is the caller's job (see
-        # _allreduce_param_grad). A parameter gradient sums over every point, so the two
+        # reduce_parameter_gradients). A parameter gradient sums over every point, so the two
         # sides add the same terms in different orders: atol scales with the gradient's
         # range, see param_grad_ulps.
         pg_ulps = param_grad_ulps(B * max(math.prod(gin.shape), math.prod(gout.shape)), dtype)
@@ -462,9 +448,9 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         named_dist = dict(attn_dist.named_parameters())
         self.assertEqual(sorted(named_serial), sorted(named_dist), "the two layers have different parameters")
         self.assertEqual("scale" in named_dist, trainable_scale)
+        thd.reduce_parameter_gradients(attn_dist)
         for name, p_serial in named_serial.items():
-            pgrad = self._allreduce_param_grad(named_dist[name].grad)
-            ok = compare_tensors(f"parameter gradient {name}", pgrad, p_serial.grad, atol=0.0, rtol=0.0, verbose=verbose, ulps=pg_ulps, eps_dtype=dtype)
+            ok = compare_tensors(f"parameter gradient {name}", named_dist[name].grad, p_serial.grad, atol=0.0, rtol=0.0, verbose=verbose, ulps=pg_ulps, eps_dtype=dtype)
             self.assertTrue(reduce_success(ok, self.device), f"parameter gradient {name}")
 
     @parameterized.expand(
@@ -831,7 +817,8 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
             with maybe_autocast(self.device.type, dtype):
                 out = layer(*inputs)
             out.backward(ograd)
-            grads = {n: self._allreduce_param_grad(p.grad) for n, p in layer.named_parameters()}
+            thd.reduce_parameter_gradients(layer)
+            grads = {n: p.grad for n, p in layer.named_parameters()}
             return out, [t.grad for t in inputs], grads
 
         out_ring, igrads_ring, pgrads_ring = run(ring)
@@ -974,6 +961,11 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         local = {n: self.split_field(full[n], shards[n]).to(param_dtype).requires_grad_(True) for n in "qkv"}
         got = penalty_grads(attn_dist, local["q"], local["k"], local["v"], autocast_dtype=autocast_dtype)
         self._sync()
+        # the second-order parameter gradients are completed across the ranks like first-order ones
+        for p, g in zip(attn_dist.parameters(), got[3:]):
+            p.grad = g.detach()
+        thd.reduce_parameter_gradients(attn_dist)
+        got = list(got[:3]) + [p.grad for p in attn_dist.parameters()]
 
         verbose = verbose and self.world_rank == 0
         # the file's budgets: _ulps for the inputs, param_grad_ulps for the parameters, of the
@@ -995,7 +987,7 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         for (name, _), g, e in zip(attn_dist.named_parameters(), got[3:], expected[3:]):
             ok = compare_tensors(
                 f"{name} second-order grad",
-                self._allreduce_param_grad(g).to(torch.float64),
+                g.to(torch.float64),
                 e.to(torch.float64),
                 atol=0.0,
                 rtol=0.0,
