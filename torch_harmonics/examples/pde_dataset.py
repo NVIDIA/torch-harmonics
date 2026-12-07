@@ -39,35 +39,43 @@ from .shallow_water_equations import ShallowWaterSolver
 
 
 class ShallowWaterDataset(torch.utils.data.Dataset):
-    """Custom Dataset class for shallow water training data
+    """
+    Dataset of shallow water input-target pairs, generated on the fly with :class:`ShallowWaterSolver`.
+
+    Each item generates an initial condition, a new random draw or the deterministic Galewsky
+    jet, and integrates it over ``dt`` with ``nsteps`` solver steps of ``dt / nsteps``. The solver uses ``lmax = mmax = ceil(nlat / 3)`` and
+    otherwise its default (Earth) parameters. Samples are float32.
 
     Parameters
     ----------
     dt : float
-        Time step
+        Time in seconds between input and target.
     nsteps : int
-        Number of solver steps
+        Number of solver steps between input and target.
     grid : RegularGridS2
         Grid the samples are generated on, e.g. ``as_grid("equiangular", nlat=384, nlon=768)``.
     initial_condition : str, optional
-        Initial condition type, by default "random"
+        Initial condition, ``"random"`` (:meth:`ShallowWaterSolver.random_initial_condition`
+        with ``mach=0.2``) or ``"galewsky"`` (:meth:`ShallowWaterSolver.galewsky_initial_condition`),
+        by default "random".
     num_examples : int, optional
-        Number of examples, by default 32
+        Length of the dataset for random initial conditions, by default 32. A Galewsky
+        dataset has length 1.
     device : torch.device, optional
-        Device to use, by default torch.device("cpu")
+        Device the solver runs on and the samples are generated on, by default torch.device("cpu").
     normalize : bool, optional
-        Whether to normalize the input and target, by default True
+        Whether to normalize input and target per channel by the mean and variance over the
+        grid of one input drawn at construction, by default True.
     stream : torch.cuda.Stream, optional
-        CUDA stream to use, by default None
+        Stored as the attribute ``stream`` but not used, by default None.
     compile : bool, optional
-        Whether to compile the solver time step with torch.compile, by default False
+        Whether to compile the solver time step with ``torch.compile``, by default False.
 
-    Returns
-    -------
-    inp : torch.Tensor
-        Input tensor
-    tar : torch.Tensor
-        Target tensor
+    Notes
+    -----
+    Indexing returns a pair ``(inp, tar)`` of float32 tensors of shape ``(3, nlat, nlon)``:
+    the geopotential, vorticity and divergence on the grid at the initial time and after
+    ``dt``. The index is ignored; every access generates the sample anew.
     """
 
     @_rejects_legacy_signature(
@@ -119,9 +127,27 @@ class ShallowWaterDataset(torch.utils.data.Dataset):
         return length
 
     def set_initial_condition(self, ictype="random"):
+        """
+        Set the initial condition the samples are drawn from.
+
+        Does not update the normalization statistics computed at construction.
+
+        Parameters
+        ----------
+        ictype : str, optional
+            ``"random"`` or ``"galewsky"``, by default "random". The value is not validated here.
+        """
         self.ictype = ictype
 
     def set_num_examples(self, num_examples=32):
+        """
+        Set the length of the dataset for random initial conditions.
+
+        Parameters
+        ----------
+        num_examples : int, optional
+            Number of examples, by default 32.
+        """
         self.num_examples = num_examples
 
     def _get_sample(self):

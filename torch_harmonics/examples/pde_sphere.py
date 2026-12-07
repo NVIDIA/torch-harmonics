@@ -43,14 +43,20 @@ from torch_harmonics.utils import recast_buffers_for
 
 class SphereSolver(nn.Module):
     """
-    Solver class on the sphere. Can solve the following PDEs:
-    - Allen-Cahn equation
-    - Complex Ginzburg-Landau equation
+    Spectral solver for reaction-diffusion equations on the sphere.
+
+    :meth:`dudtspec` gives the right-hand side of one of the following PDEs, in spectral space:
+
+    - Allen-Cahn equation, ``du/dt = coeff * lap(u) + u - u**3``, for a real field ``u``
+    - Complex Ginzburg-Landau equation, ``du/dt = u + (1 + 2i) * (coeff * lap(u) - |u|**2 u)``,
+      for a complex field ``u``
 
     The complex Ginzburg-Landau state stores separate one-sided SHT spectra for
     the real and imaginary components in a length-two axis before the spectral
     axes. Use :meth:`grid2spec` on a complex field or :meth:`randspec` with
-    `complex_field=True` to initialize it.
+    ``complex_field=True`` to initialize it.
+
+    The solver provides no time stepping; ``dt`` is stored as the attribute ``dt`` for the caller.
 
     Parameters
     ----------
@@ -59,15 +65,17 @@ class SphereSolver(nn.Module):
         Its quadrature must support an SHT, so ``"equiangular"``, ``"fejer1"``,
         ``"legendre-gauss"`` or ``"lobatto"``.
     dt : float
-        Time step size
+        Time step size, stored for the caller.
     lmax : int, optional
-        Maximum l mode for spherical harmonics, by default None
+        Number of spherical harmonic degrees, by default None, which uses the default of
+        :class:`~torch_harmonics.RealSHT` for the grid.
     mmax : int, optional
-        Maximum m mode for spherical harmonics, by default None
+        Number of spherical harmonic orders, by default None, which uses the default of
+        :class:`~torch_harmonics.RealSHT` for the grid.
     radius : float, optional
-        Radius of the sphere, by default 1.0
+        Radius of the sphere, which scales the Laplacian, by default 1.0.
     coeff : float, optional
-        Coefficient for the PDE, by default 0.001
+        Diffusion coefficient multiplying the Laplacian, by default 0.001.
     """
 
     @_rejects_legacy_signature(
@@ -124,13 +132,49 @@ class SphereSolver(nn.Module):
         return buf.to(torch.promote_types(like.real.dtype, torch.float32))
 
     def grid2spec(self, u):
-        """Transform real data or both components of a complex field."""
+        """
+        Convert spatial data to spectral coefficients.
+
+        A complex field is split into its real and imaginary parts, which are transformed separately.
+
+        Parameters
+        ----------
+        u : torch.Tensor
+            Field on the grid, shape ``(..., nlat, nlon)``, real or complex.
+
+        Returns
+        -------
+        torch.Tensor
+            Complex spectral coefficients, shape ``(..., lmax, mmax)`` for a real field and
+            ``(..., 2, lmax, mmax)`` (real part, imaginary part) for a complex one.
+        """
         if u.is_complex():
             u = torch.stack((u.real, u.imag), dim=-3)
         return self.sht(u)
 
     def spec2grid(self, uspec, *, complex_field=False):
-        """Convert spectral coefficients to spatial data, combining both components for a complex field."""
+        """
+        Convert spectral coefficients to spatial data.
+
+        Parameters
+        ----------
+        uspec : torch.Tensor
+            Complex spectral coefficients, shape ``(..., lmax, mmax)``, or ``(..., 2, lmax, mmax)``
+            if ``complex_field``.
+        complex_field : bool, optional
+            Whether ``uspec`` holds the spectra of the real and imaginary parts of a complex
+            field along dim -3, which are combined into one complex field, by default False.
+
+        Returns
+        -------
+        torch.Tensor
+            Field on the grid, shape ``(..., nlat, nlon)``; complex if ``complex_field``, real otherwise.
+
+        Raises
+        ------
+        ValueError
+            If ``complex_field`` and dim -3 of ``uspec`` is not of size 2.
+        """
         if complex_field:
             if uspec.ndim < 3 or uspec.shape[-3] != 2:
                 raise ValueError("A complex field requires separate real and imaginary spectra along the axis before the spectral axes.")
@@ -139,7 +183,27 @@ class SphereSolver(nn.Module):
         return self.isht(uspec)
 
     def dudtspec(self, uspec, pde="allen-cahn"):
-        """Compute the time derivative of spectral coefficients for different PDEs."""
+        """
+        Compute the time derivative of the spectral coefficients for one of the supported PDEs.
+
+        Parameters
+        ----------
+        uspec : torch.Tensor
+            Complex spectral coefficients of the state, shape ``(..., lmax, mmax)`` for
+            ``"allen-cahn"``, ``(..., 2, lmax, mmax)`` (real part, imaginary part) for ``"ginzburg-landau"``.
+        pde : str, optional
+            The PDE, ``"allen-cahn"`` or ``"ginzburg-landau"``, by default ``"allen-cahn"``.
+
+        Returns
+        -------
+        torch.Tensor
+            Time derivative of the spectral coefficients, same shape as ``uspec``.
+
+        Raises
+        ------
+        NotImplementedError
+            If ``pde`` is not supported.
+        """
 
         if pde == "allen-cahn":
             ugrid = self.spec2grid(uspec)
@@ -158,7 +222,23 @@ class SphereSolver(nn.Module):
         return dudtspec
 
     def randspec(self, *, complex_field=False):
-        """Generate random spectra for a real or complex field on the sphere."""
+        """
+        Generate random spectral coefficients for a real or complex field on the sphere.
+
+        Every coefficient is drawn from a standard complex normal distribution and divided
+        by ``4 pi``, including those with order above degree, which the inverse SHT ignores.
+
+        Parameters
+        ----------
+        complex_field : bool, optional
+            Whether to generate the spectra of the real and imaginary parts of a complex field, by default False.
+
+        Returns
+        -------
+        torch.Tensor
+            Spectral coefficients of shape ``(lmax, mmax)``, or ``(2, lmax, mmax)`` if
+            ``complex_field``; complex128 unless the solver's buffers are float32, then complex64.
+        """
         ctype = torch.complex128 if self.lap.dtype == torch.float64 else torch.complex64
         shape = (2, *self.lap.shape) if complex_field else self.lap.shape
         return torch.randn(shape, device=self.lap.device, dtype=ctype) / 4 / torch.pi
@@ -170,21 +250,21 @@ class SphereSolver(nn.Module):
         Parameters
         ----------
         data : torch.Tensor
-            Data to plot
+            Real data on the grid, shape ``(nlat, nlon)``.
         fig : matplotlib.figure.Figure
-            Figure to plot on
+            Figure to add the plot to as a new subplot.
         cmap : str, optional
-            Colormap name, by default 'twilight_shifted'
+            Colormap name, by default "twilight_shifted".
         vmax : float, optional
-            Maximum value for color scaling, by default None
+            Maximum value for color scaling, by default None.
         vmin : float, optional
-            Minimum value for color scaling, by default None
+            Minimum value for color scaling, by default None.
         projection : str, optional
-            Projection type ("mollweide", "3d"), by default "3d"
+            Map projection, "mollweide" or "3d" (orthographic), by default "3d".
         title : str, optional
-            Plot title, by default None
+            Plot title, by default None.
         antialiased : bool, optional
-            Whether to use antialiasing, by default False
+            Whether to antialias the mesh, by default False. Ignored by the "mollweide" projection.
 
         Returns
         -------
@@ -241,6 +321,24 @@ class SphereSolver(nn.Module):
         return im
 
     def plot_specdata(self, data, fig, *, complex_field=False, **kwargs):
-        """Plot the real component of a field given its spectral data."""
+        """
+        Plot the real part of a field given by its spectral coefficients; see :meth:`plot_griddata`.
+
+        Parameters
+        ----------
+        data : torch.Tensor
+            Complex spectral coefficients, shape ``(lmax, mmax)``, or ``(2, lmax, mmax)`` if ``complex_field``.
+        fig : matplotlib.figure.Figure
+            Figure to add the plot to as a new subplot.
+        complex_field : bool, optional
+            Whether ``data`` holds the spectra of the real and imaginary parts of a complex field, by default False.
+        **kwargs
+            Passed on to :meth:`plot_griddata`.
+
+        Returns
+        -------
+        matplotlib.collections.QuadMesh
+            The plotted mesh.
+        """
         ugrid = self.spec2grid(data, complex_field=complex_field)
         return self.plot_griddata(ugrid.real, fig, **kwargs)

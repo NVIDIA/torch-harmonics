@@ -53,10 +53,10 @@ def _compute_cutoff_radius(nlat, kernel_shape, basis_type):
 
 class DownsamplingBlock(nn.Module):
     """
-    Downsampling block for spherical U-Net architecture.
+    Downsampling block of the spherical U-Net: a residual stack of DISCO convolutions followed by downsampling.
 
-    This block performs convolution operations followed by downsampling on spherical data,
-    using discrete-continuous convolutions to maintain spectral properties.
+    The main path applies ``nrep`` times a DISCO convolution on ``grid_in``, optional dropout, batch norm and the
+    activation. It is added to the skip connection, and the sum is then downsampled from ``grid_in`` onto ``grid_out``.
 
     Parameters
     ----------
@@ -69,23 +69,25 @@ class DownsamplingBlock(nn.Module):
     out_channels : int
         Number of output channels
     nrep : int, optional
-        Number of convolution repetitions, by default 1
-    kernel_shape : tuple, optional
-        Kernel shape for convolution, by default (3, 3)
+        Number of convolution, batch norm and activation repetitions in the main path, by default 1
+    kernel_shape : tuple of int, optional
+        Kernel shape of the DISCO convolutions, by default (3, 3)
     basis_type : str, optional
-        Filter basis type, by default "harmonic"
-    activation : nn.Module, optional
-        Activation function, by default nn.ReLU
+        Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "zernike"), by default "harmonic"
+    activation : type of nn.Module, optional
+        Activation class, instantiated without arguments, by default nn.ReLU
     transform_skip : bool, optional
-        Whether to transform skip connection, by default False
+        Whether to apply a 1x1 convolution to the skip connection; one is always used when ``in_channels != out_channels``,
+        by default False
     drop_conv_rate : float, optional
-        Dropout rate for convolutions, by default 0.0
+        Rate of the ``nn.Dropout2d`` after each convolution in the main path, by default 0.0
     drop_path_rate : float, optional
-        Drop path rate, by default 0.0
+        Drop path rate of the main path, by default 0.0
     drop_dense_rate : float, optional
-        Dropout rate for dense layers, by default 0.0
+        Rate of the ``nn.Dropout2d`` after the 1x1 convolution on the skip connection, by default 0.0
     downsampling_mode : str, optional
-        Downsampling mode ("bilinear", "conv"), by default "bilinear"
+        "conv" downsamples with a DISCO convolution; any other value is passed as ``mode`` to
+        :class:`~torch_harmonics.ResampleS2` ("bilinear", "bilinear-spherical"), by default "bilinear"
     """
 
     def __init__(
@@ -185,6 +187,19 @@ class DownsamplingBlock(nn.Module):
                 nn.init.constant_(m.bias, 0)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Apply the block.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input tensor of shape ``(batch, in_channels, *grid_in.shape)``
+
+        Returns
+        -------
+        torch.Tensor
+            Output tensor of shape ``(batch, out_channels, *grid_out.shape)``
+        """
 
         # skip connection
         residual = x
@@ -205,10 +220,10 @@ class DownsamplingBlock(nn.Module):
 
 class UpsamplingBlock(nn.Module):
     """
-    Upsampling block for spherical U-Net architecture.
+    Upsampling block of the spherical U-Net: a residual stack of DISCO convolutions followed by upsampling.
 
-    This block performs upsampling followed by convolution operations on spherical data,
-    using discrete-continuous convolutions to maintain spectral properties.
+    The main path applies ``nrep`` times a DISCO convolution on ``grid_in``, optional dropout, batch norm and the
+    activation. It is added to the skip connection, and the sum is then upsampled from ``grid_in`` onto ``grid_out``.
 
     Parameters
     ----------
@@ -221,23 +236,26 @@ class UpsamplingBlock(nn.Module):
     out_channels : int
         Number of output channels
     nrep : int, optional
-        Number of convolution repetitions, by default 1
-    kernel_shape : tuple, optional
-        Kernel shape for convolution, by default (3, 3)
+        Number of convolution, batch norm and activation repetitions in the main path, by default 1
+    kernel_shape : tuple of int, optional
+        Kernel shape of the DISCO convolutions, by default (3, 3)
     basis_type : str, optional
-        Filter basis type, by default "harmonic"
-    activation : nn.Module, optional
-        Activation function, by default nn.ReLU
+        Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "zernike"), by default "harmonic"
+    activation : type of nn.Module, optional
+        Activation class, instantiated without arguments, by default nn.ReLU
     transform_skip : bool, optional
-        Whether to transform skip connection, by default False
+        Whether to apply a 1x1 convolution to the skip connection; one is always used when ``in_channels != out_channels``,
+        by default False
     drop_conv_rate : float, optional
-        Dropout rate for convolutions, by default 0.0
+        Rate of the ``nn.Dropout2d`` after each convolution in the main path, by default 0.0
     drop_path_rate : float, optional
-        Drop path rate, by default 0.0
+        Drop path rate of the main path, by default 0.0
     drop_dense_rate : float, optional
-        Dropout rate for dense layers, by default 0.0
+        Rate of the ``nn.Dropout2d`` after the 1x1 convolution on the skip connection, by default 0.0
     upsampling_mode : str, optional
-        Upsampling mode ("bilinear", "conv"), by default "bilinear"
+        "conv" upsamples with a transposed DISCO convolution, batch norm, activation and a DISCO convolution; any other
+        value is passed as ``mode`` to :class:`~torch_harmonics.ResampleS2` ("bilinear", "bilinear-spherical"). Ignored
+        when ``grid_in`` and ``grid_out`` have the same shape: then a single DISCO convolution is used. By default "bilinear"
     """
 
     def __init__(
@@ -364,6 +382,19 @@ class UpsamplingBlock(nn.Module):
                 nn.init.constant_(m.bias, 0)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Apply the block.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input tensor of shape ``(batch, in_channels, *grid_in.shape)``
+
+        Returns
+        -------
+        torch.Tensor
+            Output tensor of shape ``(batch, out_channels, *grid_out.shape)``
+        """
         # skip connection
         residual = x
         if hasattr(self, "transform_skip"):
@@ -380,7 +411,11 @@ class UpsamplingBlock(nn.Module):
 
 class SphericalUNet(nn.Module):
     """
-    Spherical U-Net model designed to approximate mappings from spherical signals to spherical segmentation masks
+    Spherical U-Net model designed to approximate mappings from spherical signals to spherical segmentation masks.
+
+    The encoder is a sequence of :class:`DownsamplingBlock` stages, one per entry of ``embed_dims``. The decoder mirrors it
+    with :class:`UpsamplingBlock` stages, each fed the concatenation of the matching encoder features and the output of the
+    previous decoder stage, and a 1x1 convolution head maps ``embed_dims[0]`` channels to ``out_chans``.
 
     Parameters
     ----------
@@ -395,28 +430,32 @@ class SphericalUNet(nn.Module):
         Number of input channels, by default 3
     out_chans : int, optional
         Number of classes, by default 3
-    embed_dims : List[int], optional
-        Dimension of the embeddings for each block, has to be the same length as depths
-    depths : List[int], optional
-        Number of repetitions of conv blocks and ffn mixers per layer. Has to be the same length as embed_dims
+    embed_dims : list of int, optional
+        Number of channels of each encoder stage, by default [64, 128, 256, 512]
+    depths : list of int, optional
+        Number of convolution repetitions in each encoder stage, same length as ``embed_dims``, by default [2, 2, 2, 2].
+        The decoder stages use a single repetition.
     activation_function : str, optional
-        Activation function to use, by default "relu"
-    kernel_shape : tuple, optional
-        Kernel shape for convolutions, by default (3, 3)
+        Activation function ("relu", "gelu", "identity"), by default "relu"
+    kernel_shape : tuple of int, optional
+        Kernel shape of the DISCO convolutions, by default (3, 3)
     filter_basis_type : str, optional
-        Filter basis type, by default "harmonic"
+        Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "zernike"), by default "harmonic"
     transform_skip : bool, optional
-        Whether to transform skip connection, by default False
+        Whether to always apply a 1x1 convolution to the skip connections of the blocks, by default False
     drop_conv_rate : float, optional
-        Dropout rate for convolutions, by default 0.1
+        Rate of the ``nn.Dropout2d`` after each convolution in the blocks, by default 0.1
     drop_path_rate : float, optional
-        Dropout path rate, by default 0.1
+        Maximum drop path rate; the encoder stages use rates increasing linearly from 0 to this value, the decoder stages
+        none, by default 0.1
     drop_dense_rate : float, optional
-        Dropout rate for dense layers, by default 0.5
+        Rate of the ``nn.Dropout2d`` after the 1x1 convolutions on the skip connections, by default 0.5
     downsampling_mode : str, optional
-        Downsampling mode ("bilinear", "conv"), by default "bilinear"
+        Downsampling of the encoder stages, "conv" for a DISCO convolution or a :class:`~torch_harmonics.ResampleS2` mode
+        ("bilinear", "bilinear-spherical"), by default "bilinear"
     upsampling_mode : str, optional
-        Upsampling mode ("bilinear", "conv"), by default "bilinear"
+        Upsampling of the decoder stages, "conv" for a transposed DISCO convolution or a :class:`~torch_harmonics.ResampleS2`
+        mode ("bilinear", "bilinear-spherical"), by default "bilinear"
 
     Examples
     --------
@@ -549,6 +588,19 @@ class SphericalUNet(nn.Module):
             nn.init.constant_(m.weight, 1.0)
 
     def forward(self, x):
+        """
+        Apply the model.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input tensor of shape ``(batch, in_chans, nlat, nlon)`` on ``grid``
+
+        Returns
+        -------
+        torch.Tensor
+            Output tensor of shape ``(batch, out_chans, nlat, nlon)`` on ``grid``
+        """
 
         # encoder:
         features = []

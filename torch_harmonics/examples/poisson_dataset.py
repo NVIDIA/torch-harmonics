@@ -38,28 +38,35 @@ from .poisson_equation import RadialPoissonSolver
 
 
 class RadialPoissonDataset(torch.utils.data.Dataset):
-    """Custom Dataset class for Poisson training data
+    """
+    Dataset of radial Poisson source-solution pairs, generated on the fly with :class:`RadialPoissonSolver`.
 
     Parameters
     ----------
     grid : SphericalProductGrid
         Grid the samples are generated on, of shape (nr, nlat, nlon), on the half-line or the
-        exterior domain; see RadialPoissonSolver
+        exterior domain; see :class:`RadialPoissonSolver`.
     source : str, optional
-        Source type, by default "bump". Either "bump" or "ball"
+        Source type, ``"bump"`` or ``"ball"``, by default "bump". ``"bump"`` draws
+        :meth:`RadialPoissonSolver.random_bump_source` with a random number of 1 to 8 bumps and
+        ``l_src=8``; ``"ball"`` draws :meth:`RadialPoissonSolver.ball_source` with value 1 and
+        its radius at a random radial node with index in ``[nr // 5, 4 * nr // 5)``.
     num_examples : int, optional
-        Number of examples, by default 32
+        Length of the dataset, by default 32.
     device : torch.device, optional
-        Device to use, by default torch.device("cpu")
+        Device the solver runs on and the samples are generated on, by default torch.device("cpu").
     normalize : bool, optional
-        Whether to normalize the input and target, by default True
+        Whether to divide input and target of each sample by :meth:`scale` of its input, by default True.
 
-    Returns
-    -------
-    inp : torch.Tensor
-        Source times r**2, shape (nr, nlat, nlon).
-    tar : torch.Tensor
-        Solution, shape (nr, nlat, nlon)
+    Raises
+    ------
+    ValueError
+        If ``source`` is not ``"bump"`` or ``"ball"``.
+
+    Notes
+    -----
+    Indexing returns a pair ``(inp, tar)`` of float32 tensors of shape ``(nr, nlat, nlon)``:
+    the source times ``r**2`` and the solution. The index is ignored; every access draws a new sample.
     """
 
     # new in v1.0.0rc1, so there is no signature before the grid descriptors to reject
@@ -115,7 +122,21 @@ class RadialPoissonDataset(torch.utils.data.Dataset):
         return r2f, u
 
     def scale(self, g):
-        """Scale factor as the RMS, averaged over the sphere and over the radial nodes."""
+        """
+        Scale factor of a field: its RMS, averaged over the sphere and over the radial nodes.
+
+        The sphere average uses the quadrature weights; the radial nodes are weighted equally.
+
+        Parameters
+        ----------
+        g : torch.Tensor
+            Real field on the grid, shape ``(nr, nlat, nlon)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Scalar scale factor, in the dtype of ``g``.
+        """
         # squared relative to the largest value, which cannot overflow: r**2 f squares to
         # beyond float32 from radii of about 4e9 on, which a grid in physical units can reach
         m = g.abs().amax().clamp_min(torch.finfo(g.dtype).tiny)

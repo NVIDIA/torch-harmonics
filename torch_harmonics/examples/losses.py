@@ -42,6 +42,25 @@ from torch_harmonics.utils import recast_buffers_for
 
 
 def get_quadrature_weights(grid: PointSetS2, tile: bool = False, normalized: bool = True) -> torch.Tensor:
+    """
+    Return the per-point quadrature (solid-angle) weights of a grid.
+
+    Parameters
+    ----------
+    grid : PointSetS2
+        Grid descriptor carrying the quadrature weights. Any point set is accepted with ``tile=True``; ``tile=False`` requires a regular grid.
+    tile : bool, optional
+        If True, return the weights in the full ``grid.shape`` layout, i.e. ``(nlat, nlon)`` on a regular grid. If False, return only the first longitude column with shape
+        ``(nlat, 1)``, which broadcasts over longitude. By default False
+    normalized : bool, optional
+        If True, divide by :math:`4 \\pi`, so that the weights of all grid points sum to 1. Otherwise they sum to :math:`4 \\pi`. By default True
+
+    Returns
+    -------
+    torch.Tensor
+        Contiguous float32 tensor of shape ``grid.shape`` (``tile=True``) or ``(nlat, 1)`` (``tile=False``). With ``tile=False`` each entry is the weight of a single point,
+        not the sum over its ring.
+    """
     # the descriptor already carries the per-point solid-angle weights. Taking them from
     # the grid keeps the longitudinal factor per ring, so this stays correct on a grid
     # whose rings differ in length.
@@ -65,21 +84,23 @@ class DiceLossS2(nn.Module):
     """
     Dice loss for spherical segmentation tasks.
 
+    Intersection and union are integrated over the sphere with the quadrature weights of ``grid``, so every point counts with its area.
+
     Parameters
     ----------
     grid : RegularGridS2
-        Descriptor of the grid the fields are sampled on. It carries the resolution as
-        well as the quadrature rule, so no separate shape argument is needed. Build one
-        with :func:`torch_harmonics.as_grid`.
+        Descriptor of the grid the fields are sampled on. It carries the resolution and the quadrature rule. Build one with :func:`torch_harmonics.as_grid`.
     weight : torch.Tensor, optional
-        Class weights, by default None
+        Class weights of shape ``(num_classes,)``, by default None. With weights, classes are combined by a weighted sum instead of a mean; in ``"macro"`` mode the
+        weights should therefore sum to 1.
     smooth : float, optional
-        Smoothing factor, by default 0
+        Smoothing term added to numerator and denominator of the Dice score, by default 0
     ignore_index : int, optional
-        Index to ignore in loss computation, by default -100. Fully ignored samples
-        are skipped when averaging. A fully ignored batch gives a zero loss.
+        Target value to ignore, by default -100. Ignored points are removed from prediction and target. Samples without any valid point are skipped when averaging
+        over the batch, and a fully ignored batch gives a zero loss. None disables masking.
     mode : str, optional
-        Aggregation mode ("micro" or "macro"), by default "micro"
+        Aggregation over classes, ``"micro"`` or ``"macro"``, by default ``"micro"``. ``"micro"`` combines intersection and union over classes before forming the score,
+        ``"macro"`` forms the score per class and then averages it.
     """
 
     @_rejects_legacy_signature(
@@ -107,6 +128,21 @@ class DiceLossS2(nn.Module):
             self.register_buffer("weight", weight.unsqueeze(0))
 
     def forward(self, prd: torch.Tensor, tar: torch.Tensor) -> torch.Tensor:
+        """
+        Compute the Dice loss.
+
+        Parameters
+        ----------
+        prd : torch.Tensor
+            Unnormalized logits of shape ``(batch, num_classes, nlat, nlon)``. A softmax over the class dimension is applied internally.
+        tar : torch.Tensor
+            Integer class targets of shape ``(batch, nlat, nlon)``, with values in ``[0, num_classes)`` or ``ignore_index``.
+
+        Returns
+        -------
+        torch.Tensor
+            Scalar loss, ``1 - dice`` averaged over the samples (over the samples with at least one valid point if ``ignore_index`` is set).
+        """
         prd = nn.functional.softmax(prd, dim=1)
 
         # mask values
@@ -157,18 +193,18 @@ class CrossEntropyLossS2(nn.Module):
     """
     Cross-entropy loss for spherical classification tasks.
 
+    The pointwise cross entropy is integrated over the sphere with the normalized quadrature weights of ``grid`` and then averaged over the batch.
+
     Parameters
     ----------
     grid : RegularGridS2
-        Descriptor of the grid the fields are sampled on. It carries the resolution as
-        well as the quadrature rule, so no separate shape argument is needed. Build one
-        with :func:`torch_harmonics.as_grid`.
+        Descriptor of the grid the fields are sampled on. It carries the resolution and the quadrature rule. Build one with :func:`torch_harmonics.as_grid`.
     weight : torch.Tensor, optional
-        Class weights, by default None
+        Class weights of shape ``(num_classes,)``, passed to :func:`torch.nn.functional.cross_entropy`, by default None
     smooth : float, optional
         Label smoothing factor, by default 0
     ignore_index : int, optional
-        Index to ignore in loss computation, by default -100
+        Target value to ignore, by default -100. Ignored points contribute zero; the integral is not renormalized by the remaining area.
     """
 
     @_rejects_legacy_signature(
@@ -194,6 +230,21 @@ class CrossEntropyLossS2(nn.Module):
         self.register_buffer("quad_weights", q)
 
     def forward(self, prd: torch.Tensor, tar: torch.Tensor) -> torch.Tensor:
+        """
+        Compute the cross-entropy loss.
+
+        Parameters
+        ----------
+        prd : torch.Tensor
+            Unnormalized logits of shape ``(batch, num_classes, nlat, nlon)``.
+        tar : torch.Tensor
+            Integer class targets of shape ``(batch, nlat, nlon)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Scalar loss, the quadrature-weighted sum over ``(nlat, nlon)`` averaged over the batch.
+        """
 
         # cross_entropy takes unnormalized logits and applies the log softmax itself
         ce = nn.functional.cross_entropy(prd, tar, weight=self.weight, reduction="none", ignore_index=self.ignore_index, label_smoothing=self.smooth)
@@ -207,18 +258,20 @@ class FocalLossS2(nn.Module):
     """
     Focal loss for spherical classification tasks.
 
+    The pointwise focal term ``alpha * (1 - exp(-ce))**gamma * ce`` is built from the cross entropy ``ce``, integrated over the sphere with the normalized
+    quadrature weights of ``grid`` and averaged over the batch.
+
     Parameters
     ----------
     grid : RegularGridS2
-        Descriptor of the grid the fields are sampled on. It carries the resolution as
-        well as the quadrature rule, so no separate shape argument is needed. Build one
-        with :func:`torch_harmonics.as_grid`.
+        Descriptor of the grid the fields are sampled on. It carries the resolution and the quadrature rule. Build one with :func:`torch_harmonics.as_grid`.
     weight : torch.Tensor, optional
-        Class weights, by default None
+        Class weights of shape ``(num_classes,)``, passed to :func:`torch.nn.functional.cross_entropy`, by default None. They enter ``ce`` and therefore also the
+        focusing factor.
     smooth : float, optional
         Label smoothing factor, by default 0
     ignore_index : int, optional
-        Index to ignore in loss computation, by default -100
+        Target value to ignore, by default -100. Ignored points contribute zero; the integral is not renormalized by the remaining area.
     """
 
     @_rejects_legacy_signature(
@@ -244,6 +297,25 @@ class FocalLossS2(nn.Module):
         self.register_buffer("quad_weights", q)
 
     def forward(self, prd: torch.Tensor, tar: torch.Tensor, alpha: float = 0.25, gamma: float = 2):
+        """
+        Compute the focal loss.
+
+        Parameters
+        ----------
+        prd : torch.Tensor
+            Unnormalized logits of shape ``(batch, num_classes, nlat, nlon)``.
+        tar : torch.Tensor
+            Integer class targets of shape ``(batch, nlat, nlon)``.
+        alpha : float, optional
+            Scaling factor, by default 0.25
+        gamma : float, optional
+            Focusing exponent, by default 2
+
+        Returns
+        -------
+        torch.Tensor
+            Scalar loss, the quadrature-weighted sum over ``(nlat, nlon)`` averaged over the batch.
+        """
 
         # w = (1.0 - nn.functional.softmax(prd, dim=-3)).pow(gamma)
         # w = torch.where(tar == self.ignore_index, 0.0, w.gather(-3, tar.unsqueeze(-3)).squeeze(-3))
@@ -258,7 +330,21 @@ class FocalLossS2(nn.Module):
 
 
 class SphericalLossBase(nn.Module, ABC):
-    """Abstract base class for spherical losses that handles common initialization and integration."""
+    """
+    Abstract base class for pointwise losses integrated over the sphere.
+
+    Subclasses define a pointwise loss term, which is integrated over the grid with its quadrature weights, optionally transformed (e.g. a square root),
+    and averaged over all remaining dimensions.
+
+    Parameters
+    ----------
+    grid : PointSetS2
+        Descriptor of the points the fields are sampled on, together with their quadrature weights. Any point set is accepted, including ragged grids, whose
+        fields have a single trailing point dimension. Build one with :func:`torch_harmonics.as_grid`.
+    normalized : bool, optional
+        If True, the quadrature weights sum to 1, so the integral is an area average. Otherwise they sum to :math:`4 \\pi`. By default True. Has no effect when a
+        mask is passed to :meth:`forward`, which normalizes by the masked area.
+    """
 
     @_rejects_legacy_signature(
         'nlat, nlon, grid="equiangular", normalized=True',
@@ -271,7 +357,7 @@ class SphericalLossBase(nn.Module, ABC):
         # this takes the weakest of the three guards -- the same one QuadratureS2 takes
         self.grid = require_point_set(grid)
 
-        # get quadrature weights - these sum to 1!
+        # get quadrature weights - these sum to 1 if normalized, else to 4*pi
         q = get_quadrature_weights(self.grid, tile=True, normalized=normalized)
         self.register_buffer("quad_weights", q)
 
@@ -313,43 +399,79 @@ class SphericalLossBase(nn.Module, ABC):
         return loss
 
     def forward(self, prd: torch.Tensor, tar: torch.Tensor, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
-        """Common forward pass that handles masking and reduction.
+        """
+        Compute the loss.
 
         Parameters
         ----------
         prd : torch.Tensor
-            Prediction tensor
+            Prediction of shape ``(..., *grid.shape)``, typically ``(batch, channels, nlat, nlon)``.
         tar : torch.Tensor
-            Target tensor
+            Target, broadcastable to the shape of ``prd``.
         mask : torch.Tensor, optional
-            Mask tensor, by default None. A mask of shape (batch, *grid.shape)
-            applies to each channel of the corresponding sample.
+            Weights of the points to include, by default None. A mask of shape ``(batch, *grid.shape)`` applies to every channel of the corresponding sample;
+            other shapes must broadcast against the loss term. With a mask, the integral is divided by the quadrature-weighted mask area.
 
         Returns
         -------
         torch.Tensor
-            Final loss value
+            Scalar loss: the per-sample, per-channel integrals over the grid (after the subclass transform, e.g. a square root) averaged over all leading dimensions.
         """
         loss_term = self._compute_loss_term(prd, tar)
         # Integrate over the sphere for each item in the batch
         loss = self._integrate_sphere(loss_term, mask)
         # potentially call root
         loss = self._post_integration_hook(loss)
-        # Average the loss over the batch dimension
+        # Average the loss over all remaining (batch and channel) dimensions
         return torch.mean(loss)
 
 
 class SquaredL2LossS2(SphericalLossBase):
+    """
+    Squared L2 loss on the sphere: the quadrature integral of ``(prd - tar)**2``, averaged over batch and channels.
+
+    Parameters
+    ----------
+    grid : PointSetS2
+        Descriptor of the points the fields are sampled on, together with their quadrature weights. Build one with :func:`torch_harmonics.as_grid`.
+    normalized : bool, optional
+        If True, the quadrature weights sum to 1, so the integral is an area average, by default True
+    """
+
     def _compute_loss_term(self, prd: torch.Tensor, tar: torch.Tensor) -> torch.Tensor:
         return torch.square(prd - tar)
 
 
 class L1LossS2(SphericalLossBase):
+    """
+    L1 loss on the sphere: the quadrature integral of ``abs(prd - tar)``, averaged over batch and channels.
+
+    Parameters
+    ----------
+    grid : PointSetS2
+        Descriptor of the points the fields are sampled on, together with their quadrature weights. Build one with :func:`torch_harmonics.as_grid`.
+    normalized : bool, optional
+        If True, the quadrature weights sum to 1, so the integral is an area average, by default True
+    """
+
     def _compute_loss_term(self, prd: torch.Tensor, tar: torch.Tensor) -> torch.Tensor:
         return torch.abs(prd - tar)
 
 
 class L2LossS2(SquaredL2LossS2):
+    """
+    L2 loss on the sphere: the square root of the quadrature integral of ``(prd - tar)**2`` per sample and channel, averaged over batch and channels.
+
+    The gradient at an exact fit is taken as zero.
+
+    Parameters
+    ----------
+    grid : PointSetS2
+        Descriptor of the points the fields are sampled on, together with their quadrature weights. Build one with :func:`torch_harmonics.as_grid`.
+    normalized : bool, optional
+        If True, the quadrature weights sum to 1, so the integral is an area average, by default True
+    """
+
     def _post_integration_hook(self, loss: torch.Tensor) -> torch.Tensor:
         nonzero = loss != 0
         # Use a zero subgradient at an exact fit without perturbing nonzero norms.
@@ -387,10 +509,17 @@ class _AngularDerivativeLoss(SphericalLossBase):
 
 
 class W11LossS2(_AngularDerivativeLoss):
-    """Area-weighted L1 difference of the coordinate derivatives.
+    """
+    Area-weighted L1 difference of the coordinate derivatives.
 
-    Colatitude derivatives are computed on the grid nodes by finite differences,
-    and longitude derivatives by a periodic FFT.
+    The pointwise term is ``abs(d(prd - tar)/dtheta) + abs(d(prd - tar)/dphi)`` with colatitude ``theta`` and longitude ``phi`` (plain coordinate derivatives,
+    without the ``1/sin(theta)`` metric factor). Colatitude derivatives are computed on the grid nodes by finite differences, and longitude derivatives by a
+    periodic FFT. The term is integrated with the normalized quadrature weights and averaged over batch and channels.
+
+    Parameters
+    ----------
+    grid : RegularGridS2
+        Descriptor of the grid the fields are sampled on. It carries the resolution and the quadrature rule. Build one with :func:`torch_harmonics.as_grid`.
     """
 
     def _compute_loss_term(self, prd: torch.Tensor, tar: torch.Tensor) -> torch.Tensor:
@@ -400,38 +529,57 @@ class W11LossS2(_AngularDerivativeLoss):
 
 
 class NormalLossS2(_AngularDerivativeLoss):
-    """Combined L1 and Surface Normal Consistency Loss for spherical data.
+    """
+    Combined L1 and surface-normal consistency loss for spherical data.
 
-    This loss function combines an L1 loss term with a surface normal alignment term.
-
-    The loss consists of:
-    1. L1 Loss: Absolute difference between predicted and target values
-    2. Normal Consistency Loss: 1 - cosine similarity between surface normals
-       (equivalent to cosine distance between normal vectors)
-
-    The normal term compares unit normals of the graph over the angular coordinates.
-    Colatitude derivatives use finite differences on the grid nodes, and longitude
-    derivatives use a periodic FFT.
+    The pointwise term is ``abs(prd - tar) + (1 - cos)``, where ``cos`` is the cosine similarity between the unit normals of the graphs of ``prd`` and ``tar``
+    over the angular coordinates (see :meth:`compute_normals`). The term is integrated with the normalized quadrature weights and averaged over the remaining
+    dimensions. Inputs of shape ``(nlat, nlon)``, ``(batch, nlat, nlon)`` or ``(batch, channels, nlat, nlon)`` are accepted; a target without channel dimension is
+    matched to a prediction with one, and vice versa.
 
     Parameters
     ----------
     grid : RegularGridS2
-        Descriptor of the grid the fields are sampled on. It carries the resolution as
-        well as the quadrature rule, so no separate shape argument is needed. Build one
-        with :func:`torch_harmonics.as_grid`.
-
-    Returns
-    -------
-    torch.Tensor
-        Combined loss term
+        Descriptor of the grid the fields are sampled on. It carries the resolution and the quadrature rule. Build one with :func:`torch_harmonics.as_grid`.
     """
 
     def compute_gradients(self, x):
+        """
+        Compute the coordinate derivatives of a field.
+
+        The colatitude derivative uses finite differences on the grid nodes, the longitude derivative a periodic FFT. Both are computed in at least float32,
+        with autocast disabled.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Field of shape ``(..., nlat, nlon)``. A 2D input is given a leading batch dimension.
+
+        Returns
+        -------
+        tuple of torch.Tensor
+            ``(grad_lat, grad_lon)``, the derivatives with respect to colatitude and longitude, each of the shape of ``x`` (after the batch dimension is added).
+        """
         if x.dim() == 2:
             x = x.unsqueeze(0)
         return self._angular_derivatives(x)
 
     def compute_normals(self, x):
+        """
+        Compute the unit normals of the graph of a field over the angular coordinates.
+
+        The normal is ``(-d x/dphi, -d x/dtheta, 1)`` normalized to unit length, with ``theta`` the colatitude and ``phi`` the longitude.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Field of shape ``(batch, nlat, nlon)``, ``(batch, channels, nlat, nlon)`` or ``(nlat, nlon)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Unit normals with the three components stacked in dimension 1, e.g. ``(batch, 3, nlat, nlon)`` for an input of shape ``(batch, nlat, nlon)``.
+        """
         grad_lat, grad_lon = self.compute_gradients(x)
         normals = torch.stack([-grad_lon, -grad_lat, torch.ones_like(grad_lat)], dim=1)
         return F.normalize(normals, p=2, dim=1)
