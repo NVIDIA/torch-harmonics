@@ -619,8 +619,8 @@ class SphericalSegformer(nn.Module):
     """
     Spherical segformer model designed to approximate mappings from spherical signals to spherical segmentation masks.
 
-    The encoder is a sequence of :class:`TransformerBlock` stages, one per entry of ``embed_dims``. The features of every
-    stage are upsampled onto ``grid`` with :class:`Upsampling`, concatenated, and mapped to ``out_chans`` by a 1x1
+    The encoder is a sequence of ``TransformerBlock`` stages, one per entry of ``embed_dims``. The features of every
+    stage are upsampled onto ``grid`` with ``Upsampling``, concatenated, and mapped to ``out_chans`` by a 1x1
     convolution head.
 
     Parameters

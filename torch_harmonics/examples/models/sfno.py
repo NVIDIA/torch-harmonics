@@ -248,7 +248,7 @@ class SphericalFourierNeuralOperator(nn.Module):
 
     Spherical convolutions are applied via spectral transforms, which makes the architecture
     geometrically consistent and approximately equivariant. A pointwise MLP encoder lifts the input to
-    ``embed_dim`` channels, a stack of :class:`SphericalFourierNeuralOperatorBlock` processes it, and a
+    ``embed_dim`` channels, a stack of ``SphericalFourierNeuralOperatorBlock`` processes it, and a
     pointwise MLP decoder maps it to ``out_chans`` channels.
 
     Parameters
@@ -454,7 +454,7 @@ class SphericalFourierNeuralOperator(nn.Module):
         Returns
         -------
         set of str
-            Parameter names as :meth:`named_parameters` gives them, e.g. ``{"pos_embed.position_embeddings"}``;
+            Parameter names as :meth:`~torch.nn.Module.named_parameters` gives them, e.g. ``{"pos_embed.position_embeddings"}``;
             empty for the fixed position embeddings or none.
         """
         return {f"pos_embed.{name}" for name, _ in self.pos_embed.named_parameters()}

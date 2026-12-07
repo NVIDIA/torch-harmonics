@@ -402,8 +402,8 @@ class SphericalUNet(nn.Module):
     """
     Spherical U-Net model designed to approximate mappings from spherical signals to spherical segmentation masks.
 
-    The encoder is a sequence of :class:`DownsamplingBlock` stages, one per entry of ``embed_dims``. The decoder mirrors it
-    with :class:`UpsamplingBlock` stages, each fed the concatenation of the matching encoder features and the output of the
+    The encoder is a sequence of ``DownsamplingBlock`` stages, one per entry of ``embed_dims``. The decoder mirrors it
+    with ``UpsamplingBlock`` stages, each fed the concatenation of the matching encoder features and the output of the
     previous decoder stage, and a 1x1 convolution head maps ``embed_dims[0]`` channels to ``out_chans``.
 
     Parameters
