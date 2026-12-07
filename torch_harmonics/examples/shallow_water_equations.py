@@ -520,8 +520,8 @@ class ShallowWaterSolver(nn.Module):
         dnow : torch.Tensor, optional
             Tendency from the previous step. None at the first step, which reduces the scheme to forward Euler.
         dold : torch.Tensor, optional
-            Tendency from two steps back. None within the first two steps, which reduces the scheme to
-            forward Euler and second-order Adams-Bashforth, respectively.
+            Tendency from two steps back. None within the first two steps, where it is replaced by the
+            current tendency: forward Euler at the first step, ``7/3 * dnew - 4/3 * dnow`` at the second.
 
         Returns
         -------
@@ -547,8 +547,10 @@ class ShallowWaterSolver(nn.Module):
         """
         Advance the solution by ``nsteps`` time steps of :meth:`forward`.
 
-        Starts with forward Euler and second-order Adams-Bashforth, then continues with
-        third-order Adams-Bashforth; no tendencies are carried over between calls.
+        Starts with forward Euler; the second step takes ``7/3`` times the current tendency minus
+        ``4/3`` times the previous one (the third-order Adams-Bashforth weights with the missing
+        tendency replaced by the current one), and the following steps are third-order
+        Adams-Bashforth. No tendencies are carried over between calls.
 
         Parameters
         ----------

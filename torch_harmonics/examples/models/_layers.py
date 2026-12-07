@@ -305,12 +305,12 @@ class MLP(nn.Module):
         Parameters
         ----------
         x : torch.Tensor
-            Input of shape ``(batch, in_features, ...)``
+            Input of shape ``(batch, in_features, height, width)``: the layers are 1x1 ``nn.Conv2d``
 
         Returns
         -------
         torch.Tensor
-            Output of shape ``(batch, out_features, ...)``
+            Output of shape ``(batch, out_features, height, width)``
         """
 
         return checkpoint(self.fwd, x, use_reentrant=False)
@@ -322,12 +322,12 @@ class MLP(nn.Module):
         Parameters
         ----------
         x : torch.Tensor
-            Input of shape ``(batch, in_features, ...)``, e.g. ``(batch, in_features, nlat, nlon)``
+            Input of shape ``(batch, in_features, height, width)``, e.g. ``(batch, in_features, nlat, nlon)``: the layers are 1x1 ``nn.Conv2d``
 
         Returns
         -------
         torch.Tensor
-            Output of shape ``(batch, out_features, ...)``
+            Output of shape ``(batch, out_features, height, width)``
         """
 
         # a single layer stores no hidden activations, and without grad there is nothing to store
