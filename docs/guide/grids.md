@@ -322,6 +322,78 @@ of quadrature weights are available, and they are not interchangeable:
 `grid.quad_weights` has one entry per point and sums to `4*pi`, while
 `grid.colat_weights` has one entry per ring and sums to 2.
 
+(volumetric-fields)=
+
+## Volumetric fields
+
+A field in a volume, on a ball, a shell or the space outside a sphere, is sampled on the
+same angular grid at every radius: the direct product of a radial grid and a sampling of
+the sphere. `SphericalProductGrid(angular, radial)` describes it, with any angular grid,
+HEALPix included, and a field on it has shape `(..., nr, *angular.shape)`, the radius
+directly in front of the angular axes:
+
+```python
+shells = th.as_radial_grid("legendre-gauss", nr=8, r_inner=1.0, r_outer=2.0)
+grid = th.SphericalProductGrid(th.as_grid("legendre-gauss", nlat=32, nlon=64), shells)
+
+grid.shape                # (8, 32, 64)
+shells.domain             # "shell"
+```
+
+**Radial grids.** The bounds `r_inner` and `r_outer` say which domain a radial grid covers:
+a ball (`r_inner = 0`), a shell (both finite), the half-line (`r_inner = 0`,
+`r_outer = inf`) or the exterior of a sphere (`r_inner > 0`, `r_outer = inf`). Two rules
+are available, `radial_grid_types()` lists them:
+
+- `"legendre-gauss"` (`LegendreGaussRadialGrid`): Gauss nodes on a bounded domain, exact
+  for polynomials in `r` of degree `2 nr - 1`. Neither bound is a node.
+- `"geometric"` (`GeometricRadialGrid`): nodes in geometric progression between `r_min` and
+  `r_max`, crowding towards the inner boundary, for unbounded domains: a few dozen nodes
+  cover several decades. It integrates only over `[r_min, r_max]`, so these should span
+  the radii the field lives on.
+
+The radial rules have a registry of their own: `as_radial_grid("legendre-gauss", ...)` is
+the radial rule, `as_grid("legendre-gauss", ...)` the angular grid.
+
+**Layers.** Every layer on the sphere accepts a product grid in place of its angular grid
+and acts on each shell alike, with the radius as one more batch axis: an SHT transforms
+every shell, a DISCO convolution or an attention layer applies the same weights on every
+shell. A layer with an input and an output grid needs both on the same radial grid, and
+refuses otherwise, since it cannot change the radial sampling. The only layer that
+rejects a product grid is `GaussianRandomFieldS2`.
+
+```python
+x = torch.randn(4, 3, *grid.shape)               # (batch, channels, nr, nlat, nlon)
+
+th.RealSHT(grid)(x).shape                         # (4, 3, 8, 32, 32): every shell transformed
+conv = th.DiscreteContinuousConvS2(grid, grid, in_channels=3, out_channels=5, kernel_shape=3)
+conv(x).shape                                     # (4, 5, 8, 32, 64)
+```
+
+A vector field on a product grid has its component axis in front of the radius,
+`(..., 2, nr, *angular.shape)`. Coupling the shells, a radial derivative or a radial
+transform for instance, is up to the model: the layers on the sphere never mix radii. The
+radial Poisson solver of the examples, `torch_harmonics.examples.RadialPoissonSolver`, and
+its tutorial `poisson_equation.ipynb` show one way.
+
+**Integrals.** `QuadratureS2` on a product grid integrates every shell over the sphere and
+returns one value per radius, `(..., nr)`. `QuadratureVolume` integrates over the volume,
+with the weights `grid.quad_weights`, which are the radial weights times `r**2` times the
+angular weights:
+
+```python
+th.QuadratureS2(grid)(x).shape                    # (4, 3, 8): one integral per shell
+th.QuadratureVolume(grid)(torch.ones(grid.shape, dtype=torch.float64))   # 4/3 pi (2^3 - 1^3)
+```
+
+**Distributed.** The distributed layers accept product grids as well. The process grid
+splits the angular axes only: every rank holds all shells of its angular tile, and
+`DistributedQuadratureVolume` sums the shells locally before the reduction across ranks.
+
+A product grid round-trips through `to_dict()` and `SphericalProductGrid.from_dict()`, which
+nest the two factors' own representations, so it can be stored in a config like any other
+grid (see below).
+
 ## Spatial and spectral domains
 
 A spatial grid describes physical sample locations and quadrature weights. A
