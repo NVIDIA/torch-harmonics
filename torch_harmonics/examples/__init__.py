@@ -39,6 +39,6 @@ Losses and metrics live in the submodules :mod:`torch_harmonics.examples.losses`
 from .pde_dataset import ShallowWaterDataset
 from .pde_sphere import SphereSolver
 from .poisson_dataset import RadialPoissonDataset
-from .poisson_equation import RadialPoissonSolver
+from .poisson_equation import GreensOperator, RadialPoissonSolver
 from .shallow_water_equations import ShallowWaterSolver
 from .stanford_2d3ds_dataset import Stanford2D3DSDownloader, StanfordDatasetSubset, StanfordDepthDataset, StanfordSegmentationDataset, compute_stats_s2

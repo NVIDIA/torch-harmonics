@@ -101,6 +101,8 @@ class SphericalFourierNeuralOperatorBlock(nn.Module):
         If a skip type is unknown, if an ``"identity"`` skip is requested with ``input_dim != output_dim``,
         if ``outer_skip="linear"`` without an MLP has ``input_dim != output_dim``, or if ``layer_scale`` is
         set with ``outer_skip="none"``.
+    NotImplementedError
+        If ``norm_layer`` is unknown.
     """
 
     def __init__(
@@ -157,13 +159,13 @@ class SphericalFourierNeuralOperatorBlock(nn.Module):
         elif norm_layer == "none":
             self.norm = nn.Identity()
         else:
-            raise NotImplementedError(f"Error, normalization {self.norm_layer} not implemented.")
+            raise NotImplementedError(f"Error, normalization {norm_layer} not implemented.")
 
         # dropout
         self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
 
         gain_factor = 1.0
-        if outer_skip == "linear" or inner_skip == "identity":
+        if outer_skip == "linear" or outer_skip == "identity":
             gain_factor /= 2.0
 
         if use_mlp == True:
@@ -447,14 +449,15 @@ class SphericalFourierNeuralOperator(nn.Module):
     @torch.compiler.disable
     def no_weight_decay(self):
         """
-        Names of the parameters to exclude from weight decay.
+        Names of the parameters to exclude from weight decay: those of a learnable position embedding.
 
         Returns
         -------
         set of str
-            ``{"pos_embed", "cls_token"}``
+            Parameter names as :meth:`named_parameters` gives them, e.g. ``{"pos_embed.position_embeddings"}``;
+            empty for the fixed position embeddings or none.
         """
-        return {"pos_embed", "cls_token"}
+        return {f"pos_embed.{name}" for name, _ in self.pos_embed.named_parameters()}
 
     def forward_features(self, x):
         """
@@ -498,8 +501,7 @@ class SphericalFourierNeuralOperator(nn.Module):
 
         x = self.encoder(x)
 
-        if self.pos_embed is not None:
-            x = self.pos_embed(x)
+        x = self.pos_embed(x)
 
         x = self.forward_features(x)
 

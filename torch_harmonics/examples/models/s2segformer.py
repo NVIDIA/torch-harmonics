@@ -36,22 +36,11 @@ import torch.amp as amp
 import torch.nn as nn
 
 from torch_harmonics import AttentionS2, DiscreteContinuousConvS2, DiscreteContinuousConvTransposeS2, NeighborhoodAttentionS2, ResampleS2
-from torch_harmonics.examples.models._layers import MLP, DropPath
-from torch_harmonics.filter_basis import get_filter_basis
+from torch_harmonics.examples.models._layers import MLP, DropPath, _compute_cutoff_radius
 from torch_harmonics.grid import require_regular_grid
 
 
 # heuristic for finding theta_cutoff
-def _compute_cutoff_radius(nlat, kernel_shape, basis_type):
-    theta_cutoff_factor = {"piecewise linear": 0.5, "harmonic": 0.5, "zernike": math.sqrt(2.0)}
-    if basis_type not in theta_cutoff_factor:
-        # let the library reject an unknown or removed basis type with its own message, e.g. the
-        # replacement of "morlet", rather than with a KeyError here
-        get_filter_basis(kernel_shape, basis_type)
-
-    return (kernel_shape[0] + 1) * theta_cutoff_factor[basis_type] * math.pi / float(nlat - 1)
-
-
 class OverlapPatchMerging(nn.Module):
     """
     Overlap patch merging module for spherical segformer.
@@ -69,10 +58,10 @@ class OverlapPatchMerging(nn.Module):
         Number of input channels, by default 3
     out_channels : int, optional
         Number of output channels, by default 64
-    kernel_shape : tuple of int, optional
-        Kernel shape of the DISCO convolution, by default (3, 3)
+    kernel_shape : int or tuple of int, optional
+        Kernel shape of the DISCO convolution, by default (3, 3); an int for ``"zernike"``
     basis_type : str, optional
-        Filter basis type of the DISCO convolution ("piecewise linear", "harmonic", "zernike"), by default "harmonic"
+        Filter basis type of the DISCO convolution ("piecewise linear", "harmonic", "fourier-bessel", "zernike"), by default "harmonic"
     bias : bool, optional
         Whether the DISCO convolution uses a bias, by default False
     """
@@ -155,14 +144,14 @@ class MixFFN(nn.Module):
         Grid of the input and output.
     inout_channels : int
         Number of input/output channels
-    hidden_channels : int
-        Number of hidden channels of the MLPs; only used when ``use_mlp`` is True
+    hidden_channels : int, optional
+        Number of hidden channels of the MLPs, by default ``inout_channels``; only used when ``use_mlp`` is True
     mlp_bias : bool, optional
-        Unused, by default True
-    kernel_shape : tuple of int, optional
-        Kernel shape of the DISCO convolution, by default (3, 3)
+        Whether the channel mixers have a bias (the output layer, for an MLP), by default True
+    kernel_shape : int or tuple of int, optional
+        Kernel shape of the DISCO convolution, by default (3, 3); an int for ``"zernike"``
     basis_type : str, optional
-        Filter basis type of the DISCO convolution ("piecewise linear", "harmonic", "zernike"), by default "harmonic"
+        Filter basis type of the DISCO convolution ("piecewise linear", "harmonic", "fourier-bessel", "zernike"), by default "harmonic"
     conv_bias : bool, optional
         Whether the DISCO convolution uses a bias, by default False
     activation : type of nn.Module, optional
@@ -177,7 +166,7 @@ class MixFFN(nn.Module):
         self,
         grid,
         inout_channels,
-        hidden_channels,
+        hidden_channels=None,
         mlp_bias=True,
         kernel_shape=(3, 3),
         basis_type="harmonic",
@@ -194,9 +183,9 @@ class MixFFN(nn.Module):
 
         if use_mlp:
             # although the paper says MLP, it uses a single linear layer
-            self.mlp_in = MLP(inout_channels, hidden_features=hidden_channels, out_features=inout_channels, act_layer=activation, output_bias=False, drop_rate=0.0)
+            self.mlp_in = MLP(inout_channels, hidden_features=hidden_channels, out_features=inout_channels, act_layer=activation, output_bias=mlp_bias, drop_rate=0.0)
         else:
-            self.mlp_in = nn.Conv2d(in_channels=inout_channels, out_channels=inout_channels, kernel_size=1, bias=True)
+            self.mlp_in = nn.Conv2d(in_channels=inout_channels, out_channels=inout_channels, kernel_size=1, bias=mlp_bias)
 
         # convolution for patches, curtoff radius inferred from kernel shape
         theta_cutoff = _compute_cutoff_radius(grid.nlat, kernel_shape, basis_type)
@@ -213,9 +202,9 @@ class MixFFN(nn.Module):
         )
 
         if use_mlp:
-            self.mlp_out = MLP(inout_channels, hidden_features=hidden_channels, out_features=inout_channels, act_layer=activation, output_bias=False, drop_rate=0.0)
+            self.mlp_out = MLP(inout_channels, hidden_features=hidden_channels, out_features=inout_channels, act_layer=activation, output_bias=mlp_bias, drop_rate=0.0)
         else:
-            self.mlp_out = nn.Conv2d(in_channels=inout_channels, out_channels=inout_channels, kernel_size=1, bias=True)
+            self.mlp_out = nn.Conv2d(in_channels=inout_channels, out_channels=inout_channels, kernel_size=1, bias=mlp_bias)
 
         self.act = activation()
 
@@ -252,13 +241,10 @@ class MixFFN(nn.Module):
         x = self.norm(x)
         x = x.permute(0, 3, 1, 2)
 
-        # NOTE: we add another activation here
-        # because in the paper they only use depthwise conv,
-        # but without this activation it would just be a fused MM
-        # with the disco conv
         x = self.mlp_in(x)
 
-        # conv parth
+        # depthwise DISCO convolution, followed by an activation the paper does not have: without it, the
+        # convolution and the channel mixers around it would compose to a single linear map
         x = self.act(self.conv(x))
 
         # second linear
@@ -285,7 +271,8 @@ class AttentionWrapper(nn.Module):
     pre_norm : bool, optional
         Whether to apply layer normalization before attention, by default False
     attention_drop_rate : float, optional
-        Dropout rate of the global attention; ignored in neighborhood mode, by default 0.0
+        Dropout rate of the global attention, by default 0.0. Neighborhood attention has none: a positive rate raises
+        ``NotImplementedError`` in neighborhood mode
     drop_path : float, optional
         Drop path rate, by default 0.0
     attention_mode : str, optional
@@ -304,6 +291,9 @@ class AttentionWrapper(nn.Module):
         self.attention_mode = attention_mode
 
         if attention_mode == "neighborhood":
+            # NeighborhoodAttentionS2 has no attention dropout; refuse a rate rather than ignore it
+            if attention_drop_rate > 0.0:
+                raise NotImplementedError("attention dropout is not supported in neighborhood mode; use attention_drop_rate=0.0 or attention_mode='global'")
             if theta_cutoff is None:
                 theta_cutoff = (7.0 / math.sqrt(math.pi)) * math.pi / (grid.nlat - 1)
             self.att = NeighborhoodAttentionS2(
@@ -314,7 +304,6 @@ class AttentionWrapper(nn.Module):
                 bias=bias,
                 theta_cutoff=theta_cutoff,
                 out_channels=channels,
-                # drop_rate=attention_drop_rate,
             )
         else:
             self.att = AttentionS2(
@@ -387,20 +376,19 @@ class TransformerBlock(nn.Module):
         Number of input channels
     out_channels : int
         Number of output channels
-    mlp_hidden_channels : int
-        Hidden channels passed to :class:`MixFFN`; unused there since the block builds it with ``use_mlp=False``
     nrep : int, optional
         Number of attention and Mix FFN pairs, by default 1
     heads : int, optional
         Number of attention heads, by default 1
-    kernel_shape : tuple of int, optional
-        Kernel shape of the DISCO convolutions, by default (3, 3)
+    kernel_shape : int or tuple of int, optional
+        Kernel shape of the DISCO convolutions, by default (3, 3); an int for ``"zernike"``
     basis_type : str, optional
-        Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "zernike"), by default "harmonic"
+        Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "fourier-bessel", "zernike"), by default "harmonic"
     activation : type of nn.Module, optional
         Activation class of the Mix FFNs, by default nn.GELU
     att_drop_rate : float, optional
-        Dropout rate of the global attention; ignored in neighborhood mode, by default 0.0
+        Dropout rate of the global attention, by default 0.0. Neighborhood attention has none: a positive rate raises
+        ``NotImplementedError`` in neighborhood mode
     drop_path_rates : float or list of float, optional
         Drop path rate of each of the ``nrep`` pairs, or a float for rates increasing linearly from 0 to it, by default 0.0
     attention_mode : str, optional
@@ -417,7 +405,6 @@ class TransformerBlock(nn.Module):
         grid_out,
         in_channels,
         out_channels,
-        mlp_hidden_channels,
         nrep=1,
         heads=1,
         kernel_shape=(3, 3),
@@ -438,7 +425,7 @@ class TransformerBlock(nn.Module):
         self.in_channels = in_channels
         self.out_channels = out_channels
 
-        if isinstance(drop_path_rates, float):
+        if isinstance(drop_path_rates, (int, float)):
             drop_path_rates = [x.item() for x in torch.linspace(0, drop_path_rates, nrep)]
 
         if len(drop_path_rates) != nrep:
@@ -475,7 +462,6 @@ class TransformerBlock(nn.Module):
                 MixFFN(
                     grid_out,
                     inout_channels=out_channels,
-                    hidden_channels=mlp_hidden_channels,
                     mlp_bias=True,
                     kernel_shape=kernel_shape,
                     basis_type=basis_type,
@@ -540,14 +526,14 @@ class Upsampling(nn.Module):
         Number of input channels
     out_channels : int
         Number of output channels
-    hidden_channels : int
-        Number of hidden channels of the MLP; only used when ``use_mlp`` is True
+    hidden_channels : int, optional
+        Number of hidden channels of the MLP, by default ``in_channels``; only used when ``use_mlp`` is True
     mlp_bias : bool, optional
-        Unused, by default True
-    kernel_shape : tuple of int, optional
-        Kernel shape of the transposed DISCO convolution, by default (3, 3)
+        Whether the channel mixers have a bias (the output layer, for an MLP), by default True
+    kernel_shape : int or tuple of int, optional
+        Kernel shape of the transposed DISCO convolution, by default (3, 3); an int for ``"zernike"``
     basis_type : str, optional
-        Filter basis type of the transposed DISCO convolution ("piecewise linear", "harmonic", "zernike"), by default "harmonic"
+        Filter basis type of the transposed DISCO convolution ("piecewise linear", "harmonic", "fourier-bessel", "zernike"), by default "harmonic"
     conv_bias : bool, optional
         Whether the transposed DISCO convolution uses a bias, by default False
     activation : type of nn.Module, optional
@@ -565,7 +551,7 @@ class Upsampling(nn.Module):
         grid_out,
         in_channels,
         out_channels,
-        hidden_channels,
+        hidden_channels=None,
         mlp_bias=True,
         kernel_shape=(3, 3),
         basis_type="harmonic",
@@ -577,9 +563,9 @@ class Upsampling(nn.Module):
         super().__init__()
 
         if use_mlp:
-            self.mlp = MLP(in_channels, hidden_features=hidden_channels, out_features=out_channels, act_layer=activation, output_bias=False, drop_rate=0.0)
+            self.mlp = MLP(in_channels, hidden_features=hidden_channels, out_features=out_channels, act_layer=activation, output_bias=mlp_bias, drop_rate=0.0)
         else:
-            self.mlp = nn.Conv2d(in_channels=in_channels, out_channels=out_channels, kernel_size=1, bias=True)
+            self.mlp = nn.Conv2d(in_channels=in_channels, out_channels=out_channels, kernel_size=1, bias=mlp_bias)
 
         if upsampling_method == "conv":
             theta_cutoff = _compute_cutoff_radius(grid_in.nlat, kernel_shape, basis_type)
@@ -657,16 +643,14 @@ class SphericalSegformer(nn.Module):
     depths : list of int, optional
         Number of attention and Mix FFN pairs in each stage, same length as ``embed_dims``, by default [3, 4, 6, 3]
     activation_function : str, optional
-        Activation function of the Mix FFNs ("relu", "gelu", "identity"), by default "gelu"
-    kernel_shape : tuple of int, optional
-        Kernel shape of the DISCO convolutions, by default (3, 3)
+        Activation function of the Mix FFNs and the upsamplers' MLPs ("relu", "gelu", "identity"), by default "gelu"
+    kernel_shape : int or tuple of int, optional
+        Kernel shape of the DISCO convolutions, by default (3, 3); an int for ``"zernike"``
     filter_basis_type : str, optional
-        Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "zernike"), by default "harmonic"
-    mlp_ratio : float, optional
-        Ratio of hidden to embedding channels passed to the Mix FFNs and upsamplers; these are built with 1x1 convolution
-        channel mixers, which do not use it, by default 2.0
+        Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "fourier-bessel", "zernike"), by default "harmonic"
     att_drop_rate : float, optional
-        Dropout rate of the global attention; ignored in neighborhood mode, by default 0.0
+        Dropout rate of the global attention, by default 0.0. Neighborhood attention has none: a positive rate raises
+        ``NotImplementedError`` in neighborhood mode
     drop_path_rate : float, optional
         Maximum drop path rate; the rates increase linearly from 0 to this value over all attention and Mix FFN pairs,
         by default 0.1
@@ -708,7 +692,6 @@ class SphericalSegformer(nn.Module):
         activation_function="gelu",
         kernel_shape=(3, 3),
         filter_basis_type="harmonic",
-        mlp_ratio=2.0,
         att_drop_rate=0.0,
         drop_path_rate=0.1,
         attention_mode="neighborhood",
@@ -763,7 +746,6 @@ class SphericalSegformer(nn.Module):
                     grid_out=grid_out,
                     in_channels=in_channels,
                     out_channels=out_channels,
-                    mlp_hidden_channels=int(mlp_ratio * out_channels),
                     nrep=self.depths[i],
                     heads=self.heads[i],
                     kernel_shape=kernel_shape,
@@ -788,12 +770,11 @@ class SphericalSegformer(nn.Module):
                     grid_out=self.grid,
                     in_channels=self.embed_dims[i],
                     out_channels=self.embed_dims[i],
-                    hidden_channels=int(mlp_ratio * self.embed_dims[i]),
                     mlp_bias=True,
                     kernel_shape=kernel_shape,
                     basis_type=filter_basis_type,
                     conv_bias=False,
-                    activation=nn.GELU,
+                    activation=self.activation_function,
                     upsampling_method=upsampling_method,
                 )
             )

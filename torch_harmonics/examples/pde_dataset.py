@@ -130,13 +130,21 @@ class ShallowWaterDataset(torch.utils.data.Dataset):
         """
         Set the initial condition the samples are drawn from.
 
-        Does not update the normalization statistics computed at construction.
+        Keeps the normalization statistics computed at construction, so that a model trained on one
+        initial condition sees the others normalized alike.
 
         Parameters
         ----------
         ictype : str, optional
-            ``"random"`` or ``"galewsky"``, by default "random". The value is not validated here.
+            ``"random"`` or ``"galewsky"``, by default "random".
+
+        Raises
+        ------
+        ValueError
+            If ``ictype`` is neither.
         """
+        if ictype not in ("random", "galewsky"):
+            raise ValueError(f"initial_condition must be 'random' or 'galewsky', got {ictype!r}")
         self.ictype = ictype
 
     def set_num_examples(self, num_examples=32):
@@ -164,20 +172,6 @@ class ShallowWaterDataset(torch.utils.data.Dataset):
         return inp, tar
 
     def __getitem__(self, index):
-
-        # if self.stream is None:
-        #     self.stream = torch.cuda.Stream()
-
-        # with torch.cuda.stream(self.stream):
-        #     with torch.inference_mode():
-        #         with torch.no_grad():
-        #             inp, tar = self._get_sample()
-
-        #             if self.normalize:
-        #                 inp = (inp - self.inp_mean) / torch.sqrt(self.inp_var)
-        #                 tar = (tar - self.inp_mean) / torch.sqrt(self.inp_var)
-
-        # self.stream.synchronize()
 
         with torch.inference_mode():
             with torch.no_grad():

@@ -42,23 +42,13 @@ from torch_harmonics.examples.models._layers import (
     LearnablePositionEmbedding,
     SequencePositionEmbedding,
     SpectralPositionEmbedding,
+    _compute_cutoff_radius,
     spectral_conv,
 )
-from torch_harmonics.filter_basis import get_filter_basis
 from torch_harmonics.grid import require_regular_grid
 
 
 # heuristic for finding theta_cutoff
-def _compute_cutoff_radius(nlat, kernel_shape, basis_type):
-    theta_cutoff_factor = {"piecewise linear": 0.5, "harmonic": 0.5, "zernike": math.sqrt(2.0)}
-    if basis_type not in theta_cutoff_factor:
-        # let the library reject an unknown or removed basis type with its own message, e.g. the
-        # replacement of "morlet", rather than with a KeyError here
-        get_filter_basis(kernel_shape, basis_type)
-
-    return (kernel_shape[0] + 1) * theta_cutoff_factor[basis_type] * math.pi / float(nlat - 1)
-
-
 class DiscreteContinuousEncoder(nn.Module):
     """
     Discrete-continuous encoder for spherical neural operators.
@@ -77,10 +67,10 @@ class DiscreteContinuousEncoder(nn.Module):
         Number of input channels, by default 2
     out_chans : int, optional
         Number of output channels, by default 2
-    kernel_shape : tuple of int, optional
-        Kernel shape of the filter basis, by default (3, 3)
+    kernel_shape : int or tuple of int, optional
+        Kernel shape of the filter basis, by default (3, 3); an int for ``"zernike"``
     basis_type : str, optional
-        Filter basis type: ``"piecewise linear"``, ``"harmonic"`` or ``"zernike"``, by default "harmonic"
+        Filter basis type: ``"piecewise linear"``, ``"harmonic"``, ``"fourier-bessel"`` or ``"zernike"``, by default "harmonic"
     groups : int, optional
         Number of groups for grouped convolution, by default 1
     bias : bool, optional
@@ -145,7 +135,8 @@ class DiscreteContinuousDecoder(nn.Module):
     Upsamples from ``grid_in`` to ``grid_out``, by a spherical harmonic transform round trip or by
     :class:`~torch_harmonics.ResampleS2` interpolation, followed by a
     :class:`~torch_harmonics.DiscreteContinuousConvS2` on ``grid_out``. The cutoff radius of the filters
-    is set by a heuristic from ``grid_in.nlat``, ``kernel_shape`` and ``basis_type``.
+    is set by a heuristic from ``grid_in.nlat``, ``kernel_shape`` and ``basis_type``: sized on the coarse input
+    grid, whose resolution is all the upsampled field carries, although the convolution runs on ``grid_out``.
 
     Parameters
     ----------
@@ -157,14 +148,14 @@ class DiscreteContinuousDecoder(nn.Module):
         Number of input channels, by default 2
     out_chans : int, optional
         Number of output channels, by default 2
-    kernel_shape : tuple of int, optional
-        Kernel shape of the filter basis, by default (3, 3)
+    kernel_shape : int or tuple of int, optional
+        Kernel shape of the filter basis, by default (3, 3); an int for ``"zernike"``
     basis_type : str, optional
-        Filter basis type: ``"piecewise linear"``, ``"harmonic"`` or ``"zernike"``, by default "harmonic"
+        Filter basis type: ``"piecewise linear"``, ``"harmonic"``, ``"fourier-bessel"`` or ``"zernike"``, by default "harmonic"
     groups : int, optional
         Number of groups for grouped convolution, by default 1
     bias : bool, optional
-        Unused: the convolution has no bias regardless of this flag, by default False
+        Whether the convolution learns a bias, by default False
     upsample_sht : bool, optional
         Whether to upsample with ``ISHT(SHT(x))`` at the full resolution of ``grid_in``; otherwise with
         bilinear interpolation by :class:`~torch_harmonics.ResampleS2`, by default False
@@ -201,7 +192,8 @@ class DiscreteContinuousDecoder(nn.Module):
             kernel_shape=kernel_shape,
             basis_type=basis_type,
             groups=groups,
-            bias=False,
+            bias=bias,
+            # the support is sized on the coarse input grid: the upsampled field carries only its resolution
             theta_cutoff=_compute_cutoff_radius(grid_in.nlat, kernel_shape, basis_type),
         )
 
@@ -275,12 +267,20 @@ class SphericalNeuralOperatorBlock(nn.Module):
         Skip connection around the whole block: ``"none"``, ``"identity"`` or ``"linear"`` (1x1 convolution), by default "identity"
     use_mlp : bool, optional
         Whether to apply an MLP after the convolution, by default True
-    disco_kernel_shape : tuple of int, optional
-        Kernel shape of the DISCO filter basis, by default (3, 3)
+    disco_kernel_shape : int or tuple of int, optional
+        Kernel shape of the DISCO filter basis, by default (3, 3); an int for ``"zernike"``
     disco_basis_type : str, optional
-        Filter basis type of the DISCO convolution: ``"piecewise linear"``, ``"harmonic"`` or ``"zernike"``, by default "harmonic"
+        Filter basis type of the DISCO convolution: ``"piecewise linear"``, ``"harmonic"``, ``"fourier-bessel"`` or ``"zernike"``, by default "harmonic"
     bias : bool, optional
         Whether the convolution learns a bias (a spectral bias for ``conv_type="global"``), by default False
+
+    Raises
+    ------
+    ValueError
+        If ``conv_type`` or a skip type is unknown, if an ``"identity"`` skip is requested with
+        ``input_dim != output_dim``, or if ``outer_skip="linear"`` without an MLP has ``input_dim != output_dim``.
+    NotImplementedError
+        If ``norm_layer`` is unknown.
     """
 
     def __init__(
@@ -358,7 +358,7 @@ class SphericalNeuralOperatorBlock(nn.Module):
         self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
 
         gain_factor = 1.0
-        if outer_skip == "linear" or inner_skip == "identity":
+        if outer_skip == "linear" or outer_skip == "identity":
             gain_factor /= 2.0
 
         if use_mlp == True:
@@ -374,6 +374,9 @@ class SphericalNeuralOperatorBlock(nn.Module):
             )
 
         if outer_skip == "linear":
+            # only the MLP maps the branch back to input_dim, the channels of the outer skip
+            if not use_mlp and input_dim != output_dim:
+                raise ValueError(f"outer_skip='linear' without an MLP requires input_dim == output_dim, got input_dim={input_dim}, output_dim={output_dim}")
             self.outer_skip = nn.Conv2d(input_dim, input_dim, 1, 1)
             torch.nn.init.normal_(self.outer_skip.weight, std=math.sqrt(gain_factor / input_dim))
         elif outer_skip == "identity":
@@ -454,12 +457,12 @@ class LocalSphericalNeuralOperator(nn.Module):
         Number of blocks, by default 4
     activation_function : str, optional
         Activation function: ``"relu"``, ``"gelu"`` or ``"identity"``, by default "gelu"
-    kernel_shape : tuple of int, optional
-        Kernel shape of the DISCO convolutions in the blocks, by default (3, 3)
-    encoder_kernel_shape : tuple of int, optional
-        Kernel shape of the DISCO convolutions in the encoder and decoder, by default (3, 3)
+    kernel_shape : int or tuple of int, optional
+        Kernel shape of the DISCO convolutions in the blocks, by default (3, 3); an int for ``"zernike"``
+    encoder_kernel_shape : int or tuple of int, optional
+        Kernel shape of the DISCO convolutions in the encoder and decoder, by default (3, 3); an int for ``"zernike"``
     filter_basis_type : str, optional
-        Filter basis type of all DISCO convolutions: ``"piecewise linear"``, ``"harmonic"`` or ``"zernike"``, by default "harmonic"
+        Filter basis type of all DISCO convolutions: ``"piecewise linear"``, ``"harmonic"``, ``"fourier-bessel"`` or ``"zernike"``, by default "harmonic"
     use_mlp : bool, optional
         Whether to use MLPs in the blocks, by default True
     mlp_ratio : float, optional
@@ -636,14 +639,15 @@ class LocalSphericalNeuralOperator(nn.Module):
     @torch.compiler.disable
     def no_weight_decay(self):
         """
-        Names of the parameters to exclude from weight decay.
+        Names of the parameters to exclude from weight decay: those of a learnable position embedding.
 
         Returns
         -------
         set of str
-            ``{"pos_embed", "cls_token"}``
+            Parameter names as :meth:`named_parameters` gives them, e.g. ``{"pos_embed.position_embeddings"}``;
+            empty for the fixed position embeddings or none.
         """
-        return {"pos_embed", "cls_token"}
+        return {f"pos_embed.{name}" for name, _ in self.pos_embed.named_parameters()}
 
     def forward_features(self, x):
         """
@@ -686,8 +690,7 @@ class LocalSphericalNeuralOperator(nn.Module):
 
         x = self.encoder(x)
 
-        if self.pos_embed is not None:
-            x = self.pos_embed(x)
+        x = self.pos_embed(x)
 
         x = self.forward_features(x)
 

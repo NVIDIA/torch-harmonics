@@ -149,6 +149,12 @@ class BaseMetricS2(nn.Module):
     mode : str, optional
         Averaging mode, ``"micro"`` or ``"macro"``, by default ``"micro"``. ``"micro"`` averages the counts over samples and classes before forming the score.
         ``"macro"`` averages the counts over samples, forms the score per class, sets classes with an undefined score to 0 and then averages over classes.
+        In ``"micro"`` mode, a batch in which every point is ignored has an undefined score, NaN.
+
+    Raises
+    ------
+    ValueError
+        If ``mode`` is neither ``"micro"`` nor ``"macro"``.
     """
 
     @_rejects_legacy_signature(
@@ -159,6 +165,8 @@ class BaseMetricS2(nn.Module):
         super().__init__()
 
         self.ignore_index = ignore_index
+        if mode not in ("micro", "macro"):
+            raise ValueError(f"mode must be 'micro' or 'macro', got {mode!r}")
         self.mode = mode
 
         # area weights. The masks below index a flattened (nlat, nlon) field, so this
@@ -221,6 +229,12 @@ class IntersectionOverUnionS2(BaseMetricS2):
     mode : str, optional
         Averaging mode, ``"micro"`` or ``"macro"``, by default ``"micro"``. ``"micro"`` averages the counts over samples and classes before forming the score.
         ``"macro"`` averages the counts over samples, forms the score per class, sets classes with an undefined score to 0 and then averages over classes.
+        In ``"micro"`` mode, a batch in which every point is ignored has an undefined score, NaN.
+
+    Raises
+    ------
+    ValueError
+        If ``mode`` is neither ``"micro"`` nor ``"macro"``.
     """
 
     @_rejects_legacy_signature(
@@ -284,6 +298,12 @@ class AccuracyS2(BaseMetricS2):
     mode : str, optional
         Averaging mode, ``"micro"`` or ``"macro"``, by default ``"micro"``. ``"micro"`` averages the counts over samples and classes before forming the score.
         ``"macro"`` averages the counts over samples, forms the score per class, sets classes with an undefined score to 0 and then averages over classes.
+        In ``"micro"`` mode, a batch in which every point is ignored has an undefined score, NaN.
+
+    Raises
+    ------
+    ValueError
+        If ``mode`` is neither ``"micro"`` nor ``"macro"``.
     """
 
     @_rejects_legacy_signature(

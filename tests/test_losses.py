@@ -291,6 +291,31 @@ class TestFocalLossS2(unittest.TestCase):
         self.assertEqual(torch.count_nonzero(gradient[:, :, 1:3, :]).item(), 0)
 
 
+class TestFocalLossS2Weighted(unittest.TestCase):
+    """The focusing factor uses the probability of the true class, which exp(-ce) is only without class weights and label smoothing."""
+
+    @parameterized.expand([("weights", torch.tensor([0.2, 1.0, 3.0], dtype=torch.float64), 0.0), ("smoothing", None, 0.1)])
+    def test_focusing_factor_uses_the_true_class_probability(self, _, class_weights, smooth):
+        generator = torch.Generator().manual_seed(25)
+        logits = torch.randn((2, 3, 6, 8), dtype=torch.float64, generator=generator)
+        target = torch.randint(0, 3, (2, 6, 8), generator=generator)
+        target[:, ::3, ::2] = -100
+        loss = FocalLossS2(as_grid("equiangular", nlat=6, nlon=8), weight=class_weights, smooth=smooth).double()
+
+        entropy = torch.nn.functional.cross_entropy(logits, target, weight=class_weights, reduction="none", ignore_index=-100, label_smoothing=smooth)
+        valid = target != -100
+        p_true = torch.softmax(logits, dim=1).gather(1, torch.where(valid, target, 0).unsqueeze(1)).squeeze(1)
+        alpha, gamma = 0.25, 2.0
+        expected = area_weighted_mean(loss.quad_weights, alpha * (1 - p_true) ** gamma * entropy).mean()
+        self.assertTrue(compare_tensors("focal loss with weights or smoothing", loss(logits, target, alpha=alpha, gamma=gamma), expected, atol=1e-12, rtol=1e-12))
+
+
+class TestModeValidation(unittest.TestCase):
+    def test_dice_refuses_an_unknown_mode(self):
+        with self.assertRaisesRegex(ValueError, "micro"):
+            DiceLossS2(as_grid("equiangular", nlat=6, nlon=8), mode="macr")
+
+
 class TestSphericalRegressionLosses(unittest.TestCase):
     """The SphericalLossBase family, which integrates a pointwise term over the sphere."""
 
