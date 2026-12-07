@@ -149,6 +149,20 @@ def full_state_dict(model):
     return state
 
 
+def load_full_state_dict(model, state):
+    """
+    Load a checkpoint of ``full_state_dict`` into the distributed model, on any process grid:
+    every rank keeps the degrees of the spectral weights its polar rank holds.
+    """
+    state = dict(state)
+    for name, module in model.named_modules():
+        if isinstance(module, thd.DistributedSpectralConvS2):
+            key = f"{name}.weight" if name else "weight"
+            start = sum(module.l_shapes[: module.comm_rank_polar])
+            state[key] = state[key][..., start : start + module.lmax_local]
+    model.load_state_dict(state)
+
+
 def main(steps=5, batch_size=2):
     device, data_group = setup()
     replica = dist.get_rank() // NUM_SPATIAL
@@ -160,9 +174,16 @@ def main(steps=5, batch_size=2):
     def tile(field):
         return field[..., shard.lat_offset : shard.lat_offset + shard.nlat, shard.lon_offset : shard.lon_offset + shard.nlon]
 
+    # the same initialization on every run; across the ranks, broadcast_parameters aligns it
+    torch.manual_seed(0)
     model = Model(grid).to(device)
     # parameters shared by several spatial ranks start alike on them ...
     thd.broadcast_parameters(model)
+    # resume from the checkpoint of an earlier run, on this process grid or any other
+    if os.path.exists("checkpoint.pt"):
+        load_full_state_dict(model, torch.load("checkpoint.pt"))
+        if dist.get_rank() == 0:
+            print("resuming from checkpoint.pt")
     # ... and DDP over the data-parallel group makes the replicas start alike and averages
     # their gradients in the backward pass
     model = DistributedDataParallel(model, process_group=data_group)

@@ -143,6 +143,20 @@ pyobject: full_state_dict
 ---
 ```
 
+The serial model loads this checkpoint as it is. A distributed model, on the same process
+grid or another one, has each rank keep its own piece of the split parameters:
+
+```{literalinclude} ../../examples/distributed/train_distributed.py
+---
+pyobject: load_full_state_dict
+---
+```
+
+The example resumes this way from the `checkpoint.pt` of an earlier run, before
+`DistributedDataParallel` is built. It saves only the model; a run that resumes its
+optimizer as well saves the optimizer's state the same way, with the state of the
+spectral weights gathered and split like the weights themselves.
+
 A field is assembled from the tiles the same way, for plotting or for saving a
 prediction:
 
