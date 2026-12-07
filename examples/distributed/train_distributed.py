@@ -196,6 +196,9 @@ def main(steps=5, batch_size=2):
     if dist.get_rank() == 0:
         print(f"prediction on the whole grid: {tuple(prediction.shape)}")
 
+    # wait for every rank before tearing down: the first rank hosts the rendezvous store, and
+    # ranks still shutting down on other nodes would find it gone if it exited first
+    dist.barrier()
     thd.finalize()
     dist.destroy_process_group()
 
