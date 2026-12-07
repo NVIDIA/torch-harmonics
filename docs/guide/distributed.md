@@ -1,7 +1,8 @@
 # Distributed spherical transforms
 
 This guide explains how to set up and use the distributed modules in
-`torch_harmonics.distributed`. All distributed operators partition
+`torch_harmonics.distributed`; {doc}`distributed_training` puts them together into a
+training run, with data parallelism on top. All distributed operators partition
 the sphere across a **2-D process grid** with a *polar* axis (latitudes) and an
 *azimuthal* axis (longitudes). Each rank, a GPU with NCCL or a CPU process with
 gloo, owns a contiguous tile of the sphere
