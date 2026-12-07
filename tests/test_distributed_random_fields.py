@@ -36,7 +36,7 @@ import unittest
 
 import torch
 from parameterized import parameterized
-from testutils import compare_tensors, gather_tensor_hw, reduce_success, set_seed, setup_class_from_context, setup_module, teardown_module
+from testutils import compare_tensors, gather_tensor_spatial, reduce_success, set_seed, setup_class_from_context, setup_module, teardown_module
 
 import torch_harmonics as th
 import torch_harmonics.distributed as thd
@@ -73,35 +73,35 @@ class TestDistributedGaussianRandomField(unittest.TestCase):
     def _gather(self, tensor, isht):
         """The whole field from every rank's piece: ``(nlat, nlon)`` blocks, or bands of the pixel axis on HEALPix."""
         if isinstance(isht.grid, th.HealpixGrid):
-            return gather_tensor_hw(
+            return gather_tensor_spatial(
                 tensor,
-                hdim=-1,
-                wdim=-1,
-                hshapes=isht.pixel_shapes,
-                wshapes=[],
-                hsize=self.grid_size_h,
-                wsize=1,
-                hrank=self.hrank,
-                wrank=self.wrank,
-                hgroup=self.h_group,
-                wgroup=self.w_group,
+                lat_dim=-1,
+                lon_dim=-1,
+                polar_shapes=isht.pixel_shapes,
+                azimuth_shapes=[],
+                polar_size=self.grid_size_polar,
+                azimuth_size=1,
+                polar_rank=self.polar_rank,
+                azimuth_rank=self.azimuth_rank,
+                polar_group=self.polar_group,
+                azimuth_group=self.azimuth_group,
             )
-        return gather_tensor_hw(
+        return gather_tensor_spatial(
             tensor,
-            hdim=-2,
-            wdim=-1,
-            hshapes=isht.lat_shapes,
-            wshapes=isht.lon_shapes,
-            hsize=self.grid_size_h,
-            wsize=self.grid_size_w,
-            hrank=self.hrank,
-            wrank=self.wrank,
-            hgroup=self.h_group,
-            wgroup=self.w_group,
+            lat_dim=-2,
+            lon_dim=-1,
+            polar_shapes=isht.lat_shapes,
+            azimuth_shapes=isht.lon_shapes,
+            polar_size=self.grid_size_polar,
+            azimuth_size=self.grid_size_azimuth,
+            polar_rank=self.polar_rank,
+            azimuth_rank=self.azimuth_rank,
+            polar_group=self.polar_group,
+            azimuth_group=self.azimuth_group,
         )
 
     def _layers(self, grid_type, shape):
-        if grid_type == "healpix" and self.grid_size_w > 1:
+        if grid_type == "healpix" and self.grid_size_azimuth > 1:
             self.skipTest("HEALPix decomposes along latitude only")
         grid = _grid(grid_type, shape)
         return th.GaussianRandomFieldS2(grid, alpha=2.5, tau=5.0).to(self.device), thd.DistributedGaussianRandomFieldS2(grid, alpha=2.5, tau=5.0).to(self.device)
@@ -131,4 +131,4 @@ class TestDistributedGaussianRandomField(unittest.TestCase):
         """A rank's piece has its shard's shape."""
         _, distributed = self._layers("equiangular", (33, 64))
         isht = distributed.isht
-        self.assertEqual(tuple(distributed(2).shape), (2, isht.lat_shapes[self.hrank], isht.lon_shapes[self.wrank]))
+        self.assertEqual(tuple(distributed(2).shape), (2, isht.lat_shapes[self.polar_rank], isht.lon_shapes[self.azimuth_rank]))

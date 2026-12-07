@@ -108,9 +108,9 @@ class TestDistributedResampling(ShardedFieldMixin, unittest.TestCase):
     )
     def test_single_longitude_resampling(self, mode, nlon_out, verbose=False):
         """A single longitude matches serial resampling and keeps finite gradients."""
-        if self.grid_size_w != 1:
+        if self.grid_size_azimuth != 1:
             self.skipTest("a single longitude cannot be partitioned across multiple azimuth ranks")
-        if self.grid_size_h > 16:
+        if self.grid_size_polar > 16:
             self.skipTest("test grid has fewer input latitudes than polar ranks")
 
         set_seed(334)
@@ -238,7 +238,7 @@ class TestDistributedResampling(ShardedFieldMixin, unittest.TestCase):
     )
     def test_healpix_refuses_an_azimuthal_decomposition(self, grid_in, grid_out):
         """A HEALPix grid on either side cannot be cut along the azimuth; the layer says so at construction."""
-        if self.grid_size_w == 1:
+        if self.grid_size_azimuth == 1:
             self.skipTest("needs an azimuth group of more than one rank")
         gin = make_grid(grid_in, (8,) if grid_in == "healpix" else (17, 32))
         gout = make_grid(grid_out, (8,) if grid_out == "healpix" else (17, 32))

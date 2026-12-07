@@ -207,8 +207,8 @@ class TestMyDistributedFeature(unittest.TestCase):
 ```
 
 `setup_class_from_context` sets `cls.device`, `cls.world_rank`,
-`cls.grid_size_h`, `cls.grid_size_w`, `cls.hrank`, `cls.wrank`,
-`cls.h_group`, `cls.w_group` on the class.
+`cls.grid_size_polar`, `cls.grid_size_azimuth`, `cls.polar_rank`, `cls.azimuth_rank`,
+`cls.polar_group`, `cls.azimuth_group` on the class.
 
 `disable_tf32()` is called in `setUpClass` for the same reason as serial tests.
 
@@ -254,31 +254,31 @@ igrad_local = inp_local.grad.clone()
 
 ### Gather helpers
 
-Use the `gather_tensor_hw` utility (from `testutils`) to gather distributed
+Use the `gather_tensor_spatial` utility (from `testutils`) to gather distributed
 tensors back to the full shape on all ranks:
 
 ```python
 def _split_helper(self, tensor):
-    return split_tensor_hw(tensor,
-        hdim=-2, wdim=-1,
-        hsize=self.grid_size_h, wsize=self.grid_size_w,
-        hrank=self.hrank, wrank=self.wrank)
+    return split_tensor_spatial(tensor,
+        lat_dim=-2, lon_dim=-1,
+        polar_size=self.grid_size_polar, azimuth_size=self.grid_size_azimuth,
+        polar_rank=self.polar_rank, azimuth_rank=self.azimuth_rank)
 
 def _gather_helper_fwd(self, tensor, conv_dist):
-    return gather_tensor_hw(tensor,
-        hdim=-2, wdim=-1,
-        hshapes=conv_dist.lat_out_shapes, wshapes=conv_dist.lon_out_shapes,
-        hsize=self.grid_size_h, wsize=self.grid_size_w,
-        hrank=self.hrank, wrank=self.wrank,
-        hgroup=self.h_group, wgroup=self.w_group)
+    return gather_tensor_spatial(tensor,
+        lat_dim=-2, lon_dim=-1,
+        polar_shapes=conv_dist.lat_out_shapes, azimuth_shapes=conv_dist.lon_out_shapes,
+        polar_size=self.grid_size_polar, azimuth_size=self.grid_size_azimuth,
+        polar_rank=self.polar_rank, azimuth_rank=self.azimuth_rank,
+        polar_group=self.polar_group, azimuth_group=self.azimuth_group)
 
 def _gather_helper_bwd(self, tensor, conv_dist):
-    return gather_tensor_hw(tensor,
-        hdim=-2, wdim=-1,
-        hshapes=conv_dist.lat_in_shapes, wshapes=conv_dist.lon_in_shapes,
-        hsize=self.grid_size_h, wsize=self.grid_size_w,
-        hrank=self.hrank, wrank=self.wrank,
-        hgroup=self.h_group, wgroup=self.w_group)
+    return gather_tensor_spatial(tensor,
+        lat_dim=-2, lon_dim=-1,
+        polar_shapes=conv_dist.lat_in_shapes, azimuth_shapes=conv_dist.lon_in_shapes,
+        polar_size=self.grid_size_polar, azimuth_size=self.grid_size_azimuth,
+        polar_rank=self.polar_rank, azimuth_rank=self.azimuth_rank,
+        polar_group=self.polar_group, azimuth_group=self.azimuth_group)
 ```
 
 Use `_gather_helper_fwd` for output tensors (indexed by output spatial shape)
@@ -303,17 +303,13 @@ self.assertTrue(reduce_success(ok, self.device), "gradients")
 ### Weight gradient reductions for distributed layers
 
 Distributed layers compute parameter gradients as partial sums over the local
-spatial tile. To compare against the serial reference, all-reduce across the
-polar (h) and azimuth (w) groups independently:
+spatial tile. Complete them with `thd.reduce_parameter_gradients`, which sums each
+gradient over the ranks that share its parameter (the spatial group for replicated
+weights, the azimuth group for the spectral convolution's weights, none for the
+pieces each rank holds alone), as a training loop would:
 
 ```python
-def _allreduce_param_grad(self, tensor):
-    out = tensor.clone()
-    if self.grid_size_h > 1:
-        dist.all_reduce(out, group=self.h_group)
-    if self.grid_size_w > 1:
-        dist.all_reduce(out, group=self.w_group)
-    return out
+thd.reduce_parameter_gradients(conv_dist)
 ```
 
 Then compare:
@@ -321,11 +317,13 @@ Then compare:
 param_tol = 1000.0 if not is_amp else 10.0   # param grads accumulate more noise
 pg_atol, pg_rtol = atol * param_tol, rtol * param_tol
 if conv_dist.weight.grad is not None:
-    wgrad = self._allreduce_param_grad(conv_dist.weight.grad)
-    ok = compare_tensors("weight grad", conv_local.weight.grad, wgrad,
+    ok = compare_tensors("weight grad", conv_local.weight.grad, conv_dist.weight.grad,
                          atol=pg_atol, rtol=pg_rtol, verbose=verbose)
     self.assertTrue(reduce_success(ok, self.device), "weight grad")
 ```
+
+A gradient taken with `torch.autograd.grad` (double backward) is not in `.grad`:
+put it there first, then reduce.
 
 The tighter tolerance factor for AMP is intentional: the base atol/rtol for
 fp16/bf16 is already 3–4 orders of magnitude looser than fp32, so multiplying

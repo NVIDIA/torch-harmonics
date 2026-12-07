@@ -852,22 +852,22 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         self.skip_unless_decomposable(grid)
         attn = thd.DistributedNeighborhoodAttentionS2(grid, grid, in_channels=4)
         halo = attn.halo
-        if self.hrank == 0:
+        if self.polar_rank == 0:
             self.assertEqual(halo.recv_prev, 0)
-        if self.hrank == self.grid_size_h - 1:
+        if self.polar_rank == self.grid_size_polar - 1:
             self.assertEqual(halo.recv_next, 0)
         self.assertEqual((halo.pad_prev, halo.pad_next), (0, 0))
 
         # what this rank receives from its next neighbour is what that neighbour sends back
         sent = torch.tensor([halo.send_prev, halo.recv_next], device=self.device)
-        gathered = [torch.zeros_like(sent) for _ in range(self.grid_size_h)]
-        dist.all_gather(gathered, sent, group=self.h_group)
-        for r in range(self.grid_size_h - 1):
+        gathered = [torch.zeros_like(sent) for _ in range(self.grid_size_polar)]
+        dist.all_gather(gathered, sent, group=self.polar_group)
+        for r in range(self.grid_size_polar - 1):
             self.assertEqual(int(gathered[r][1]), int(gathered[r + 1][0]))
 
     def test_healpix_cutoff_too_wide_for_the_decomposition(self):
         """A neighbourhood reaching past the neighbouring bands is refused on every rank, at construction."""
-        if self.grid_size_h < 3:
+        if self.grid_size_polar < 3:
             self.skipTest("with fewer than three polar ranks every band is a neighbour")
         grid = th.HealpixGrid(nside=4)
         self.skip_unless_decomposable(grid)
@@ -877,7 +877,7 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
     @parameterized.expand([["healpix", "healpix"], ["healpix", "equiangular"], ["equiangular", "healpix"]], skip_on_empty=True)
     def test_healpix_refuses_an_azimuthal_decomposition(self, grid_in, grid_out):
         """A HEALPix grid on either side cannot be cut along the azimuth; the layer says so at construction."""
-        if self.grid_size_w == 1:
+        if self.grid_size_azimuth == 1:
             self.skipTest("needs an azimuth group of more than one rank")
         gin = make_grid(grid_in, (8,) if grid_in == "healpix" else (17, 32))
         gout = make_grid(grid_out, (8,) if grid_out == "healpix" else (17, 32))
@@ -925,9 +925,9 @@ class TestDistributedNeighborhoodAttention(ShardedFieldMixin, unittest.TestCase)
         if self._refuses_device(attn_dist):
             return
         # the second backward has to cross ranks through the halo exchange for this to test it
-        if self.grid_size_h > 1:
+        if self.grid_size_polar > 1:
             received = torch.tensor([attn_dist.halo.recv_prev + attn_dist.halo.recv_next], device=self.device)
-            dist.all_reduce(received, group=self.h_group)
+            dist.all_reduce(received, group=self.polar_group)
             self.assertGreater(int(received.item()), 0, "the halo receives no rows, so nothing crosses ranks")
         oracle_dtype = torch.float64 if autocast_dtype is None else param_dtype
         oracle = th.NeighborhoodAttentionS2(**args, optimized_kernel=optimized_kernel and autocast_dtype is not None).to(self.device, oracle_dtype)

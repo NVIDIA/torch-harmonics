@@ -308,7 +308,7 @@ GRID_POLAR=2 GRID_AZIMUTH=2 torchrun --nproc-per-node 4 --master-addr 127.0.0.1 
 Pass `--master-addr` and `--master-port` explicitly: on hosts whose hostname does not resolve,
 torchrun's default rendezvous never starts the workers.
 
-`tests/run_tests.sh -d --grid_size_lat 2 --grid_size_lon 2` launches the same through `mpirun`
+`tests/run_tests.sh -d --grid_size_polar 2 --grid_size_azimuth 2` launches the same through `mpirun`
 (Open MPI), but covers only the SHT, convolution, and resample suites. If you change distributed
 routines, run the tests for several combinations of grid sizes.
 

@@ -35,12 +35,12 @@ import torch
 from parameterized import parameterized
 from testutils import (
     compare_tensors,
-    gather_tensor_hw,
+    gather_tensor_spatial,
     reduce_success,
     set_seed,
     setup_class_from_context,
     setup_module,
-    split_tensor_hw,
+    split_tensor_spatial,
     teardown_module,
 )
 
@@ -71,21 +71,23 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
         setup_class_from_context(cls, _DIST_CTX)
 
     def _split_helper(self, tensor):
-        return split_tensor_hw(tensor, hdim=-2, wdim=-1, hsize=self.grid_size_h, wsize=self.grid_size_w, hrank=self.hrank, wrank=self.wrank)
+        return split_tensor_spatial(
+            tensor, lat_dim=-2, lon_dim=-1, polar_size=self.grid_size_polar, azimuth_size=self.grid_size_azimuth, polar_rank=self.polar_rank, azimuth_rank=self.azimuth_rank
+        )
 
     def _gather_helper_fwd(self, tensor, transform_dist):
-        tensor_gather = gather_tensor_hw(
+        tensor_gather = gather_tensor_spatial(
             tensor,
-            hdim=-2,
-            wdim=-1,
-            hshapes=transform_dist.l_shapes,
-            wshapes=transform_dist.m_shapes,
-            hsize=self.grid_size_h,
-            wsize=self.grid_size_w,
-            hrank=self.hrank,
-            wrank=self.wrank,
-            hgroup=self.h_group,
-            wgroup=self.w_group,
+            lat_dim=-2,
+            lon_dim=-1,
+            polar_shapes=transform_dist.l_shapes,
+            azimuth_shapes=transform_dist.m_shapes,
+            polar_size=self.grid_size_polar,
+            azimuth_size=self.grid_size_azimuth,
+            polar_rank=self.polar_rank,
+            azimuth_rank=self.azimuth_rank,
+            polar_group=self.polar_group,
+            azimuth_group=self.azimuth_group,
         )
 
         return tensor_gather
@@ -93,32 +95,32 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
     def _gather_helper_bwd(self, tensor, transform_dist):
         """Gather a spatial field: ``(nlat, nlon)`` blocks on a regular grid, bands of the pixel axis on HEALPix."""
         if isinstance(transform_dist.grid, th.HealpixGrid):
-            return gather_tensor_hw(
+            return gather_tensor_spatial(
                 tensor,
-                hdim=-1,
-                wdim=-1,
-                hshapes=transform_dist.pixel_shapes,
-                wshapes=[],
-                hsize=self.grid_size_h,
-                wsize=1,
-                hrank=self.hrank,
-                wrank=self.wrank,
-                hgroup=self.h_group,
-                wgroup=self.w_group,
+                lat_dim=-1,
+                lon_dim=-1,
+                polar_shapes=transform_dist.pixel_shapes,
+                azimuth_shapes=[],
+                polar_size=self.grid_size_polar,
+                azimuth_size=1,
+                polar_rank=self.polar_rank,
+                azimuth_rank=self.azimuth_rank,
+                polar_group=self.polar_group,
+                azimuth_group=self.azimuth_group,
             )
 
-        tensor_gather = gather_tensor_hw(
+        tensor_gather = gather_tensor_spatial(
             tensor,
-            hdim=-2,
-            wdim=-1,
-            hshapes=transform_dist.lat_shapes,
-            wshapes=transform_dist.lon_shapes,
-            hsize=self.grid_size_h,
-            wsize=self.grid_size_w,
-            hrank=self.hrank,
-            wrank=self.wrank,
-            hgroup=self.h_group,
-            wgroup=self.w_group,
+            lat_dim=-2,
+            lon_dim=-1,
+            polar_shapes=transform_dist.lat_shapes,
+            azimuth_shapes=transform_dist.lon_shapes,
+            polar_size=self.grid_size_polar,
+            azimuth_size=self.grid_size_azimuth,
+            polar_rank=self.polar_rank,
+            azimuth_rank=self.azimuth_rank,
+            polar_group=self.polar_group,
+            azimuth_group=self.azimuth_group,
         )
 
         return tensor_gather
@@ -126,7 +128,7 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
     def _split_spatial(self, tensor, transform_dist):
         """This rank's piece of a spatial field: its ``(nlat, nlon)`` block, or on HEALPix its band of rings, a slice of the pixel axis."""
         if isinstance(transform_dist.grid, th.HealpixGrid):
-            return torch.split(tensor, transform_dist.pixel_shapes, dim=-1)[self.hrank].contiguous()
+            return torch.split(tensor, transform_dist.pixel_shapes, dim=-1)[self.polar_rank].contiguous()
         return self._split_helper(tensor)
 
     @parameterized.expand(
@@ -147,7 +149,7 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
         """Uneven shards, padded channels and masked high-bandlimit analysis, with either polar exchange."""
         grid = th.as_grid(geometry, nlat=17, nlon=33)
         serial = (th.RealVectorSHT if vector else th.RealSHT)(grid, lmax=lmax, mmax=mmax, lmmax=lmmax).to(self.device, dtype)
-        if mmax < self.grid_size_w:
+        if mmax < self.grid_size_azimuth:
             # Existing distributed partitions require a nonempty order shard.
             with self.assertRaises(RuntimeError):
                 (thd.DistributedRealVectorSHT if vector else thd.DistributedRealSHT)(grid, lmax=lmax, mmax=mmax, lmmax=lmmax, polar_exchange=polar_exchange)
@@ -158,7 +160,7 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
         self.assertTrue(distributed._extended_folded)
         # the folded projection of this rank's orders, on its own latitudes, or on all of them
         # when they are transposed in
-        transposed = polar_exchange == "transpose" and self.grid_size_h > 1
+        transposed = polar_exchange == "transpose" and self.grid_size_polar > 1
         kmin, kmax = (0, grid.nlat) if transposed else (distributed.lat_offset, distributed.lat_offset + distributed.nlat_local)
         block = serial.weights[..., distributed.mmax_offset : distributed.mmax_offset + distributed.mmax_local, :, kmin:kmax]
         # a rank's blocks cover fewer orders than the serial ones, which changes the roundoff of
@@ -192,9 +194,9 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
             patch.object(implementation, "reduce_from_scatter_to_polar_region", wraps=implementation.reduce_from_scatter_to_polar_region) as reduction,
         ):
             local = distributed(self._split_helper(spatial))
-            self.assertEqual(transpose.call_count, 2 if self.grid_size_w > 1 else 0)
+            self.assertEqual(transpose.call_count, 2 if self.grid_size_azimuth > 1 else 0)
             self.assertEqual(polar_transpose.call_count, 2 if transposed else 0)
-            self.assertEqual(reduction.call_count, 1 if self.grid_size_h > 1 and not transposed else 0)
+            self.assertEqual(reduction.call_count, 1 if self.grid_size_polar > 1 and not transposed else 0)
         actual = self._gather_helper_fwd(local, distributed)
         expected = torch.zeros_like(actual)
         if mmax and (lmmax is None or l < lmmax):
@@ -636,19 +638,19 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
 
         # offsets are recomputed here from the per-rank shape lists rather than read off the
         # transform, so a wrong offset in the construction is not masked by reusing it
-        lat_off = sum(fwd_dist.lat_shapes[: self.hrank])
-        lat_loc = fwd_dist.lat_shapes[self.hrank]
-        l_off = sum(inv_dist.l_shapes[: self.hrank])
-        l_loc = inv_dist.l_shapes[self.hrank]
-        m_off = sum(fwd_dist.m_shapes[: self.wrank])
-        m_loc = fwd_dist.m_shapes[self.wrank]
+        lat_off = sum(fwd_dist.lat_shapes[: self.polar_rank])
+        lat_loc = fwd_dist.lat_shapes[self.polar_rank]
+        l_off = sum(inv_dist.l_shapes[: self.polar_rank])
+        l_loc = inv_dist.l_shapes[self.polar_rank]
+        m_off = sum(fwd_dist.m_shapes[: self.azimuth_rank])
+        m_loc = fwd_dist.m_shapes[self.azimuth_rank]
 
         # forward: local orders, all degrees, local latitudes -- (..., m, l, k)
         got = getattr(fwd_dist, fwd_buf)
         ref = getattr(fwd_local, fwd_buf)[..., m_off : m_off + m_loc, :, lat_off : lat_off + lat_loc]
 
         if verbose:
-            print(f"forward block on rank ({self.hrank},{self.wrank}): {tuple(got.shape)} vs {tuple(ref.shape)}")
+            print(f"forward block on rank ({self.polar_rank},{self.azimuth_rank}): {tuple(got.shape)} vs {tuple(ref.shape)}")
 
         self.assertEqual(tuple(got.shape), tuple(ref.shape), "forward block shape")
         ok = compare_tensors("forward legendre block", got, ref.contiguous(), atol=1e-14, rtol=1e-14, verbose=verbose)
@@ -704,7 +706,7 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
 
         crossed = cls(grid, block_size=3, polar_exchange="transpose" if polar_exchange == "reduce-scatter" else "reduce-scatter").to(self.device)
         shared = [getattr(crossed, name) is table for name, table in zip(crossed._block_names, tables)]
-        self.assertEqual(shared, [self.grid_size_h == 1] * len(tables))
+        self.assertEqual(shared, [self.grid_size_polar == 1] * len(tables))
 
     @parameterized.expand(
         [
@@ -891,7 +893,7 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
         skip_on_empty=True,
     )
     def test_distributed_sht_healpix(self, nside, lmax, batch_size, num_chan, vector, atol, rtol, mmax=None, lmmax=None, dtype=torch.float32, iter=0, verbose=True):
-        if self.grid_size_w > 1:
+        if self.grid_size_azimuth > 1:
             self.skipTest("HEALPix decomposes along latitude only")
         self._check_distributed_sht(th.HealpixGrid(nside=nside), lmax, batch_size, num_chan, vector, atol, rtol, mmax, lmmax, dtype, verbose, iter=iter)
 
@@ -915,7 +917,7 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
         skip_on_empty=True,
     )
     def test_distributed_isht_healpix(self, nside, lmax, batch_size, num_chan, vector, atol, rtol, mmax=None, lmmax=None, dtype=torch.float32, verbose=True):
-        if self.grid_size_w > 1:
+        if self.grid_size_azimuth > 1:
             self.skipTest("HEALPix decomposes along latitude only")
         self._check_distributed_isht(th.HealpixGrid(nside=nside), lmax, batch_size, num_chan, vector, atol, rtol, mmax, lmmax, dtype, verbose)
 
@@ -936,7 +938,7 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
         The synthesis reduce-scatter splits the rings by pixel count, not evenly, and its adjoint
         is an all-gather whose own adjoint must scatter back by the same shapes.
         """
-        if self.grid_size_w > 1:
+        if self.grid_size_azimuth > 1:
             self.skipTest("HEALPix decomposes along latitude only")
         self._check_distributed_sht_double_backward(th.HealpixGrid(nside=nside), vector, inverse, verbose)
 
@@ -953,7 +955,7 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
     )
     def test_distributed_sht_healpix_transpose(self, nside, lmax, batch_size, num_chan, vector, atol, rtol, mmax=None, lmmax=None, dtype=torch.float32, iter=0, verbose=True):
         """The transposes on bands of rings split by pixel count rather than evenly."""
-        if self.grid_size_w > 1:
+        if self.grid_size_azimuth > 1:
             self.skipTest("HEALPix decomposes along latitude only")
         grid = th.HealpixGrid(nside=nside)
         self._check_distributed_sht(grid, lmax, batch_size, num_chan, vector, atol, rtol, mmax, lmmax, dtype, verbose, iter=iter, polar_exchange="transpose")
@@ -984,7 +986,7 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
         Only meaningful on CUDA: CPU autocast runs torch.view_as_complex in float32, so on gloo
         the distributed transform assembled bfloat16 parts even before it handled them itself.
         """
-        if grid_type == "healpix" and self.grid_size_w > 1:
+        if grid_type == "healpix" and self.grid_size_azimuth > 1:
             self.skipTest("HEALPix decomposes along latitude only")
         set_seed(333)
         grid = th.HealpixGrid(nside=shape[0]) if grid_type == "healpix" else th.as_grid(grid_type, nlat=shape[0], nlon=shape[1])
@@ -1033,7 +1035,7 @@ class TestDistributedSphericalHarmonicTransform(unittest.TestCase):
     @parameterized.expand([[name] for name in ("DistributedRealSHT", "DistributedInverseRealSHT", "DistributedRealVectorSHT", "DistributedInverseRealVectorSHT")])
     def test_healpix_refuses_an_azimuthal_decomposition(self, cls_name):
         """Rings differ in length, so there is no longitude axis to split: the transform says so at construction."""
-        if self.grid_size_w == 1:
+        if self.grid_size_azimuth == 1:
             self.skipTest("needs an azimuth group of more than one rank")
         with self.assertRaises(NotImplementedError):
             getattr(thd, cls_name)(th.HealpixGrid(nside=8))

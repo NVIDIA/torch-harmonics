@@ -189,10 +189,10 @@ def process_grid():
 
 def setup_distributed_context(ctx):
     ctx.world_rank = world_rank()
-    ctx.grid_size_h, ctx.grid_size_w = process_grid()
+    ctx.grid_size_polar, ctx.grid_size_azimuth = process_grid()
     port = int(os.getenv("MASTER_PORT", "29501"))
     master_address = os.getenv("MASTER_ADDR", "localhost")
-    ctx.world_size = ctx.grid_size_h * ctx.grid_size_w
+    ctx.world_size = ctx.grid_size_polar * ctx.grid_size_azimuth
 
     # A launcher that sets WORLD_SIZE (torchrun, run_tests.sh) must start exactly one
     # process per grid cell; otherwise the process group can never form.
@@ -223,42 +223,40 @@ def setup_distributed_context(ctx):
         init_kwargs["device_id"] = ctx.device
     dist.init_process_group(**init_kwargs)
 
-    ctx.wrank = ctx.world_rank % ctx.grid_size_w
-    ctx.hrank = ctx.world_rank // ctx.grid_size_w
+    ctx.azimuth_rank = ctx.world_rank % ctx.grid_size_azimuth
+    ctx.polar_rank = ctx.world_rank // ctx.grid_size_azimuth
 
-    ctx.w_group = None
-    ctx.h_group = None
+    ctx.azimuth_group = None
+    ctx.polar_group = None
 
-    wgroups = []
-    for w in range(0, ctx.world_size, ctx.grid_size_w):
-        start = w
-        end = w + ctx.grid_size_w
-        wgroups.append(list(range(start, end)))
+    azimuth_groups = []
+    for start in range(0, ctx.world_size, ctx.grid_size_azimuth):
+        azimuth_groups.append(list(range(start, start + ctx.grid_size_azimuth)))
 
     if ctx.world_rank == 0:
-        print("w-groups:", wgroups)
-    for grp in wgroups:
+        print("azimuth groups:", azimuth_groups)
+    for grp in azimuth_groups:
         if len(grp) == 1:
             continue
         tmp_group = dist.new_group(ranks=grp)
         if ctx.world_rank in grp:
-            ctx.w_group = tmp_group
+            ctx.azimuth_group = tmp_group
 
-    hgroups = [sorted(list(i)) for i in zip(*wgroups)]
+    polar_groups = [sorted(list(i)) for i in zip(*azimuth_groups)]
 
     if ctx.world_rank == 0:
-        print("h-groups:", hgroups)
-    for grp in hgroups:
+        print("polar groups:", polar_groups)
+    for grp in polar_groups:
         if len(grp) == 1:
             continue
         tmp_group = dist.new_group(ranks=grp)
         if ctx.world_rank in grp:
-            ctx.h_group = tmp_group
+            ctx.polar_group = tmp_group
 
     if ctx.world_rank == 0:
-        print(f"Running distributed tests on grid H x W = {ctx.grid_size_h} x {ctx.grid_size_w}")
+        print(f"Running distributed tests on a polar x azimuth grid of {ctx.grid_size_polar} x {ctx.grid_size_azimuth}")
 
-    thd.init(ctx.h_group, ctx.w_group)
+    thd.init(ctx.polar_group, ctx.azimuth_group)
 
     # gloo on a CPU-only host gives every rank a plain "cpu" device, whose index is
     # None -- set_device would reject it and take the whole module down at setup.
@@ -286,12 +284,12 @@ def setup_class_from_context(cls, ctx_dict):
 
     cls.device = ctx.device
     cls.world_rank = ctx.world_rank
-    cls.grid_size_h = ctx.grid_size_h
-    cls.grid_size_w = ctx.grid_size_w
-    cls.h_group = ctx.h_group
-    cls.w_group = ctx.w_group
-    cls.hrank = ctx.hrank
-    cls.wrank = ctx.wrank
+    cls.grid_size_polar = ctx.grid_size_polar
+    cls.grid_size_azimuth = ctx.grid_size_azimuth
+    cls.polar_group = ctx.polar_group
+    cls.azimuth_group = ctx.azimuth_group
+    cls.polar_rank = ctx.polar_rank
+    cls.azimuth_rank = ctx.azimuth_rank
 
 
 def setup_module(ctx_dict={}):
@@ -322,11 +320,11 @@ def split_tensor_dim(tensor, dim=-2, dimsize=1, dimrank=0):
     return tensor_local
 
 
-def split_tensor_hw(tensor, hdim=-2, wdim=-1, hsize=1, wsize=1, hrank=0, wrank=0):
-    """Split tensor along height/width according to process grid ranks."""
+def split_tensor_spatial(tensor, lat_dim=-2, lon_dim=-1, polar_size=1, azimuth_size=1, polar_rank=0, azimuth_rank=0):
+    """Split ``tensor`` along its latitude and longitude dimensions into this rank's piece of the polar x azimuth grid."""
     with torch.no_grad():
-        tensor_local = split_tensor_dim(tensor, dim=wdim, dimsize=wsize, dimrank=wrank)
-        tensor_local = split_tensor_dim(tensor_local, dim=hdim, dimsize=hsize, dimrank=hrank)
+        tensor_local = split_tensor_dim(tensor, dim=lon_dim, dimsize=azimuth_size, dimrank=azimuth_rank)
+        tensor_local = split_tensor_dim(tensor_local, dim=lat_dim, dimsize=polar_size, dimrank=polar_rank)
 
     return tensor_local
 
@@ -367,15 +365,17 @@ def all_gather_tensors(tensor, group, dim=0, shapes=None):
     return gathered
 
 
-def gather_tensor_hw(tensor, hdim=-2, wdim=-1, hshapes=[], wshapes=[], hsize=1, wsize=1, hrank=0, wrank=0, hgroup=None, wgroup=None):
-    """Gather tensor along height/width according to process grid ranks and shapes."""
+def gather_tensor_spatial(
+    tensor, lat_dim=-2, lon_dim=-1, polar_shapes=[], azimuth_shapes=[], polar_size=1, azimuth_size=1, polar_rank=0, azimuth_rank=0, polar_group=None, azimuth_group=None
+):
+    """Gather the pieces of ``tensor`` along its latitude and longitude dimensions from the polar x azimuth grid, the inverse of :func:`split_tensor_spatial`."""
     with torch.no_grad():
         tensor = tensor.contiguous()
-        if wsize > 1:
-            tensor = torch.cat(all_gather_tensors(tensor, wgroup, dim=wdim, shapes=wshapes), dim=wdim)
+        if azimuth_size > 1:
+            tensor = torch.cat(all_gather_tensors(tensor, azimuth_group, dim=lon_dim, shapes=azimuth_shapes), dim=lon_dim)
 
-        if hsize > 1:
-            tensor = torch.cat(all_gather_tensors(tensor, hgroup, dim=hdim, shapes=hshapes), dim=hdim)
+        if polar_size > 1:
+            tensor = torch.cat(all_gather_tensors(tensor, polar_group, dim=lat_dim, shapes=polar_shapes), dim=lat_dim)
 
     return tensor
 
@@ -409,35 +409,37 @@ class ShardedFieldMixin:
 
     def skip_unless_decomposable(self, *grids):
         """HEALPix decomposes along latitude only; a layer on it refuses an azimuth group, which the refusal tests cover."""
-        if self.grid_size_w > 1 and any(isinstance(split_radial(g)[0], HealpixGrid) for g in grids):
+        if self.grid_size_azimuth > 1 and any(isinstance(split_radial(g)[0], HealpixGrid) for g in grids):
             self.skipTest("HEALPix decomposes along latitude only")
 
     def split_field(self, tensor, shard):
         """This rank's piece of a global field, as ``shard`` describes it."""
         if isinstance(shard.grid, HealpixGrid):
-            tensor_local = torch.split(tensor, list(shard.pixel_shapes), dim=-1)[self.hrank].contiguous()
+            tensor_local = torch.split(tensor, list(shard.pixel_shapes), dim=-1)[self.polar_rank].contiguous()
         else:
-            tensor_local = split_tensor_hw(tensor, hdim=-2, wdim=-1, hsize=self.grid_size_h, wsize=self.grid_size_w, hrank=self.hrank, wrank=self.wrank)
+            tensor_local = split_tensor_spatial(
+                tensor, lat_dim=-2, lon_dim=-1, polar_size=self.grid_size_polar, azimuth_size=self.grid_size_azimuth, polar_rank=self.polar_rank, azimuth_rank=self.azimuth_rank
+            )
         return tensor_local
 
     def gather_field(self, tensor, shard):
         """The global field from every rank's piece, as ``shard`` describes them."""
         if isinstance(shard.grid, HealpixGrid):
-            hdim, hshapes, wshapes, wsize = -1, list(shard.pixel_shapes), [], 1
+            lat_dim, polar_shapes, azimuth_shapes, azimuth_size = -1, list(shard.pixel_shapes), [], 1
         else:
-            hdim, hshapes, wshapes, wsize = -2, list(shard.lat_shapes), list(shard.lon_shapes), self.grid_size_w
-        return gather_tensor_hw(
+            lat_dim, polar_shapes, azimuth_shapes, azimuth_size = -2, list(shard.lat_shapes), list(shard.lon_shapes), self.grid_size_azimuth
+        return gather_tensor_spatial(
             tensor,
-            hdim=hdim,
-            wdim=-1,
-            hshapes=hshapes,
-            wshapes=wshapes,
-            hsize=self.grid_size_h,
-            wsize=wsize,
-            hrank=self.hrank,
-            wrank=self.wrank,
-            hgroup=self.h_group,
-            wgroup=self.w_group,
+            lat_dim=lat_dim,
+            lon_dim=-1,
+            polar_shapes=polar_shapes,
+            azimuth_shapes=azimuth_shapes,
+            polar_size=self.grid_size_polar,
+            azimuth_size=azimuth_size,
+            polar_rank=self.polar_rank,
+            azimuth_rank=self.azimuth_rank,
+            polar_group=self.polar_group,
+            azimuth_group=self.azimuth_group,
         )
 
 

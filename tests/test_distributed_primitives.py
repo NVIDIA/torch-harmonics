@@ -169,7 +169,7 @@ class TestDistributedScatterGather(unittest.TestCase):
             x_full,
             dim=split_dim,
             dimsize=comm_size,
-            dimrank=self.hrank,
+            dimrank=self.polar_rank,
         )
 
         x_local = scatter_to_polar_region(x_full, split_dim)
@@ -235,7 +235,7 @@ class TestDistributedTranspose(unittest.TestCase):
             x_full,
             dim=dim1,
             dimsize=comm_size,
-            dimrank=self.hrank,
+            dimrank=self.polar_rank,
         )
 
         x_transposed = distributed_transpose_polar(x_local, (dim0, dim1), dim1_shapes)
@@ -269,15 +269,15 @@ class TestDistributedTranspose(unittest.TestCase):
         g_full = torch.randn(B, C, H, W, device=self.device)
         dim0_shapes, dim1_shapes = skewed(x_full.shape[dim0]), skewed(x_full.shape[dim1])
 
-        x_local = torch.split(x_full, dim1_shapes, dim=dim1)[self.hrank].clone().requires_grad_(True)
+        x_local = torch.split(x_full, dim1_shapes, dim=dim1)[self.polar_rank].clone().requires_grad_(True)
         x_transposed = distributed_transpose_polar(x_local, (dim0, dim1), dim1_shapes, dim0_shapes)
 
         # forward: this rank holds its given chunk of dim0 and the whole of dim1
-        self.assertTrue(torch.equal(x_transposed, torch.split(x_full, dim0_shapes, dim=dim0)[self.hrank]))
+        self.assertTrue(torch.equal(x_transposed, torch.split(x_full, dim0_shapes, dim=dim0)[self.polar_rank]))
 
         # backward: the gradient goes back to the chunks of dim1 the input came in
-        (x_transposed * torch.split(g_full, dim0_shapes, dim=dim0)[self.hrank]).sum().backward()
-        self.assertTrue(torch.equal(x_local.grad, torch.split(g_full, dim1_shapes, dim=dim1)[self.hrank]))
+        (x_transposed * torch.split(g_full, dim0_shapes, dim=dim0)[self.polar_rank]).sum().backward()
+        self.assertTrue(torch.equal(x_local.grad, torch.split(g_full, dim1_shapes, dim=dim1)[self.polar_rank]))
 
 
 class TestDistributedReduce(unittest.TestCase):
@@ -335,8 +335,8 @@ class TestDistributedReduce(unittest.TestCase):
         set_seed(333)
 
         # Give each rank a distinct contribution so that a missing reduce is
-        # immediately visible: x_local = randn + hrank.
-        x_local = torch.randn(B, C, H, W, device=self.device) + float(self.hrank)
+        # immediately visible: x_local = randn + polar_rank.
+        x_local = torch.randn(B, C, H, W, device=self.device) + float(self.polar_rank)
 
         # --- Forward reference: gather-and-sum without using the primitive ---
         ref = self._polar_gather_sum(x_local)
@@ -370,7 +370,7 @@ class TestDistributedReduce(unittest.TestCase):
     def test_reduce_from_azimuth_region_fwd_bwd(self, B, C, H, W):
         set_seed(333)
 
-        x_local = torch.randn(B, C, H, W, device=self.device) + float(self.wrank)
+        x_local = torch.randn(B, C, H, W, device=self.device) + float(self.azimuth_rank)
 
         # --- Forward reference ---
         ref = self._azimuth_gather_sum(x_local)
@@ -490,16 +490,16 @@ class TestReduceScatter(unittest.TestCase):
         set_seed(333)
         polar_size = thd.polar_group_size()
 
-        # x_local shape is identical on all ranks; the +hrank offset makes
+        # x_local shape is identical on all ranks; the +polar_rank offset makes
         # the per-rank contribution distinguishable so a missing reduce
         # can't hide.
-        x_local = torch.randn(B, C, H, W, device=self.device) + float(self.hrank)
+        x_local = torch.randn(B, C, H, W, device=self.device) + float(self.polar_rank)
 
         ndim = x_local.dim()
         dim = split_dim if split_dim >= 0 else ndim + split_dim
 
         expected_shapes = compute_split_shapes(x_local.shape[dim], polar_size)
-        my_expected = expected_shapes[self.hrank]
+        my_expected = expected_shapes[self.polar_rank]
 
         # Forward reference: gather-and-sum, then slice my own chunk.
         if polar_size > 1:
@@ -511,7 +511,7 @@ class TestReduceScatter(unittest.TestCase):
         for s in expected_shapes:
             offsets.append(offsets[-1] + s)
         slicer = [slice(None)] * ndim
-        slicer[dim] = slice(offsets[self.hrank], offsets[self.hrank + 1])
+        slicer[dim] = slice(offsets[self.polar_rank], offsets[self.polar_rank + 1])
         ref = x_full[tuple(slicer)].contiguous()
 
         x = x_local.clone().requires_grad_(True)
@@ -570,13 +570,13 @@ class TestReduceScatter(unittest.TestCase):
         set_seed(333)
         az_size = thd.azimuth_group_size()
 
-        x_local = torch.randn(B, C, H, W, device=self.device) + float(self.wrank)
+        x_local = torch.randn(B, C, H, W, device=self.device) + float(self.azimuth_rank)
 
         ndim = x_local.dim()
         dim = split_dim if split_dim >= 0 else ndim + split_dim
 
         expected_shapes = compute_split_shapes(x_local.shape[dim], az_size)
-        my_expected = expected_shapes[self.wrank]
+        my_expected = expected_shapes[self.azimuth_rank]
 
         if az_size > 1:
             x_full = torch.stack(all_gather_tensors(x_local, thd.azimuth_group()), dim=0).sum(dim=0)
@@ -587,7 +587,7 @@ class TestReduceScatter(unittest.TestCase):
         for s in expected_shapes:
             offsets.append(offsets[-1] + s)
         slicer = [slice(None)] * ndim
-        slicer[dim] = slice(offsets[self.wrank], offsets[self.wrank + 1])
+        slicer[dim] = slice(offsets[self.azimuth_rank], offsets[self.azimuth_rank + 1])
         ref = x_full[tuple(slicer)].contiguous()
 
         x = x_local.clone().requires_grad_(True)
@@ -1216,7 +1216,7 @@ class TestDoubleBackward(unittest.TestCase):
         setup_class_from_context(cls, _DIST_CTX)
 
     def _shard_lat(self, t):
-        return split_tensor_dim(t, dim=-2, dimsize=thd.polar_group_size(), dimrank=self.hrank)
+        return split_tensor_dim(t, dim=-2, dimsize=thd.polar_group_size(), dimrank=self.polar_rank)
 
     def _shard_lon(self, t, group_size, rank):
         return split_tensor_dim(t, dim=-1, dimsize=group_size, dimrank=rank)
@@ -1277,7 +1277,7 @@ class TestDoubleBackward(unittest.TestCase):
             return sum(torch.sum(torch.tanh(_mix_lat(a[r], x @ p))) for r in range(size))
 
         def loss_dist(x):
-            return reduce_from_polar_region(torch.sum(torch.tanh(_mix_lat(a[self.hrank], copy_to_polar_region(x @ p)))))
+            return reduce_from_polar_region(torch.sum(torch.tanh(_mix_lat(a[self.polar_rank], copy_to_polar_region(x @ p)))))
 
         self._check("copy_to_polar_region", x, lambda t: t, loss_serial, loss_dist, lambda t: t, dtype, thd.polar_group_size(), verbose)
 
@@ -1294,7 +1294,7 @@ class TestDoubleBackward(unittest.TestCase):
             return sum(torch.sum(torch.tanh(((x @ p) @ a[r]))) for r in range(size))
 
         def loss_dist(x):
-            return reduce_from_azimuth_region(torch.sum(torch.tanh((copy_to_azimuth_region(x @ p) @ a[self.wrank]))))
+            return reduce_from_azimuth_region(torch.sum(torch.tanh((copy_to_azimuth_region(x @ p) @ a[self.azimuth_rank]))))
 
         self._check("copy_to_azimuth_region", x, lambda t: t, loss_serial, loss_dist, lambda t: t, dtype, thd.azimuth_group_size(), verbose)
 
@@ -1347,7 +1347,7 @@ class TestDoubleBackward(unittest.TestCase):
         def loss_dist(x):
             return torch.sum(torch.tanh(_mix_lat(m, reduce_from_polar_region(x @ p))))
 
-        self._check("reduce_from_polar_region", x, lambda t: t[self.hrank], loss_serial, loss_dist, reduce_from_polar_region, dtype, thd.polar_group_size(), verbose)
+        self._check("reduce_from_polar_region", x, lambda t: t[self.polar_rank], loss_serial, loss_dist, reduce_from_polar_region, dtype, thd.polar_group_size(), verbose)
 
     @parameterized.expand(_DOUBLE_BACKWARD_CASES, skip_on_empty=True)
     def test_reduce_from_azimuth_region(self, B, C, H, W, dtype, verbose=False):
@@ -1364,7 +1364,7 @@ class TestDoubleBackward(unittest.TestCase):
         def loss_dist(x):
             return torch.sum(torch.tanh((reduce_from_azimuth_region(x @ p) @ n)))
 
-        self._check("reduce_from_azimuth_region", x, lambda t: t[self.wrank], loss_serial, loss_dist, reduce_from_azimuth_region, dtype, thd.azimuth_group_size(), verbose)
+        self._check("reduce_from_azimuth_region", x, lambda t: t[self.azimuth_rank], loss_serial, loss_dist, reduce_from_azimuth_region, dtype, thd.azimuth_group_size(), verbose)
 
     @parameterized.expand(_DOUBLE_BACKWARD_CASES, skip_on_empty=True)
     def test_scatter_to_polar_region(self, B, C, H, W, dtype, verbose=False):
@@ -1414,7 +1414,7 @@ class TestDoubleBackward(unittest.TestCase):
             return c.sum() * torch.sum(torch.tanh(_mix_lat(m, x @ p)))
 
         def loss_dist(x):
-            return reduce_from_polar_region(c[self.hrank] * torch.sum(torch.tanh(_mix_lat(m, gather_from_copy_to_polar_region(x @ p, -2, shapes)))))
+            return reduce_from_polar_region(c[self.polar_rank] * torch.sum(torch.tanh(_mix_lat(m, gather_from_copy_to_polar_region(x @ p, -2, shapes)))))
 
         self._check("gather_from_copy_to_polar_region", x, self._shard_lat, loss_serial, loss_dist, reduce_from_polar_region, dtype, thd.polar_group_size(), verbose)
 
@@ -1426,7 +1426,7 @@ class TestDoubleBackward(unittest.TestCase):
         the backward's reduce-scatter has to return as they came.
         """
         set_seed(333)
-        size, rank = thd.azimuth_group_size(), self.wrank
+        size, rank = thd.azimuth_group_size(), self.azimuth_rank
         shapes = compute_split_shapes(W, size) if split == "natural" else [1] * (size - 1) + [W - (size - 1)]
         start = sum(shapes[:rank])
         x = self._randn(B, C, H, W, case_dtype=dtype)
@@ -1503,7 +1503,9 @@ class TestDoubleBackward(unittest.TestCase):
         def loss_dist(x):
             return reduce_from_polar_region(torch.sum(torch.tanh((reduce_from_scatter_to_polar_region(x @ p, -2) @ n))))
 
-        self._check("reduce_from_scatter_to_polar_region", x, lambda t: t[self.hrank], loss_serial, loss_dist, reduce_from_polar_region, dtype, thd.polar_group_size(), verbose)
+        self._check(
+            "reduce_from_scatter_to_polar_region", x, lambda t: t[self.polar_rank], loss_serial, loss_dist, reduce_from_polar_region, dtype, thd.polar_group_size(), verbose
+        )
 
     @parameterized.expand(_DOUBLE_BACKWARD_CASES, skip_on_empty=True)
     def test_reduce_from_scatter_to_azimuth_region(self, B, C, H, W, dtype, verbose=False):
@@ -1521,14 +1523,14 @@ class TestDoubleBackward(unittest.TestCase):
             return reduce_from_azimuth_region(torch.sum(torch.tanh(_mix_lat(m, reduce_from_scatter_to_azimuth_region(x @ p, -1)))))
 
         self._check(
-            "reduce_from_scatter_to_azimuth_region", x, lambda t: t[self.wrank], loss_serial, loss_dist, reduce_from_azimuth_region, dtype, thd.azimuth_group_size(), verbose
+            "reduce_from_scatter_to_azimuth_region", x, lambda t: t[self.azimuth_rank], loss_serial, loss_dist, reduce_from_azimuth_region, dtype, thd.azimuth_group_size(), verbose
         )
 
     @parameterized.expand(_DOUBLE_BACKWARD_CASES, skip_on_empty=True)
     def test_distributed_transpose_polar(self, B, C, H, W, dtype, verbose=False):
         """Longitude-sharded input mixed in latitude, transposed to latitude-sharded and mixed in longitude."""
         set_seed(333)
-        size, rank = thd.polar_group_size(), self.hrank
+        size, rank = thd.polar_group_size(), self.polar_rank
         x = self._randn(B, C, H, W, case_dtype=dtype)
         m = self._randn(H, H, case_dtype=dtype) / H**0.5
         n = self._randn(W, W, case_dtype=dtype) / W**0.5
@@ -1547,7 +1549,7 @@ class TestDoubleBackward(unittest.TestCase):
     def test_distributed_transpose_azimuth(self, B, C, H, W, dtype, verbose=False):
         """Longitude-sharded input mixed in latitude, transposed to latitude-sharded and mixed in longitude."""
         set_seed(333)
-        size, rank = thd.azimuth_group_size(), self.wrank
+        size, rank = thd.azimuth_group_size(), self.azimuth_rank
         x = self._randn(B, C, H, W, case_dtype=dtype)
         m = self._randn(H, H, case_dtype=dtype) / H**0.5
         n = self._randn(W, W, case_dtype=dtype) / W**0.5

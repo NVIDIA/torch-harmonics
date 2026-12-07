@@ -243,4 +243,4 @@ Key metrics to watch:
 - **DRAM utilisation** — should be low for typical model sizes (psi fits in L2).
 
 ### Distributed Benchmarks
-Write a small benchmark using mock communicators, imitating the actual communication pattern. Allow for splitting in latitude (h) and longitude(w). Only measure the serial custom kernel performance on the individual shards for the various precisions. This yields a floor for the expected kernel execution time.
+Write a small benchmark using mock communicators, imitating the actual communication pattern. Allow for splitting in latitude (polar ranks) and longitude (azimuth ranks). Only measure the serial custom kernel performance on the individual shards for the various precisions. This yields a floor for the expected kernel execution time.
