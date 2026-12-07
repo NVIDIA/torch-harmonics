@@ -386,8 +386,8 @@ class SphericalTransformer(nn.Module):
     """
     Spherical transformer model designed to approximate mappings from spherical signals to spherical signals.
 
-    A :class:`DiscreteContinuousEncoder` maps the input onto ``grid_internal``, a position embedding is applied, then
-    ``num_layers`` :class:`SphericalAttentionBlock` layers, and a :class:`DiscreteContinuousDecoder` maps back onto ``grid``.
+    A ``DiscreteContinuousEncoder`` maps the input onto ``grid_internal``, a position embedding is applied, then
+    ``num_layers`` ``SphericalAttentionBlock`` layers, and a ``DiscreteContinuousDecoder`` maps back onto ``grid``.
 
     Parameters
     ----------
@@ -577,7 +577,7 @@ class SphericalTransformer(nn.Module):
         Returns
         -------
         set of str
-            Parameter names as :meth:`named_parameters` gives them, e.g. ``{"pos_embed.position_embeddings"}``;
+            Parameter names as :meth:`~torch.nn.Module.named_parameters` gives them, e.g. ``{"pos_embed.position_embeddings"}``;
             empty for the fixed position embeddings or none.
         """
         return {f"pos_embed.{name}" for name, _ in self.pos_embed.named_parameters()}

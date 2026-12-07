@@ -229,7 +229,7 @@ class SphericalNeuralOperatorBlock(nn.Module):
     library's :class:`~torch_harmonics.SpectralConvS2`.
 
     The block applies the convolution, a normalization, an optional inner skip, an optional MLP,
-    drop path, and an optional outer skip. Unlike :class:`SphericalFourierNeuralOperatorBlock`, the
+    drop path, and an optional outer skip. Unlike ``SphericalFourierNeuralOperatorBlock``, the
     skips take the input as it is, so ``grid_in`` and ``grid_out`` must be the same grid when a skip is used.
 
     Parameters
@@ -433,9 +433,9 @@ class LocalSphericalNeuralOperator(nn.Module):
 
     The architecture is based on the Spherical Fourier Neural Operator :cite:`Bonev2023` and adds local
     integral operators, DISCO convolutions, both in the blocks and in the encoder and decoder. A
-    :class:`DiscreteContinuousEncoder` maps the input onto ``grid_internal``, a stack of
-    :class:`SphericalNeuralOperatorBlock` processes it, every ``sfno_block_frequency``-th of them with a
-    spectral convolution and the others with a DISCO convolution, and a :class:`DiscreteContinuousDecoder`
+    ``DiscreteContinuousEncoder`` maps the input onto ``grid_internal``, a stack of
+    ``SphericalNeuralOperatorBlock`` processes it, every ``sfno_block_frequency``-th of them with a
+    spectral convolution and the others with a DISCO convolution, and a ``DiscreteContinuousDecoder``
     maps the result back onto ``grid``.
 
     Parameters
@@ -644,7 +644,7 @@ class LocalSphericalNeuralOperator(nn.Module):
         Returns
         -------
         set of str
-            Parameter names as :meth:`named_parameters` gives them, e.g. ``{"pos_embed.position_embeddings"}``;
+            Parameter names as :meth:`~torch.nn.Module.named_parameters` gives them, e.g. ``{"pos_embed.position_embeddings"}``;
             empty for the fixed position embeddings or none.
         """
         return {f"pos_embed.{name}" for name, _ in self.pos_embed.named_parameters()}
