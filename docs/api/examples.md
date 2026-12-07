@@ -37,8 +37,9 @@ or more internal grids for its stages.
 
 ## PDE solvers and datasets
 
-Spectral solvers on the sphere, which generate the training data of the shallow water
-and Poisson examples, and the datasets that wrap them.
+Spectral solvers on the sphere for the shallow water equations, the Allen-Cahn and
+Ginzburg-Landau reaction-diffusion equations, and the radial Poisson equation, and the
+datasets that generate shallow water and Poisson training pairs from them.
 
 ```{eval-rst}
 .. currentmodule:: torch_harmonics.examples
