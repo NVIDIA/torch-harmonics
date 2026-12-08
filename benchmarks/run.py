@@ -49,7 +49,7 @@ import disco  # noqa: F401
 # trigger registration of all built-in entries
 import sht  # noqa: F401
 import torch
-from bench import BenchmarkResult, get_entries, run_entry
+from bench import BenchmarkResult, SkipEntry, get_entries, run_entry
 
 # ------------------------------------------------------------------------------
 # Reference CSV
@@ -483,6 +483,11 @@ def main() -> int:
         print(f"  {entry.name} ...", end=" ", flush=True)
         try:
             result = run_entry(entry, warmup=args.warmup, iters=args.iters, skip_reference=not args.check_outputs, compile=args.compile)
+        except SkipEntry as e:
+            # an entry that cannot run as named here, such as a kernel this GPU or build lacks
+            print(f"skipped ({e})")
+            skipped.append((entry.name, str(e)))
+            continue
         except Exception as e:
             # a layer torch.compile cannot handle should not end the run
             if not args.compile:

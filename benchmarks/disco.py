@@ -31,7 +31,7 @@ import contextlib
 import os
 
 import torch
-from bench import EQUIANGULAR_GRID_1DEG, EQUIANGULAR_GRID_HDEG, EQUIANGULAR_GRID_QDEG, HEALPIX_GRID_NSIDE128, BenchmarkEntry, maybe_autocast, register
+from bench import EQUIANGULAR_GRID_1DEG, EQUIANGULAR_GRID_HDEG, EQUIANGULAR_GRID_QDEG, HEALPIX_GRID_NSIDE128, BenchmarkEntry, SkipEntry, maybe_autocast, register
 
 from torch_harmonics import DiscreteContinuousConvS2
 
@@ -77,7 +77,7 @@ def _disco_setup(batch, in_ch, out_ch, grid_in, grid_out, kernel_shape, basis_ty
                 conv = _build(device, module_dtype)
             if not took_it(conv):
                 # the runner reports this as a skip rather than timing the default kernels under this name
-                raise RuntimeError(f"{env_name}=1 left the layer on {conv.backend.name}; needs an H100 or B200 / GB200 and a 9.0a / 10.0a build")
+                raise SkipEntry(f"{env_name}=1 left the layer on {conv.backend.name}; needs an H100 or B200 / GB200 and a 9.0a / 10.0a build")
         x = torch.randn(batch, in_ch, *grid_in.shape, dtype=module_dtype, device=device, requires_grad=True)
         return {
             "conv": conv,
