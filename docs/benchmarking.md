@@ -33,6 +33,22 @@ iterations, 20 timed iterations) and prints a summary table.
 python benchmarks/run.py --name disco --device cuda
 ```
 
+### DISCO kernels that are off by default
+
+The frequency-space input gradient (`regular-fft`) and the Hankel/Toeplitz
+forward are switched off unless `TORCH_HARMONICS_DISCO_ENABLE_FFT_KERNEL` or
+`TORCH_HARMONICS_DISCO_ENABLE_HANKEL_KERNEL` allows them (see
+[Installation](install.md)), so the plain DISCO rows never time them. A few of
+the fp16 rows, the production shapes among them, have variants pinned to each:
+`<name>_fft` and `<name>_hankel`, each with its `_fused` variant, tagged `fft` and
+`hankel`. Each variant sets its variable while its layer is built and checks that
+the layer took the kernel. Where it did not, without an H100 or B200 / GB200 or
+the `9.0a` / `10.0a` build, the runner lists the row as skipped.
+
+```bash
+python benchmarks/run.py --tags fft hankel
+```
+
 ## Saving results
 
 Results can be saved to CSV or JSON for later comparison:
