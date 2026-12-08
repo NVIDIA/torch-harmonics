@@ -12,7 +12,8 @@ the library these pages describe.
 How to read them:
 
 - Times are in milliseconds, averaged over 20 iterations after 3 warm-up
-  iterations, on a single GPU, timed with CUDA events.
+  iterations. GPU rows run on a single GPU and are timed with CUDA events; CPU
+  rows are timed with `time.perf_counter()`.
 - `fwd` is the forward pass. `bwd` is the backward pass alone: the graph is rebuilt
   before each timed backward without being timed.
 - fp16 and bf16 rows run under `torch.autocast` with float32 parameters and inputs,
