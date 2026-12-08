@@ -2135,6 +2135,13 @@ class TestHankelForward(unittest.TestCase):
 
     device = torch.device("cuda")
 
+    def setUp(self):
+        # these tests expect the default backend, regular-kpacked: keep the opt-in regular-fft, which is tried
+        # first, off even where the environment of the run allows it (a test that wants it allows it itself)
+        env = mock.patch.dict(os.environ, {disco_backends.ENABLE_FFT_KERNEL: "0"})
+        env.start()
+        self.addCleanup(env.stop)
+
     def _conv(self, hankel, in_channels, out_channels, in_shape, out_shape, kernel_shape=(3, 3), fused=False):
         with mock.patch.dict(os.environ, {disco_backends.ENABLE_HANKEL_KERNEL: "1" if hankel else "0"}):
             set_seed(333)
@@ -2389,6 +2396,13 @@ class TestKpackedPath(unittest.TestCase):
     """Tests specific to the tensor-core kpacked forward, whose backward is the arc scatter."""
 
     device = torch.device("cuda")
+
+    def setUp(self):
+        # these tests expect the default backend, regular-kpacked: keep the opt-in regular-fft, which is tried
+        # first, off even where the environment of the run allows it (a test that wants it allows it itself)
+        env = mock.patch.dict(os.environ, {disco_backends.ENABLE_FFT_KERNEL: "0"})
+        env.start()
+        self.addCleanup(env.stop)
 
     def _make_conv(self, batch, channels, in_shape, out_shape=None, theta_cutoff=0.05, grid_in="legendre-gauss", grid_out="legendre-gauss", fused=False):
         if out_shape is None:
