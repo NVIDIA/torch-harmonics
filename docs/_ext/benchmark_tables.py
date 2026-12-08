@@ -50,6 +50,7 @@ _GRIDS = {
     "1deg": "1°",
     "hdeg": "0.5°",
     "qdeg": "0.25°",
+    "qhdeg": "0.25° → 0.5°",
     "h1deg": "0.5° → 1°",
     "1hdeg": "1° → 0.5°",
     "hpx128": "HEALPix 128",
@@ -119,8 +120,8 @@ def parse_name(name):
 
     row = {"op": op, "operation": label, "device": device, "dtype": _DTYPES[dtype], "variant": " · ".join(variant) or "eager", "base": rest}
     if op == "disco_prod":
-        # the layer name runs up to the batch token
-        i = next((i for i, t in enumerate(tokens) if re.fullmatch(r"b\d+", t)), None)
+        # the layer name runs up to the grid or, without one, the batch token
+        i = next((i for i, t in enumerate(tokens) if t in _GRIDS or re.fullmatch(r"b\d+", t)), None)
         if not i:
             return None
         row["layer"] = " ".join(tokens[:i])
