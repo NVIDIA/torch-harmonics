@@ -110,6 +110,15 @@ class Timer:
 # ------------------------------------------------------------------------------
 
 
+class SkipEntry(Exception):
+    """
+    Raised by an entry's setup when it cannot run as named on this machine.
+
+    The runner lists the entry as skipped, with the message as reason, and goes on with the
+    next one; any other exception from an entry ends the run.
+    """
+
+
 @dataclasses.dataclass
 class BenchmarkEntry:
     name: str

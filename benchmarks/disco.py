@@ -27,8 +27,11 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import contextlib
+import os
+
 import torch
-from bench import EQUIANGULAR_GRID_1DEG, EQUIANGULAR_GRID_HDEG, EQUIANGULAR_GRID_QDEG, HEALPIX_GRID_NSIDE128, BenchmarkEntry, maybe_autocast, register
+from bench import EQUIANGULAR_GRID_1DEG, EQUIANGULAR_GRID_HDEG, EQUIANGULAR_GRID_QDEG, HEALPIX_GRID_NSIDE128, BenchmarkEntry, SkipEntry, maybe_autocast, register
 
 from torch_harmonics import DiscreteContinuousConvS2
 
@@ -37,23 +40,44 @@ from torch_harmonics import DiscreteContinuousConvS2
 # ------------------------------------------------------------------------------
 
 
-def _disco_setup(batch, in_ch, out_ch, grid_in, grid_out, kernel_shape, basis_type, basis_norm_mode, theta_cutoff, optimized, groups, fused):
+#: the arch-specific kernels a benchmark can pin: the environment variable that allows each,
+#: and a check that the layer took it. Both are off by default, so the default rows never run them;
+#: a config names the ones to pin in ``kernels``.
+_KERNELS = {
+    "fft": ("TORCH_HARMONICS_DISCO_ENABLE_FFT_KERNEL", lambda conv: conv.backend.name == "regular-fft"),
+    "hankel": ("TORCH_HARMONICS_DISCO_ENABLE_HANKEL_KERNEL", lambda conv: getattr(getattr(conv.backend, "plan", None), "hankel_forward", False)),
+}
+
+
+@contextlib.contextmanager
+def _env(name, value):
+    """Set the environment variable ``name`` to ``value`` for the block, restoring it afterwards."""
+    old = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if old is None:
+            del os.environ[name]
+        else:
+            os.environ[name] = old
+
+
+def _disco_setup(batch, in_ch, out_ch, grid_in, grid_out, kernel_shape, basis_type, basis_norm_mode, theta_cutoff, optimized, groups, fused, kernel=None):
     def setup(device, dtype):
         use_autocast = dtype in (torch.float16, torch.bfloat16)
         module_dtype = torch.float32 if use_autocast else dtype
-        conv = DiscreteContinuousConvS2(
-            grid_in=grid_in,
-            grid_out=grid_out,
-            in_channels=in_ch,
-            out_channels=out_ch,
-            kernel_shape=kernel_shape,
-            basis_type=basis_type,
-            basis_norm_mode=basis_norm_mode,
-            groups=groups,
-            theta_cutoff=theta_cutoff,
-            optimized_kernel=optimized,
-            fused=fused,
-        ).to(device=device, dtype=module_dtype)
+        if kernel is None:
+            conv = _build(device, module_dtype)
+        else:
+            # the switch is read when the layer selects its backend, on construction and on
+            # the move to the device, so it must hold over both
+            env_name, took_it = _KERNELS[kernel]
+            with _env(env_name, "1"):
+                conv = _build(device, module_dtype)
+            if not took_it(conv):
+                # the runner reports this as a skip rather than timing the default kernels under this name
+                raise SkipEntry(f"{env_name}=1 left the layer on {conv.backend.name}; needs an H100 or B200 / GB200 and a 9.0a / 10.0a build")
         x = torch.randn(batch, in_ch, *grid_in.shape, dtype=module_dtype, device=device, requires_grad=True)
         return {
             "conv": conv,
@@ -70,6 +94,21 @@ def _disco_setup(batch, in_ch, out_ch, grid_in, grid_out, kernel_shape, basis_ty
             "theta_cutoff": theta_cutoff,
             "groups": groups,
         }
+
+    def _build(device, module_dtype):
+        return DiscreteContinuousConvS2(
+            grid_in=grid_in,
+            grid_out=grid_out,
+            in_channels=in_ch,
+            out_channels=out_ch,
+            kernel_shape=kernel_shape,
+            basis_type=basis_type,
+            basis_norm_mode=basis_norm_mode,
+            groups=groups,
+            theta_cutoff=theta_cutoff,
+            optimized_kernel=optimized,
+            fused=fused,
+        ).to(device=device, dtype=module_dtype)
 
     return setup
 
@@ -294,6 +333,7 @@ _DISCO_CONFIGS = [
         theta_cutoff=0.03,
         optimized=True,
         skip_correctness=False,
+        kernels=("fft", "hankel"),
         tags=["disco", "self", "large_channels"],
     ),
     dict(
@@ -501,6 +541,7 @@ _DISCO_CONFIGS = [
         theta_cutoff=0.03,
         optimized=True,
         skip_correctness=True,
+        kernels=("fft", "hankel"),
         tags=["disco", "self", "large_channels"],
     ),
     dict(
@@ -709,6 +750,7 @@ _DISCO_CONFIGS = [
         theta_cutoff=0.03,
         optimized=True,
         skip_correctness=True,
+        kernels=("fft", "hankel"),
         tags=["disco", "downsample", "large_channels"],
     ),
     dict(
@@ -953,6 +995,7 @@ _DISCO_CONFIGS = [
         optimized=True,
         groups=65,
         skip_correctness=True,
+        kernels=("fft", "hankel"),
         tags=["disco", "production", "encoder", "grouped", "fp16"],
     ),
     dict(
@@ -971,6 +1014,7 @@ _DISCO_CONFIGS = [
         optimized=True,
         groups=12,
         skip_correctness=True,
+        kernels=("fft", "hankel"),
         tags=["disco", "production", "aux_encoder", "grouped", "fp16"],
     ),
     dict(
@@ -989,6 +1033,7 @@ _DISCO_CONFIGS = [
         optimized=True,
         groups=65,
         skip_correctness=True,
+        kernels=("fft", "hankel"),
         tags=["disco", "production", "decoder", "grouped", "spatial_first_dgrad", "fp16"],
     ),
     dict(
@@ -1007,24 +1052,37 @@ _DISCO_CONFIGS = [
         optimized=True,
         groups=1,
         skip_correctness=True,
+        kernels=("fft", "hankel"),
         tags=["disco", "production", "local_conv", "large_channels", "fp16"],
     ),
 ]
 
 
 def _expanded_disco_configs(configs):
-    for cfg in configs:
-        base = dict(cfg)
-        base.setdefault("groups", 1)
-        base["fused"] = False
-        yield base
+    """
+    Each config as given, its fused variant, and for every kernel in its ``kernels`` a variant pinned to it.
 
-        if cfg.get("optimized", False):
-            fused = dict(base)
-            fused["name"] = f"{base['name']}_fused"
-            fused["fused"] = True
-            fused["tags"] = list(base["tags"]) + ["fused"]
-            yield fused
+    The pinned variants are named ``<name>_<kernel>`` (``_fused`` after that) and tagged with the kernel,
+    so ``--tags fft`` or ``--tags hankel`` runs them alone.
+    """
+    for cfg in configs:
+        for kernel in (None, *cfg.get("kernels", ())):
+            base = dict(cfg)
+            base.setdefault("groups", 1)
+            base.pop("kernels", None)
+            base["kernel"] = kernel
+            base["fused"] = False
+            if kernel is not None:
+                base["name"] = f"{cfg['name']}_{kernel}"
+                base["tags"] = list(cfg["tags"]) + [kernel]
+            yield base
+
+            if cfg.get("optimized", False):
+                fused = dict(base)
+                fused["name"] = f"{base['name']}_fused"
+                fused["fused"] = True
+                fused["tags"] = list(base["tags"]) + ["fused"]
+                yield fused
 
 
 for cfg in _expanded_disco_configs(_DISCO_CONFIGS):
@@ -1046,6 +1104,7 @@ for cfg in _expanded_disco_configs(_DISCO_CONFIGS):
                 optimized=cfg["optimized"],
                 groups=cfg["groups"],
                 fused=cfg["fused"],
+                kernel=cfg["kernel"],
             ),
             forward=_disco_forward,
             backward=_disco_backward,
