@@ -980,7 +980,7 @@ _DISCO_CONFIGS = [
     # the distributed model, benchmarked as serial DISCO kernels to isolate local
     # compute. The decoder case exercises the spatial-first dgrad heuristic.
     dict(
-        name="disco_s2_prod_encoder_b1_c65_o780_g65_fp16_cuda",
+        name="disco_s2_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda",
         device="cuda",
         dtype=torch.float16,
         batch=1,
@@ -999,7 +999,7 @@ _DISCO_CONFIGS = [
         tags=["disco", "production", "encoder", "grouped", "fp16"],
     ),
     dict(
-        name="disco_s2_prod_aux_encoder_b1_c12_o48_g12_fp16_cuda",
+        name="disco_s2_prod_aux_encoder_qhdeg_b1_c12_o48_g12_tc0028_float16_cuda",
         device="cuda",
         dtype=torch.float16,
         batch=1,
@@ -1018,7 +1018,7 @@ _DISCO_CONFIGS = [
         tags=["disco", "production", "aux_encoder", "grouped", "fp16"],
     ),
     dict(
-        name="disco_s2_prod_decoder_b1_c780_o65_g65_fp16_cuda",
+        name="disco_s2_prod_decoder_qdeg_b1_c780_o65_g65_tc0028_float16_cuda",
         device="cuda",
         dtype=torch.float16,
         batch=1,
@@ -1037,7 +1037,7 @@ _DISCO_CONFIGS = [
         tags=["disco", "production", "decoder", "grouped", "spatial_first_dgrad", "fp16"],
     ),
     dict(
-        name="disco_s2_prod_local_conv_b1_c828_o828_g1_fp16_cuda",
+        name="disco_s2_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda",
         device="cuda",
         dtype=torch.float16,
         batch=1,

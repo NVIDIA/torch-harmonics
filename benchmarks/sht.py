@@ -98,7 +98,7 @@ _SHT_CONFIGS = [
     # 1 degree, CPU
     dict(name="sht_fwd_bwd_1deg_b8_float32_cpu", device="cpu", dtype=torch.float32, grid=EQUIANGULAR_GRID_1DEG, batch=8, skip_correctness=False, tags=["sht", "cpu"]),
     # 1 degree, CUDA
-    dict(name="sht_fwd_bwd_1deg_b4096_float32_cuda", device="cuda", dtype=torch.float32, grid=EQUIANGULAR_GRID_1DEG, batch=8, skip_correctness=False, tags=["sht"]),
+    dict(name="sht_fwd_bwd_1deg_b8_float32_cuda", device="cuda", dtype=torch.float32, grid=EQUIANGULAR_GRID_1DEG, batch=8, skip_correctness=False, tags=["sht"]),
     # half degree, CUDA
     dict(name="sht_fwd_bwd_hdeg_b1_float32_cuda", device="cuda", dtype=torch.float32, grid=EQUIANGULAR_GRID_HDEG, batch=1, skip_correctness=True, tags=["sht"]),
     # quarter degree (ERA5, 721 x 1440), CUDA
@@ -123,7 +123,7 @@ _ISHT_CONFIGS = [
     # 1 degree, CPU
     dict(name="isht_fwd_bwd_1deg_b8_float32_cpu", device="cpu", dtype=torch.float32, grid=EQUIANGULAR_GRID_1DEG, batch=8, skip_correctness=False, tags=["isht", "cpu"]),
     # 1 degree, CUDA
-    dict(name="isht_fwd_bwd_1deg_b4096_float32_cuda", device="cuda", dtype=torch.float32, grid=EQUIANGULAR_GRID_1DEG, batch=8, skip_correctness=False, tags=["isht"]),
+    dict(name="isht_fwd_bwd_1deg_b8_float32_cuda", device="cuda", dtype=torch.float32, grid=EQUIANGULAR_GRID_1DEG, batch=8, skip_correctness=False, tags=["isht"]),
     # half degree, CUDA
     dict(name="isht_fwd_bwd_hdeg_b1_float32_cuda", device="cuda", dtype=torch.float32, grid=EQUIANGULAR_GRID_HDEG, batch=1, skip_correctness=True, tags=["isht"]),
     # quarter degree (ERA5, 721 x 1440), CUDA
