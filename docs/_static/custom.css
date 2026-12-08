@@ -2,3 +2,29 @@
    The theme provides the NVIDIA green/white color scheme, logo, fonts, and
    pygments styles; add only overrides here if something needs adjusting for
    torch-harmonics. */
+
+/* benchmark result tables (docs/_ext/benchmark_tables.py): compact, numbers right-aligned
+   in tabular figures, architecture headers centred over their fwd / bwd pair */
+table.benchmark-results {
+  font-size: 0.85em;
+}
+table.benchmark-results th,
+table.benchmark-results td {
+  white-space: nowrap;
+  padding: 0.2rem 0.5rem;
+}
+table.benchmark-results .bm-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+table.benchmark-results th.bm-arch {
+  text-align: center;
+}
+/* a page with benchmark tables gives them the full width: the article loses its cap, and the
+   secondary sidebar, removed on that page but left as an empty element, its space */
+.bd-main .bd-content .bd-article-container:has(table.benchmark-results) {
+  max-width: none;
+}
+.bd-main .bd-content:has(table.benchmark-results) .bd-sidebar-secondary {
+  display: none;
+}
