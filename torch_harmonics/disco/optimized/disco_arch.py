@@ -91,12 +91,11 @@ HANKEL_FORWARD_OPS: Dict[str, str] = {
     "sm100": "forward_hankel_sm100",
 }
 
-#: the compute capabilities the Hankel/Toeplitz forward runs on: H100 and B200 / GB200
-HANKEL_FORWARD_CAPABILITIES: FrozenSet[Tuple[int, int]] = frozenset({(9, 0), (10, 0)})
+#: the compute capabilities the Hankel/Toeplitz forward runs on: H100, B200 / GB200 and B300 / GB300
+HANKEL_FORWARD_CAPABILITIES: FrozenSet[Tuple[int, int]] = frozenset({(9, 0), (10, 0), (10, 3)})
 
-#: the compute capabilities the frequency-space scatter was validated on: H100 and B200 / GB200; a 10.3 (GB300) keeps
-#: the arc scatter
-FFT_SCATTER_CAPABILITIES: FrozenSet[Tuple[int, int]] = frozenset({(9, 0), (10, 0)})
+#: the compute capabilities the frequency-space scatter runs on: H100, B200 / GB200 and B300 / GB300
+FFT_SCATTER_CAPABILITIES: FrozenSet[Tuple[int, int]] = frozenset({(9, 0), (10, 0), (10, 3)})
 
 
 @functools.lru_cache(maxsize=None)

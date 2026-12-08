@@ -30,7 +30,7 @@
 
 r"""
 The plan of the regular DISCO backend with the frequency-space arc scatter, on sm_90a (H100) and
-sm_100a (B200 / GB200).
+sm_100a / sm_103a (B200 / GB200, B300 / GB300).
 
 Kernels:
 
@@ -41,8 +41,8 @@ Kernels:
 
 The frequency-space scatter is built into both arch-specific extensions, ``torch_harmonics.disco._C_sm90``
 and ``_C_sm100`` (see ``disco_arch``), each registering two ops under its family's name, and selected on
-compute capability 9.0 and 10.0 devices whose image the build holds (9.0a / 10.0a in
-``TORCH_CUDA_ARCH_LIST``), the ones it was validated on:
+compute capability 9.0, 10.0 and 10.3 devices whose image the build holds (9.0a, 10.0a, 10.3a in
+``TORCH_CUDA_ARCH_LIST``):
 
 ``scatter_fft_<family>_plan``
     Everything the scatter derives from psi -- band entry lists, twiddle tables, the arcs' spectra --
@@ -98,9 +98,7 @@ for _family, _prefix in disco_arch.FFT_SCATTER_OPS.items():
 
 def fft_scatter_available(device: torch.device) -> bool:
     """
-    Whether the frequency-space scatter can run on ``device``: a compute capability 9.0 or 10.0 GPU and a build holding its image.
-
-    9.0 and 10.0 only, the devices it was validated on; a 10.3 (GB300) keeps the arc scatter.
+    Whether the frequency-space scatter can run on ``device``: a compute capability 9.0, 10.0 or 10.3 GPU and a build holding its image.
     """
     if device.type != "cuda":
         return False

@@ -557,7 +557,7 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
         """
         if not fft_scatter_available(self.device):
             # the same verdict on every rank: they run on the same kind of device and build
-            self.skipTest("the frequency-space scatter needs a 9.0 or 10.0 GPU and a build with 9.0a / 10.0a")
+            self.skipTest("the frequency-space scatter needs a 9.0, 10.0 or 10.3 GPU and a build with its 9.0a, 10.0a or 10.3a image")
         env = mock.patch.dict(os.environ, {ENABLE_FFT_KERNEL: "1"})
         env.start()
         self.addCleanup(env.stop)
@@ -658,7 +658,7 @@ class TestDistributedDiscreteContinuousConvolution(ShardedFieldMixin, unittest.T
         """
         if not hankel_forward_available(self.device):
             # the same verdict on every rank: they run on the same kind of device and build
-            self.skipTest("the Hankel/Toeplitz forward needs a 9.0 or 10.0 GPU and a build with 9.0a / 10.0a")
+            self.skipTest("the Hankel/Toeplitz forward needs a 9.0, 10.0 or 10.3 GPU and a build with its 9.0a, 10.0a or 10.3a image")
 
         set_seed(333)
         B = 2

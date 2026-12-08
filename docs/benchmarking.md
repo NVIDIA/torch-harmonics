@@ -42,8 +42,9 @@ forward are switched off unless `TORCH_HARMONICS_DISCO_ENABLE_FFT_KERNEL` or
 the fp16 rows, the production shapes among them, have variants pinned to each:
 `<name>_fft` and `<name>_hankel`, each with its `_fused` variant, tagged `fft` and
 `hankel`. Each variant sets its variable while its layer is built and checks that
-the layer took the kernel. Where it did not, without an H100 or B200 / GB200 or
-the `9.0a` / `10.0a` build, the runner lists the row as skipped.
+the layer took the kernel. Where it did not, without an H100, B200 / GB200 or
+B300 / GB300 or the `9.0a`, `10.0a` or `10.3a` build, the runner lists the row as
+skipped.
 
 ```bash
 python benchmarks/run.py --tags fft hankel
