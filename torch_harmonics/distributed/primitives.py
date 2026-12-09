@@ -29,6 +29,7 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+import math
 from dataclasses import dataclass
 from itertools import accumulate
 from typing import Iterator, List, Optional, Sequence, Tuple
@@ -742,15 +743,16 @@ def _reduce_scatter(input_, dim_, use_fp32=True, group=None, shapes=None):
     :func:`compute_split_shapes`. A HEALPix band of rings is cut by pixel count instead, so
     its chunks can differ by more than one.
 
-    Handles uneven splits by padding each chunk to max_chunk before the
-    collective and trimming the per-rank output after. NCCL's reduce_scatter
-    requires equal-sized chunks across ranks; without padding the call
-    would silently read past short chunks' allocations, which manifests as
-    corruption that surfaces many steps later as ``invalid memory address``
-    errors in unrelated kernels.
+    The chunks are packed, each zero-padded to the largest along ``dim_``, into one flat
+    buffer, which a single ``reduce_scatter_tensor`` reduces; each rank trims its own chunk
+    back after. The tensor form wants equal-sized pieces, and is faster than the list form on
+    gloo, which costs a few milliseconds more per call there with four ranks or more. The
+    packing is the one copy the list form also made, to contiguous chunks; the zeros of the
+    padding sum to zero and are discarded.
 
     ``use_fp32`` promotes fp16/bf16 inputs for the reduction, see
-    :func:`_reduction_dtype`; wider dtypes are reduced as-is.
+    :func:`_reduction_dtype`; wider dtypes are reduced as-is. The promotion happens in the
+    packing copy.
     """
 
     # Bypass the function if we are using only 1 GPU.
@@ -769,44 +771,28 @@ def _reduce_scatter(input_, dim_, use_fp32=True, group=None, shapes=None):
             raise ValueError(f"shapes {orig_shapes} do not split dimension {dim_} of size {input_.shape[dim_]} over {comm_size} ranks")
     max_chunk = max(orig_shapes)
     my_chunk = orig_shapes[comm_rank]
-    is_even = min(orig_shapes) == max_chunk
 
     dtype = input_.dtype
     work_dtype = _reduction_dtype(dtype, use_fp32)
 
-    if is_even:
-        # Fast path: all chunks the same size; call reduce_scatter directly.
-        input_list = _split_chunks(input_, dim_, comm_size, shapes)
-        if work_dtype != dtype:
-            input_list = [x.to(work_dtype) for x in input_list]
-        input_list = [x.contiguous() for x in input_list]
-        output = torch.empty_like(input_list[comm_rank])
-        dist.reduce_scatter(output, input_list, group=group)
-        return output.to(dtype) if work_dtype != dtype else output
+    # one slot per rank, of the padded chunk's shape, in a flat buffer
+    slot_shape = list(input_.shape)
+    slot_shape[dim_] = max_chunk
+    slot_numel = math.prod(slot_shape)
+    packed = torch.empty(comm_size * slot_numel, dtype=work_dtype, device=input_.device)
+    for i, chunk in enumerate(_split_chunks(input_, dim_, comm_size, shapes)):
+        slot = packed[i * slot_numel : (i + 1) * slot_numel].view(slot_shape)
+        n = chunk.shape[dim_]
+        slot.narrow(dim_, 0, n).copy_(chunk)
+        if n < max_chunk:
+            slot.narrow(dim_, n, max_chunk - n).zero_()
 
-    # Uneven split: zero-pad every short chunk to max_chunk along ``dim_``,
-    # run reduce_scatter on the now-equal-sized chunks, then trim back to
-    # the local rank's true chunk size. Padding zeros sum to zero across
-    # ranks and are discarded by the slice after the collective.
-    chunks = list(_split_chunks(input_, dim_, comm_size, shapes))
-    padded_chunks = []
-    for c in chunks:
-        if c.shape[dim_] < max_chunk:
-            pad_shape = list(c.shape)
-            pad_shape[dim_] = max_chunk - c.shape[dim_]
-            pad = torch.zeros(pad_shape, dtype=c.dtype, device=c.device)
-            c = torch.cat([c, pad], dim=dim_)
-        if work_dtype != dtype:
-            c = c.to(work_dtype)
-        padded_chunks.append(c.contiguous())
-
-    output = torch.empty_like(padded_chunks[comm_rank])
-    dist.reduce_scatter(output, padded_chunks, group=group)
+    output = torch.empty(slot_numel, dtype=work_dtype, device=input_.device)
+    dist.reduce_scatter_tensor(output, packed, group=group)
+    output = output.view(slot_shape)
 
     if my_chunk < max_chunk:
-        slicer = [slice(None)] * output.dim()
-        slicer[dim_] = slice(0, my_chunk)
-        output = output[tuple(slicer)].contiguous()
+        output = output.narrow(dim_, 0, my_chunk).contiguous()
 
     return output.to(dtype) if work_dtype != dtype else output
 
