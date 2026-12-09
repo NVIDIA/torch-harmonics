@@ -113,3 +113,32 @@ row, such as another architecture's, is kept, so a filtered run (`--name`,
 columns differ from the ones this version writes, or that holds two rows for one
 benchmark on one architecture. Every refusal happens before anything runs.
 Concurrent runs updating one file do not merge: the last to finish replaces it.
+
+## Distributed benchmarks
+
+`benchmarks/run_distributed.py` times the distributed layers on one polar x
+azimuth process grid. It is launched on every rank with `torchrun` or `srun`. One
+launch measures one decomposition:
+
+```bash
+torchrun --nproc_per_node=8 benchmarks/run_distributed.py --grid_size_polar 4 --grid_size_azimuth 2 \
+    --save-csv dist.csv --update
+```
+
+Each entry is timed once for every combination of its layer's communication
+options:
+
+- `polar_exchange` of the SHT, inverse SHT and spectral convolution:
+  `reduce-scatter` or `transpose`;
+- `polar_mode` of the DISCO convolution: `halo-exchange` or `reduce-scatter`,
+  each with `fused` false or true;
+- `kv_exchange` of global and neighborhood attention: `all-gather` or `ring`.
+
+A row records the slowest rank's forward and backward time and the module's
+buffers. On GPUs it also records the peak memory of the rank with the most.
+`--update` merges a launch's rows into an existing file. Rows are keyed by name,
+architecture, backend, decomposition and mode, so a sweep over decompositions fills
+one file. Without GPUs the ranks run on the CPU over gloo (`--cpu` forces this).
+
+`benchmarks/reference_results_distributed.csv` holds reference results on GB200:
+every decomposition of 2, 4 and 8 ranks, from 1 x 2 to 8 x 1.
