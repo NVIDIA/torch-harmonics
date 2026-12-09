@@ -109,8 +109,12 @@ def setup(polar: int, azimuth: int, force_cpu: bool) -> torch.device:
 
     cuda = torch.cuda.is_available() and not force_cpu
     if cuda:
-        torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")) % torch.cuda.device_count())
-    dist.init_process_group(backend="nccl" if cuda else "gloo")
+        device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", "0")) % torch.cuda.device_count())
+        torch.cuda.set_device(device)
+        # bound to its device, the process group needs no guess at barriers (nor warns that it makes one)
+        dist.init_process_group(backend="nccl", device_id=device)
+    else:
+        dist.init_process_group(backend="gloo")
     rank, world = dist.get_rank(), dist.get_world_size()
     if polar * azimuth != world:
         raise SystemExit(f"--grid_size_polar {polar} x --grid_size_azimuth {azimuth} = {polar * azimuth} ranks, but the world has {world}")
