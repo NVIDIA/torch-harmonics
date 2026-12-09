@@ -122,7 +122,7 @@ launch measures one decomposition:
 
 ```bash
 torchrun --nproc_per_node=8 benchmarks/run_distributed.py --grid_size_polar 4 --grid_size_azimuth 2 \
-    --save-csv dist.csv --update
+    --save-csv dist.csv
 ```
 
 Each entry is timed once for every combination of its layer's communication
@@ -136,9 +136,20 @@ options:
 
 A row records the slowest rank's forward and backward time and the module's
 buffers. On GPUs it also records the peak memory of the rank with the most.
-`--update` merges a launch's rows into an existing file. Rows are keyed by name,
-architecture, backend, decomposition and mode, so a sweep over decompositions fills
-one file. Without GPUs the ranks run on the CPU over gloo (`--cpu` forces this).
+`--update` merges a launch's rows into an existing file, so the first launch of a
+sweep writes the file without it and every later launch adds it. Rows are keyed by
+name, architecture, backend, decomposition and mode, so a sweep over decompositions
+fills one file:
+
+```bash
+torchrun --nproc_per_node=8 benchmarks/run_distributed.py -p 8 -a 1 --save-csv dist.csv
+for pa in "4 2" "2 4" "1 8"; do
+  set -- $pa
+  torchrun --nproc_per_node=8 benchmarks/run_distributed.py -p $1 -a $2 --save-csv dist.csv --update
+done
+```
+
+Without GPUs the ranks run on the CPU over gloo (`--cpu` forces this).
 
 `benchmarks/reference_results_distributed.csv` holds reference results on GB200 and H100
 (NCCL): every decomposition of 2, 4 and 8 ranks, from 1 x 2 to 8 x 1.
