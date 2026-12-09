@@ -49,7 +49,7 @@ name, architecture, backend, decomposition and mode.
 import os
 import sys
 
-# the sibling modules (bench, dist_bench, dist_sht); the installed torch_harmonics takes priority over a source tree
+# the sibling modules (bench, dist_bench and the entries); the installed torch_harmonics takes priority over a source tree
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import argparse
@@ -57,7 +57,9 @@ import csv
 import subprocess
 import tempfile
 
-import dist_sht  # noqa: F401  registers the entries
+import dist_attention  # noqa: F401  registers the entries
+import dist_disco  # noqa: F401
+import dist_sht  # noqa: F401
 import torch
 import torch.distributed as dist
 from dist_bench import DistributedBenchmarkResult, get_entries, run_entry
