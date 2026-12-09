@@ -1889,7 +1889,7 @@ def _fft_scatter_here():
     return torch.cuda.is_available() and fft_scatter_available(torch.device("cuda"))
 
 
-@unittest.skipUnless(_fft_scatter_here(), "the frequency-space scatter needs a 9.0 or 10.0 GPU and a build with 9.0a / 10.0a in TORCH_CUDA_ARCH_LIST")
+@unittest.skipUnless(_fft_scatter_here(), "the frequency-space scatter needs a 9.0, 10.0 or 10.3 GPU and a build with its 9.0a, 10.0a or 10.3a image")
 class TestFftScatter(unittest.TestCase):
     """The regular-fft backend: the kpacked forward with the frequency-space arc scatter for fp16 and bf16."""
 
@@ -2129,11 +2129,18 @@ def _hankel_forward_here():
     return torch.cuda.is_available() and hankel_forward_available(torch.device("cuda"))
 
 
-@unittest.skipUnless(_hankel_forward_here(), "the Hankel/Toeplitz forward needs a 9.0 or 10.0 GPU and a build with 9.0a / 10.0a in TORCH_CUDA_ARCH_LIST")
+@unittest.skipUnless(_hankel_forward_here(), "the Hankel/Toeplitz forward needs a 9.0, 10.0 or 10.3 GPU and a build with its 9.0a, 10.0a or 10.3a image")
 class TestHankelForward(unittest.TestCase):
     """The Hankel/Toeplitz forward (forward_hankel_sm100) in the kpacked plan, against the kpacked op."""
 
     device = torch.device("cuda")
+
+    def setUp(self):
+        # these tests expect the default backend, regular-kpacked: keep the opt-in regular-fft, which is tried
+        # first, off even where the environment of the run allows it (a test that wants it allows it itself)
+        env = mock.patch.dict(os.environ, {disco_backends.ENABLE_FFT_KERNEL: "0"})
+        env.start()
+        self.addCleanup(env.stop)
 
     def _conv(self, hankel, in_channels, out_channels, in_shape, out_shape, kernel_shape=(3, 3), fused=False):
         with mock.patch.dict(os.environ, {disco_backends.ENABLE_HANKEL_KERNEL: "1" if hankel else "0"}):
@@ -2316,23 +2323,28 @@ class TestKpackedDeviceGate(unittest.TestCase):
 
     @parameterized.expand(
         [
-            # build targets, device capability, frequency-space scatter selected: on the devices it was validated on
-            # (9.0, 10.0) with their own image, not on GB300 (10.3) even with a 10.3a build
+            # build targets, device capability, kernel selected: H100, B200 / GB200 and B300 / GB300, each with its own image
             [("9.0a",), (9, 0), True],
             [("10.0a",), (10, 0), True],
-            [("9.0a", "10.0a", "10.3a"), (10, 3), False],
+            [("10.3a",), (10, 3), True],
+            [("9.0a", "10.0a", "10.3a"), (10, 3), True],
+            [("10.0a",), (10, 3), False],
+            [("10.3a",), (10, 0), False],
             [("10.0a",), (9, 0), False],
             [("9.0a",), (10, 0), False],
+            [("9.0a", "10.0a", "10.3a"), (10, 7), False],
             [("9.0a", "10.0a", "10.3a"), (12, 0), False],
         ]
     )
-    def test_fft_scatter_device_gate(self, built, capability, expected):
-        with (
-            mock.patch.object(disco_arch, "built_targets", return_value=frozenset(built)),
-            mock.patch("torch.cuda.get_device_capability", return_value=capability),
-            mock.patch.object(disco_arch, "fft_scatter_registered", return_value=True),
-        ):
-            self.assertEqual(disco_arch.fft_scatter_supported_on_device(0), expected)
+    def test_fft_and_hankel_device_gate(self, built, capability, expected):
+        for supported, registered in (("fft_scatter_supported_on_device", "fft_scatter_registered"), ("hankel_forward_supported_on_device", "hankel_forward_registered")):
+            with (
+                self.subTest(kernel=supported),
+                mock.patch.object(disco_arch, "built_targets", return_value=frozenset(built)),
+                mock.patch("torch.cuda.get_device_capability", return_value=capability),
+                mock.patch.object(disco_arch, registered, return_value=True),
+            ):
+                self.assertEqual(getattr(disco_arch, supported)(0), expected)
 
     def test_the_table_covers_every_kpacked_target(self):
         self.assertEqual({target: capability for capability, (_, target) in disco_arch.DEVICE_TARGETS.items()}, self._TARGETS)
@@ -2384,6 +2396,13 @@ class TestKpackedPath(unittest.TestCase):
     """Tests specific to the tensor-core kpacked forward, whose backward is the arc scatter."""
 
     device = torch.device("cuda")
+
+    def setUp(self):
+        # these tests expect the default backend, regular-kpacked: keep the opt-in regular-fft, which is tried
+        # first, off even where the environment of the run allows it (a test that wants it allows it itself)
+        env = mock.patch.dict(os.environ, {disco_backends.ENABLE_FFT_KERNEL: "0"})
+        env.start()
+        self.addCleanup(env.stop)
 
     def _make_conv(self, batch, channels, in_shape, out_shape=None, theta_cutoff=0.05, grid_in="legendre-gauss", grid_out="legendre-gauss", fused=False):
         if out_shape is None:
