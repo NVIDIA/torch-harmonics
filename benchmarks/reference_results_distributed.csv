@@ -1,0 +1,793 @@
+name,architecture,backend,world_size,polar,azimuth,mode,dtype,fwd_ms,bwd_ms,buffers_mib,peak_mib
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,2,1,2,kv_exchange=all-gather,torch.float32,16.7561,38.9019,0.2472,199.0679
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,2,1,2,kv_exchange=ring,torch.float32,16.8094,39.8018,0.2472,231.0806
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,2,1,2,kv_exchange=all-gather,torch.float16,2.7581,4.7334,0.2472,167.1831
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,2,1,2,kv_exchange=ring,torch.float16,2.7638,5.3791,0.2472,187.4565
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,2,1,2,kv_exchange=all-gather,torch.float32,1.2479,1.6393,0.0034,199.8047
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,2,1,2,kv_exchange=ring,torch.float32,1.1721,2.3353,0.0034,215.6177
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,2,1,2,kv_exchange=all-gather,torch.float16,2.3695,5.1276,0.0315,543.6909
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,2,1,2,kv_exchange=ring,torch.float16,2.2878,6.1676,0.0315,543.6909
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,2,1,2,kv_exchange=all-gather,torch.float16,7.3495,25.4307,0.0631,1985.0464
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,2,1,2,kv_exchange=ring,torch.float16,7.5412,24.6583,0.0631,1985.0464
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,2,1,2,"polar_mode=halo-exchange,fused=False",torch.float16,6.0594,9.1713,12.2301,2169.0156
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,2,1,2,"polar_mode=halo-exchange,fused=True",torch.float16,5.1537,12.0821,12.2301,1852.1216
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,2,1,2,"polar_mode=reduce-scatter,fused=False",torch.float16,6.0495,9.1731,12.2301,2169.0156
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,2,1,2,"polar_mode=reduce-scatter,fused=True",torch.float16,5.1487,12.0555,12.2301,1852.1216
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,2,1,2,"polar_mode=halo-exchange,fused=False",torch.float16,2.1614,3.9275,6.3349,755.1118
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,2,1,2,"polar_mode=halo-exchange,fused=True",torch.float16,1.8732,4.8211,6.3349,706.5259
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,2,1,2,"polar_mode=reduce-scatter,fused=False",torch.float16,2.1555,3.9314,6.3349,755.1118
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,2,1,2,"polar_mode=reduce-scatter,fused=True",torch.float16,1.8734,4.8142,6.3349,706.5259
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,2,1,2,"polar_mode=halo-exchange,fused=False",torch.float16,4.9440,9.3624,40.7926,1486.8408
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,2,1,2,"polar_mode=halo-exchange,fused=True",torch.float16,6.2304,13.7890,40.7926,2489.4087
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,2,1,2,"polar_mode=reduce-scatter,fused=False",torch.float16,4.9368,9.4029,40.7926,1486.8408
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,2,1,2,"polar_mode=reduce-scatter,fused=True",torch.float16,6.2264,13.8928,40.7926,2489.4087
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,2,1,2,"polar_mode=halo-exchange,fused=False",torch.float16,22.7806,36.1060,11.0057,6876.3760
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,2,1,2,"polar_mode=halo-exchange,fused=True",torch.float16,19.7070,44.1993,11.0057,5841.2305
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,2,1,2,"polar_mode=reduce-scatter,fused=False",torch.float16,22.7477,36.1527,11.0057,6876.3760
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,2,1,2,"polar_mode=reduce-scatter,fused=True",torch.float16,19.7178,44.1837,11.0057,5841.2305
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=reduce-scatter,torch.float32,1.3249,1.7624,37.1118,797.9087
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=transpose,torch.float32,1.2707,1.7713,37.1118,797.9087
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=reduce-scatter,torch.float32,1.5839,1.3946,37.1118,816.4663
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=transpose,torch.float32,1.5506,1.3353,37.1118,816.4663
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=reduce-scatter,torch.float32,3.4437,3.7764,74.2236,1305.2593
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=transpose,torch.float32,3.3119,3.5898,74.2236,1305.2593
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=reduce-scatter,torch.float32,1.5629,1.6855,284.6166,586.1816
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=transpose,torch.float32,1.5516,1.7071,284.6166,586.1816
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=reduce-scatter,torch.float32,3.8317,4.7836,284.6166,3648.3916
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=transpose,torch.float32,3.8341,4.7812,284.6166,3648.3916
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=reduce-scatter,torch.float32,4.1677,4.4846,284.6166,3793.5215
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=transpose,torch.float32,4.1570,4.4870,284.6166,3793.5215
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=reduce-scatter,torch.float32,3.8413,3.9247,569.2331,2019.5479
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=transpose,torch.float32,3.9681,3.8940,569.2331,2019.5479
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=reduce-scatter,torch.bfloat16,4.0834,4.8295,284.6166,3648.3916
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=transpose,torch.bfloat16,4.0840,4.8229,284.6166,3648.3916
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=reduce-scatter,torch.bfloat16,4.6927,4.4546,284.6166,3467.4829
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,2,1,2,polar_exchange=transpose,torch.bfloat16,4.3371,4.4606,284.6166,3467.4829
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,4,1,4,kv_exchange=all-gather,torch.float32,8.5341,19.7674,0.2472,163.3462
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,4,1,4,kv_exchange=ring,torch.float32,8.8027,20.4225,0.2472,155.7461
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,4,1,4,kv_exchange=all-gather,torch.float16,2.5312,2.6753,0.2472,139.4976
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,4,1,4,kv_exchange=ring,torch.float16,2.8337,3.4297,0.2472,129.9868
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,4,1,4,kv_exchange=all-gather,torch.float32,1.2972,1.7052,0.0034,163.5889
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,4,1,4,kv_exchange=ring,torch.float32,1.9885,4.2710,0.0034,147.7612
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,4,1,4,kv_exchange=all-gather,torch.float16,1.8293,3.8839,0.0315,430.4780
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,4,1,4,kv_exchange=ring,torch.float16,2.0883,5.7811,0.0315,319.7358
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,4,1,4,kv_exchange=all-gather,torch.float16,4.4197,12.8537,0.0631,1531.5601
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,4,1,4,kv_exchange=ring,torch.float16,4.9148,17.7804,0.0631,1087.9761
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,1,4,"polar_mode=halo-exchange,fused=False",torch.float16,3.4129,5.2431,12.2301,1124.8750
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,1,4,"polar_mode=halo-exchange,fused=True",torch.float16,3.1959,6.8023,12.2301,1029.4653
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,1,4,"polar_mode=reduce-scatter,fused=False",torch.float16,3.4113,5.2149,12.2301,1124.8750
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,1,4,"polar_mode=reduce-scatter,fused=True",torch.float16,3.1305,6.8071,12.2301,1029.4653
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,1,4,"polar_mode=halo-exchange,fused=False",torch.float16,1.3661,2.4797,6.3349,414.9751
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,1,4,"polar_mode=halo-exchange,fused=True",torch.float16,1.2983,3.0223,6.3349,414.9751
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,1,4,"polar_mode=reduce-scatter,fused=False",torch.float16,1.3616,2.4291,6.3349,414.9751
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,1,4,"polar_mode=reduce-scatter,fused=True",torch.float16,1.2934,3.0179,6.3349,414.9751
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,4,1,4,"polar_mode=halo-exchange,fused=False",torch.float16,3.0821,5.4404,40.7926,795.8491
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,4,1,4,"polar_mode=halo-exchange,fused=True",torch.float16,4.6806,9.6824,40.7926,1881.4995
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,4,1,4,"polar_mode=reduce-scatter,fused=False",torch.float16,3.0876,5.3824,40.7926,795.8491
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,4,1,4,"polar_mode=reduce-scatter,fused=True",torch.float16,4.6705,9.5966,40.7926,1881.4995
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,4,1,4,"polar_mode=halo-exchange,fused=False",torch.float16,12.2383,19.5455,11.0057,3499.2339
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,4,1,4,"polar_mode=halo-exchange,fused=True",torch.float16,12.8134,29.4167,11.0057,3174.5679
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,4,1,4,"polar_mode=reduce-scatter,fused=False",torch.float16,12.2405,19.5437,11.0057,3499.2339
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,4,1,4,"polar_mode=reduce-scatter,fused=True",torch.float16,12.8146,29.4101,11.0057,3174.5679
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=reduce-scatter,torch.float32,1.2071,1.4533,21.1047,433.5034
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=transpose,torch.float32,1.2145,1.4389,21.1047,433.5034
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=reduce-scatter,torch.float32,1.3435,1.3215,21.1047,444.0576
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=transpose,torch.float32,1.3571,1.2868,21.1047,444.0576
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=reduce-scatter,torch.float32,5.0999,3.8376,42.2095,782.2778
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=transpose,torch.float32,4.0175,3.7376,42.2095,782.2778
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=reduce-scatter,torch.float32,1.6351,1.9796,165.5684,360.0688
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=transpose,torch.float32,1.6221,1.9105,165.5684,360.0688
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=reduce-scatter,torch.float32,2.2012,2.8438,165.5684,1880.1611
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=transpose,torch.float32,2.1926,2.8674,165.5684,1880.1611
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=reduce-scatter,torch.float32,2.4833,2.6044,165.5684,1965.7656
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=transpose,torch.float32,2.4582,2.6054,165.5684,1965.7656
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=reduce-scatter,torch.float32,4.1467,4.0249,331.1368,1123.3662
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=transpose,torch.float32,4.3111,4.1283,331.1368,1123.3662
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=reduce-scatter,torch.bfloat16,2.3782,2.9208,165.5684,1880.1611
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=transpose,torch.bfloat16,2.3582,2.9322,165.5684,1880.1611
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=reduce-scatter,torch.bfloat16,2.7230,2.6305,165.5684,1796.2271
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,4,1,4,polar_exchange=transpose,torch.bfloat16,2.6747,2.6121,165.5684,1796.2271
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,8,1,8,kv_exchange=all-gather,torch.float32,7.1036,10.6214,0.2472,153.3169
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,8,1,8,kv_exchange=ring,torch.float32,7.4861,17.6586,0.2472,110.1636
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,8,1,8,kv_exchange=all-gather,torch.float16,2.5588,1.9341,0.2472,125.6548
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,8,1,8,kv_exchange=ring,torch.float16,4.3115,5.7209,0.2472,97.2998
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,8,1,8,kv_exchange=all-gather,torch.float32,1.3655,1.7725,0.0034,145.4834
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,8,1,8,kv_exchange=ring,torch.float32,3.2590,8.0741,0.0034,105.9253
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,8,1,8,kv_exchange=all-gather,torch.float16,1.6982,3.7765,0.0315,373.8716
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,8,1,8,kv_exchange=ring,torch.float16,3.6669,8.2085,0.0315,191.9380
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,8,1,8,kv_exchange=all-gather,torch.float16,2.9330,8.4129,0.0631,1304.8169
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,8,1,8,kv_exchange=ring,torch.float16,4.8117,17.6827,0.0631,576.0718
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,1,8,"polar_mode=halo-exchange,fused=False",torch.float16,2.0820,3.1182,12.2301,602.8047
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,1,8,"polar_mode=halo-exchange,fused=True",torch.float16,2.2364,4.2581,12.2301,618.6250
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,1,8,"polar_mode=reduce-scatter,fused=False",torch.float16,2.1710,3.2592,12.2301,602.8047
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,1,8,"polar_mode=reduce-scatter,fused=True",torch.float16,2.2980,4.2329,12.2301,618.6250
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,1,8,"polar_mode=halo-exchange,fused=False",torch.float16,1.2883,1.9776,6.3349,244.9106
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,1,8,"polar_mode=halo-exchange,fused=True",torch.float16,1.2720,2.2350,6.3349,292.3677
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,1,8,"polar_mode=reduce-scatter,fused=False",torch.float16,1.2961,1.8808,6.3349,244.9106
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,1,8,"polar_mode=reduce-scatter,fused=True",torch.float16,1.2650,2.2194,6.3349,292.3677
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,8,1,8,"polar_mode=halo-exchange,fused=False",torch.float16,2.3151,3.5384,40.7926,450.3535
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,8,1,8,"polar_mode=halo-exchange,fused=True",torch.float16,4.0315,7.5173,40.7926,1577.5449
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,8,1,8,"polar_mode=reduce-scatter,fused=False",torch.float16,2.3261,3.4919,40.7926,450.3535
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,8,1,8,"polar_mode=reduce-scatter,fused=True",torch.float16,4.0377,7.5357,40.7926,1577.5449
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,8,1,8,"polar_mode=halo-exchange,fused=False",torch.float16,6.5514,10.3394,11.0057,1815.1143
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,8,1,8,"polar_mode=halo-exchange,fused=True",torch.float16,7.6593,15.6221,11.0057,1862.5732
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,8,1,8,"polar_mode=reduce-scatter,fused=False",torch.float16,6.5742,10.3366,11.0057,1815.1143
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,8,1,8,"polar_mode=reduce-scatter,fused=True",torch.float16,7.6483,15.6499,11.0057,1862.5732
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=reduce-scatter,torch.float32,1.3180,1.6419,11.3708,249.9219
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=transpose,torch.float32,1.3066,1.8388,11.3708,249.9219
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=reduce-scatter,torch.float32,1.5952,1.5422,11.3708,256.3120
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=transpose,torch.float32,1.5872,1.5240,11.3708,256.3120
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=reduce-scatter,torch.float32,3.6561,3.8790,22.7417,516.6499
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=transpose,torch.float32,4.3524,3.9103,22.7417,516.6499
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=reduce-scatter,torch.float32,1.6906,2.0474,88.8818,221.2700
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=transpose,torch.float32,1.3168,1.7822,88.8818,221.2700
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=reduce-scatter,torch.float32,1.5669,2.0465,88.8818,978.8843
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=transpose,torch.float32,1.5728,1.9506,88.8818,978.8843
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=reduce-scatter,torch.float32,1.6032,1.6947,88.8818,1026.1450
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=transpose,torch.float32,1.6310,1.6838,88.8818,1026.1450
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=reduce-scatter,torch.float32,3.8595,3.7206,177.7636,623.7881
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=transpose,torch.float32,3.3747,3.7283,177.7636,623.7881
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=reduce-scatter,torch.bfloat16,1.7846,2.0289,88.8818,978.8843
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=transpose,torch.bfloat16,1.5714,2.0216,88.8818,978.8843
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=reduce-scatter,torch.bfloat16,1.7796,1.8169,88.8818,939.1475
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,8,1,8,polar_exchange=transpose,torch.bfloat16,1.7340,1.8069,88.8818,939.1475
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,2,2,1,kv_exchange=all-gather,torch.float32,16.8054,38.9299,0.2472,199.0679
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,2,2,1,kv_exchange=ring,torch.float32,16.7719,39.5804,0.2472,231.0806
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,2,2,1,kv_exchange=all-gather,torch.float16,2.5201,4.7440,0.2472,167.1831
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,2,2,1,kv_exchange=ring,torch.float16,2.7342,5.4363,0.2472,187.4565
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,2,2,1,kv_exchange=all-gather,torch.float32,0.8791,1.2616,0.0021,168.1597
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,2,2,1,kv_exchange=ring,torch.float32,0.8961,1.2577,0.0021,168.1597
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,2,2,1,kv_exchange=all-gather,torch.float16,2.4769,4.8285,0.0164,421.3325
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,2,2,1,kv_exchange=ring,torch.float16,2.4273,4.8365,0.0164,421.3325
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,2,2,1,kv_exchange=all-gather,torch.float16,7.3185,21.3007,0.0330,1488.4634
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,2,2,1,kv_exchange=ring,torch.float16,7.3326,21.3025,0.0330,1488.4634
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,2,2,1,"polar_mode=halo-exchange,fused=False",torch.float16,4.4139,7.6818,6.1151,1656.6504
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,2,2,1,"polar_mode=halo-exchange,fused=True",torch.float16,4.4315,11.4490,6.1151,1785.3223
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,2,2,1,"polar_mode=reduce-scatter,fused=False",torch.float16,10.8510,10.3329,6.1171,5453.5269
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,2,2,1,"polar_mode=reduce-scatter,fused=True",torch.float16,7.1397,14.1321,6.1171,2985.5581
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,2,2,1,"polar_mode=halo-exchange,fused=False",torch.float16,1.6005,3.3213,3.1674,659.5889
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,2,2,1,"polar_mode=halo-exchange,fused=True",torch.float16,1.6343,4.4126,3.1674,690.0693
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,2,2,1,"polar_mode=reduce-scatter,fused=False",torch.float16,3.1306,4.0117,3.1683,1606.2417
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,2,2,1,"polar_mode=reduce-scatter,fused=True",torch.float16,2.1493,5.1268,3.1683,989.2495
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,2,2,1,"polar_mode=halo-exchange,fused=False",torch.float16,4.4196,8.8282,20.3963,1466.6230
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,2,2,1,"polar_mode=halo-exchange,fused=True",torch.float16,4.5533,11.8673,20.3963,1600.2598
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,2,2,1,"polar_mode=reduce-scatter,fused=False",torch.float16,5.6473,9.3853,20.4050,1707.6431
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,2,2,1,"polar_mode=reduce-scatter,fused=True",torch.float16,6.6791,14.1007,20.4050,2527.6206
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,2,2,1,"polar_mode=halo-exchange,fused=False",torch.float16,17.3817,31.3096,5.5029,5233.4702
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,2,2,1,"polar_mode=halo-exchange,fused=True",torch.float16,17.3930,42.7414,5.5029,5649.6440
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,2,2,1,"polar_mode=reduce-scatter,fused=False",torch.float16,38.3033,39.9435,5.5049,17513.9893
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,2,2,1,"polar_mode=reduce-scatter,fused=True",torch.float16,31.3049,60.4296,5.5049,9531.6528
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=reduce-scatter,torch.float32,1.3199,1.6903,26.0376,786.8345
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=transpose,torch.float32,1.5373,1.9141,52.0752,812.8721
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=reduce-scatter,torch.float32,1.4633,1.3730,36.7822,815.9717
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=transpose,torch.float32,1.6393,1.6759,52.0752,775.6299
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=reduce-scatter,torch.float32,5.5066,4.1796,62.8198,1198.1533
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=transpose,torch.float32,4.9164,4.6616,104.1504,1196.8677
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=reduce-scatter,torch.float32,2.6488,2.5157,195.0891,498.6475
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=transpose,torch.float32,2.9936,2.8339,389.6377,759.6699
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=reduce-scatter,torch.float32,4.2455,4.1329,195.0891,3563.0879
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=transpose,torch.float32,3.3040,4.6719,389.6377,3757.6367
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=reduce-scatter,torch.float32,4.9129,4.6816,282.9663,3784.7080
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=transpose,torch.float32,4.2483,3.8997,389.6377,3698.9873
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=reduce-scatter,torch.float32,6.1245,5.1782,477.5150,1868.7173
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=transpose,torch.float32,6.7641,6.0032,779.2754,2260.7017
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=reduce-scatter,torch.bfloat16,4.6834,4.3474,195.0891,3563.0879
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=transpose,torch.bfloat16,3.7048,4.9250,389.6377,3757.6367
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=reduce-scatter,torch.bfloat16,5.4671,4.2157,282.9663,3586.7017
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,2,2,1,polar_exchange=transpose,torch.bfloat16,4.6109,3.7192,389.6377,3601.7549
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,4,2,2,kv_exchange=all-gather,torch.float32,8.5157,19.7592,0.2472,163.3462
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,4,2,2,kv_exchange=ring,torch.float32,8.8063,20.4388,0.2472,155.7461
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,4,2,2,kv_exchange=all-gather,torch.float16,2.6638,2.7498,0.2472,139.4976
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,4,2,2,kv_exchange=ring,torch.float16,3.7046,4.1465,0.2472,129.9868
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,4,2,2,kv_exchange=all-gather,torch.float32,1.5330,1.9034,0.0021,131.9438
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,4,2,2,kv_exchange=ring,torch.float32,1.4493,2.7668,0.0021,139.8496
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,4,2,2,kv_exchange=all-gather,torch.float16,2.6275,3.5964,0.0164,308.1196
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,4,2,2,kv_exchange=ring,torch.float16,2.4015,4.4002,0.0164,308.1196
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,4,2,2,kv_exchange=all-gather,torch.float16,4.9799,12.0920,0.0330,1034.3472
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,4,2,2,kv_exchange=ring,torch.float16,4.9013,13.9616,0.0330,1034.3472
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,2,2,"polar_mode=halo-exchange,fused=False",torch.float16,3.6706,5.3756,6.1151,1118.7598
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,2,2,"polar_mode=halo-exchange,fused=True",torch.float16,3.0897,6.6407,6.1151,960.4863
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,2,2,"polar_mode=reduce-scatter,fused=False",torch.float16,6.6898,6.7197,6.1171,2764.0737
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,2,2,"polar_mode=reduce-scatter,fused=True",torch.float16,4.5067,8.0854,6.1171,1592.2456
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,2,2,"polar_mode=halo-exchange,fused=False",torch.float16,1.5938,2.5938,3.1674,411.8076
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,2,2,"polar_mode=halo-exchange,fused=True",torch.float16,1.4799,3.0886,3.1674,387.6553
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,2,2,"polar_mode=reduce-scatter,fused=False",torch.float16,2.2194,2.8738,3.1683,838.9565
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,2,2,"polar_mode=reduce-scatter,fused=True",torch.float16,1.6407,3.5381,3.1683,545.1558
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,4,2,2,"polar_mode=halo-exchange,fused=False",torch.float16,3.1673,5.4807,20.3963,775.5420
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,4,2,2,"polar_mode=halo-exchange,fused=True",torch.float16,3.8582,8.0572,20.3963,1278.4102
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,4,2,2,"polar_mode=reduce-scatter,fused=False",torch.float16,3.7215,5.8969,20.4050,901.6172
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,4,2,2,"polar_mode=reduce-scatter,fused=True",torch.float16,5.6251,10.0829,20.4050,2242.5913
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,4,2,2,"polar_mode=halo-exchange,fused=False",torch.float16,12.0236,19.5452,5.5029,3493.7310
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,4,2,2,"polar_mode=halo-exchange,fused=True",torch.float16,10.2769,23.2672,5.5029,2973.6855
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,4,2,2,"polar_mode=reduce-scatter,fused=False",torch.float16,22.6242,23.7406,5.5049,8815.2896
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,4,2,2,"polar_mode=reduce-scatter,fused=True",torch.float16,18.2836,32.9750,5.5049,5017.0283
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=reduce-scatter,torch.float32,1.5565,2.4858,18.5559,430.9546
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=transpose,torch.float32,1.7430,2.7861,37.1118,449.5103
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=reduce-scatter,torch.float32,1.6342,2.0908,22.2473,477.4121
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=transpose,torch.float32,1.8467,2.6156,37.1118,468.0679
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=reduce-scatter,torch.float32,5.1033,5.1485,40.8032,721.8091
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=transpose,torch.float32,5.3445,6.3369,74.2236,740.2983
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=reduce-scatter,torch.float32,2.2542,5.1574,142.5057,348.6899
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=transpose,torch.float32,2.2119,2.9531,284.6166,546.5986
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=reduce-scatter,torch.float32,2.6130,3.5305,142.5057,1858.8589
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=transpose,torch.float32,2.6869,3.8645,284.6166,2000.9697
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=reduce-scatter,torch.float32,3.3987,3.4281,179.2159,2109.2749
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=transpose,torch.float32,3.1890,3.1127,284.6166,2144.5166
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=reduce-scatter,torch.float32,4.4413,5.1500,321.3268,1127.9189
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=transpose,torch.float32,5.4005,6.0225,569.2331,1469.4844
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=reduce-scatter,torch.bfloat16,2.8191,3.8018,142.5057,1858.8589
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=transpose,torch.bfloat16,2.7277,4.0000,284.6166,2000.9697
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=reduce-scatter,torch.bfloat16,3.6037,3.2398,179.2159,1873.3970
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,4,2,2,polar_exchange=transpose,torch.bfloat16,3.4527,3.0753,284.6166,1945.8320
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,8,2,4,kv_exchange=all-gather,torch.float32,7.0669,10.6139,0.2472,153.3169
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,8,2,4,kv_exchange=ring,torch.float32,7.4889,17.6090,0.2472,110.1636
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,8,2,4,kv_exchange=all-gather,torch.float16,2.5758,1.8559,0.2472,125.6548
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,8,2,4,kv_exchange=ring,torch.float16,4.4765,5.4924,0.2472,97.2998
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,8,2,4,kv_exchange=all-gather,torch.float32,1.3718,1.8338,0.0021,113.8384
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,8,2,4,kv_exchange=ring,torch.float32,1.9761,4.3663,0.0021,105.9238
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,8,2,4,kv_exchange=all-gather,torch.float16,2.1026,3.3320,0.0164,251.5132
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,8,2,4,kv_exchange=ring,torch.float16,2.6111,5.1092,0.0164,194.2964
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,8,2,4,kv_exchange=all-gather,torch.float16,3.3631,7.6559,0.0330,807.2915
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,8,2,4,kv_exchange=ring,torch.float16,3.5749,11.4763,0.0330,581.5005
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,2,4,"polar_mode=halo-exchange,fused=False",torch.float16,2.2139,3.1411,6.1151,596.6895
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,2,4,"polar_mode=halo-exchange,fused=True",torch.float16,2.0685,3.9420,6.1151,548.3872
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,2,4,"polar_mode=reduce-scatter,fused=False",torch.float16,3.6677,3.8403,6.1171,1419.3472
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,2,4,"polar_mode=reduce-scatter,fused=True",torch.float16,2.9216,4.7066,6.1171,895.9082
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,2,4,"polar_mode=halo-exchange,fused=False",torch.float16,1.5789,1.7339,3.1674,241.7393
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,2,4,"polar_mode=halo-exchange,fused=True",torch.float16,1.2055,2.1090,3.1674,242.2666
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,2,4,"polar_mode=reduce-scatter,fused=False",torch.float16,1.4533,1.9834,3.1683,455.3140
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,2,4,"polar_mode=reduce-scatter,fused=True",torch.float16,1.2275,2.4670,3.1683,324.7964
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,8,2,4,"polar_mode=halo-exchange,fused=False",torch.float16,2.2020,3.4464,20.3963,430.0020
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,8,2,4,"polar_mode=halo-exchange,fused=True",torch.float16,2.9763,5.7844,20.3963,973.6416
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,8,2,4,"polar_mode=reduce-scatter,fused=False",torch.float16,2.4622,3.6464,20.4050,498.6050
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,8,2,4,"polar_mode=reduce-scatter,fused=True",torch.float16,4.6445,7.5887,20.4050,2035.6284
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,8,2,4,"polar_mode=halo-exchange,fused=False",torch.float16,6.5247,10.3598,5.5029,1805.1602
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,8,2,4,"polar_mode=halo-exchange,fused=True",torch.float16,6.7754,15.1480,5.5029,1635.7065
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,8,2,4,"polar_mode=reduce-scatter,fused=False",torch.float16,11.7673,12.5088,5.5049,4465.9404
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,8,2,4,"polar_mode=reduce-scatter,fused=True",torch.float16,12.2034,23.0961,5.5049,2759.7163
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=reduce-scatter,torch.float32,1.4326,1.7367,10.5524,248.7520
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=transpose,torch.float32,1.6056,1.8975,21.1047,259.3042
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=reduce-scatter,torch.float32,1.5442,1.5381,11.1237,270.7075
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=transpose,torch.float32,1.7574,1.8151,21.1047,269.8584
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=reduce-scatter,torch.float32,3.8998,4.8952,21.6760,439.8174
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=transpose,torch.float32,3.9189,5.8567,42.2095,454.7974
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=reduce-scatter,torch.float32,1.7480,3.2110,82.8990,223.8760
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=transpose,torch.float32,1.7753,2.6890,165.5684,340.2559
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=reduce-scatter,torch.float32,1.5968,2.5566,82.8990,973.4292
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=transpose,torch.float32,1.7527,2.8168,165.5684,1056.0986
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=reduce-scatter,torch.float32,1.9354,2.3708,90.1030,1088.7886
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=transpose,torch.float32,2.0647,2.6476,165.5684,1140.2080
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=reduce-scatter,torch.float32,3.8634,5.3260,172.7724,620.1011
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=transpose,torch.float32,4.2565,5.7562,331.1368,842.4458
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=reduce-scatter,torch.bfloat16,1.8694,2.6561,82.8990,973.4292
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=transpose,torch.bfloat16,2.0165,2.9186,165.5684,1056.0986
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=reduce-scatter,torch.bfloat16,2.1010,2.5014,90.1030,970.1978
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,8,2,4,polar_exchange=transpose,torch.bfloat16,2.3041,2.9424,165.5684,1034.6982
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,4,4,1,kv_exchange=all-gather,torch.float32,8.5302,19.7708,0.2472,163.3462
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,4,4,1,kv_exchange=ring,torch.float32,8.7909,20.4426,0.2472,155.7461
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,4,4,1,kv_exchange=all-gather,torch.float16,2.5007,2.6774,0.2472,139.4976
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,4,4,1,kv_exchange=ring,torch.float16,2.7955,3.4960,0.2472,129.9868
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,4,4,1,kv_exchange=all-gather,torch.float32,0.8736,1.2583,0.0014,116.1221
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,4,4,1,kv_exchange=ring,torch.float32,0.8681,1.2470,0.0014,116.1221
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,4,4,1,kv_exchange=all-gather,torch.float16,2.1787,4.1341,0.0089,244.8306
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,4,4,1,kv_exchange=ring,torch.float16,2.1541,4.1365,0.0089,244.8306
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,4,4,1,kv_exchange=all-gather,torch.float16,6.1212,18.1373,0.0179,782.4668
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,4,4,1,kv_exchange=ring,torch.float16,6.1078,18.1298,0.0179,782.4668
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,4,1,"polar_mode=halo-exchange,fused=False",torch.float16,3.0896,6.2355,5.2573,864.7764
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,4,1,"polar_mode=halo-exchange,fused=True",torch.float16,3.0995,8.8391,5.2573,930.1670
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,4,1,"polar_mode=reduce-scatter,fused=False",torch.float16,10.8813,9.3311,5.2599,4471.8105
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,4,1,"polar_mode=reduce-scatter,fused=True",torch.float16,6.9397,12.7907,5.2599,2731.5762
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,4,1,"polar_mode=halo-exchange,fused=False",torch.float16,1.3195,2.7405,2.7412,366.9370
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,4,1,"polar_mode=halo-exchange,fused=True",torch.float16,1.6106,3.5659,2.7412,381.1479
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,4,1,"polar_mode=reduce-scatter,fused=False",torch.float16,3.0834,3.8701,2.7445,1265.6826
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,4,4,1,"polar_mode=reduce-scatter,fused=True",torch.float16,2.0672,4.7295,2.7445,830.6240
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,4,4,1,"polar_mode=halo-exchange,fused=False",torch.float16,3.3205,6.9047,17.6151,772.9395
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,4,4,1,"polar_mode=halo-exchange,fused=True",torch.float16,3.4497,9.4001,17.6151,841.5576
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,4,4,1,"polar_mode=reduce-scatter,fused=False",torch.float16,5.0550,7.6985,17.6365,1295.5122
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,4,4,1,"polar_mode=reduce-scatter,fused=True",torch.float16,6.3345,12.9651,17.6365,2074.9644
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,4,4,1,"polar_mode=halo-exchange,fused=False",torch.float16,11.1444,22.4600,4.7019,2674.2285
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,4,4,1,"polar_mode=halo-exchange,fused=True",torch.float16,11.2120,30.0611,4.7019,2888.6479
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,4,4,1,"polar_mode=reduce-scatter,fused=False",torch.float16,36.7183,32.1115,4.7046,14340.7227
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,4,4,1,"polar_mode=reduce-scatter,fused=True",torch.float16,30.9461,56.4808,4.7046,8712.1523
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=reduce-scatter,torch.float32,1.6083,1.8912,13.0188,447.3960
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=transpose,torch.float32,2.0670,2.2757,52.0752,464.4736
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=reduce-scatter,torch.float32,1.5620,1.6380,20.8740,617.3813
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=transpose,torch.float32,2.1284,2.1925,52.0752,458.8721
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=reduce-scatter,torch.float32,4.4864,4.2516,33.8928,745.1914
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=transpose,torch.float32,5.3133,5.9430,104.1504,708.5474
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=reduce-scatter,torch.float32,2.5124,2.5001,97.8147,305.3188
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=transpose,torch.float32,2.5217,2.8549,389.6377,704.2007
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=reduce-scatter,torch.float32,3.1331,3.0653,97.8147,2073.2749
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=transpose,torch.float32,2.5746,3.4228,389.6377,2365.0977
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=reduce-scatter,torch.float32,4.0528,3.8412,163.0930,2403.4346
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=transpose,torch.float32,2.7330,2.8836,389.6377,2432.4829
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=reduce-scatter,torch.float32,5.1678,5.0732,260.3673,1079.7686
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=transpose,torch.float32,5.3517,6.0880,779.2754,1811.8882
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=reduce-scatter,torch.bfloat16,3.6610,3.3741,97.8147,2073.2749
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=transpose,torch.bfloat16,2.8594,3.6778,389.6377,2365.0977
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=reduce-scatter,torch.bfloat16,4.1812,3.3767,163.0930,2077.8662
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,4,4,1,polar_exchange=transpose,torch.bfloat16,3.1364,3.3048,389.6377,2335.3389
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,8,4,2,kv_exchange=all-gather,torch.float32,7.0814,10.6107,0.2472,153.3169
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,8,4,2,kv_exchange=ring,torch.float32,7.4551,17.6034,0.2472,110.1636
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,8,4,2,kv_exchange=all-gather,torch.float16,2.5869,2.2015,0.2472,125.6548
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,8,4,2,kv_exchange=ring,torch.float16,4.4827,7.9438,0.2472,97.2998
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,8,4,2,kv_exchange=all-gather,torch.float32,1.3247,1.7579,0.0014,98.0166
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,8,4,2,kv_exchange=ring,torch.float32,1.2249,2.6400,0.0014,101.9683
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,8,4,2,kv_exchange=all-gather,torch.float16,2.2188,3.2873,0.0089,188.2241
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,8,4,2,kv_exchange=ring,torch.float16,2.0600,3.9691,0.0089,188.2241
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,8,4,2,kv_exchange=all-gather,torch.float16,4.2185,10.4299,0.0179,554.7812
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,8,4,2,kv_exchange=ring,torch.float16,4.1205,12.0707,0.0179,554.7812
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,4,2,"polar_mode=halo-exchange,fused=False",torch.float16,2.5043,4.4091,5.2573,595.8311
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,4,2,"polar_mode=halo-exchange,fused=True",torch.float16,2.2238,5.4616,5.2573,516.6592
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,4,2,"polar_mode=reduce-scatter,fused=False",torch.float16,6.2983,5.9507,5.2599,2272.7871
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,4,2,"polar_mode=reduce-scatter,fused=True",torch.float16,4.2955,7.5847,5.2599,1464.8262
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,4,2,"polar_mode=halo-exchange,fused=False",torch.float16,1.3347,2.3751,2.7412,241.3140
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,4,2,"polar_mode=halo-exchange,fused=True",torch.float16,1.2906,2.8289,2.7412,229.0269
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,4,2,"polar_mode=reduce-scatter,fused=False",torch.float16,2.1229,2.8852,2.7445,668.4658
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,4,2,"polar_mode=reduce-scatter,fused=True",torch.float16,1.5750,3.4925,2.7445,465.6318
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,8,4,2,"polar_mode=halo-exchange,fused=False",torch.float16,2.4659,4.4190,17.6151,427.3101
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,8,4,2,"polar_mode=halo-exchange,fused=True",torch.float16,2.8046,6.3264,17.6151,679.3774
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,8,4,2,"polar_mode=reduce-scatter,fused=False",torch.float16,3.3455,4.9188,17.6365,696.9497
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,8,4,2,"polar_mode=reduce-scatter,fused=True",torch.float16,5.1158,9.2874,17.6365,1837.3965
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,8,4,2,"polar_mode=halo-exchange,fused=False",torch.float16,7.3932,13.5486,4.7019,1804.3589
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,8,4,2,"polar_mode=halo-exchange,fused=True",torch.float16,6.5164,16.2681,4.7019,1540.1577
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,8,4,2,"polar_mode=reduce-scatter,fused=False",torch.float16,20.3948,18.3065,4.7046,7228.2568
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,8,4,2,"polar_mode=reduce-scatter,fused=True",torch.float16,17.2768,30.2578,4.7046,4606.8784
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=reduce-scatter,torch.float32,1.4975,1.7331,9.2780,259.8511
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=transpose,torch.float32,1.8354,1.9968,37.1118,275.3110
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=reduce-scatter,torch.float32,1.5560,1.5736,11.1237,341.7212
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=transpose,torch.float32,1.8330,1.9290,37.1118,293.8687
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=reduce-scatter,torch.float32,3.7777,4.6459,20.4016,432.2793
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=transpose,torch.float32,4.2369,4.4368,74.2236,457.8179
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=reduce-scatter,torch.float32,2.1308,2.6656,71.4502,218.3760
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=transpose,torch.float32,2.0273,2.3503,284.6166,518.8306
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=reduce-scatter,torch.float32,1.9644,2.8591,71.4502,1091.3579
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=transpose,torch.float32,1.9847,2.5275,284.6166,1304.5244
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=reduce-scatter,torch.float32,2.6839,2.5548,89.6079,1258.2505
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=transpose,torch.float32,2.3489,2.3009,284.6166,1447.2798
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=reduce-scatter,torch.float32,4.2410,4.3397,160.6634,627.8232
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=transpose,torch.float32,4.7697,4.8100,569.2331,1226.2690
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=reduce-scatter,torch.bfloat16,2.1655,2.4273,71.4502,1091.3579
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=transpose,torch.bfloat16,2.2616,2.7289,284.6166,1304.5244
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=reduce-scatter,torch.bfloat16,2.8346,2.3342,89.6079,1091.0264
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,8,4,2,polar_exchange=transpose,torch.bfloat16,2.6800,2.3611,284.6166,1312.2725
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,8,8,1,kv_exchange=all-gather,torch.float32,7.1058,10.8137,0.2472,153.5366
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA GB200,nccl,8,8,1,kv_exchange=ring,torch.float32,7.6295,17.9473,0.2472,111.1772
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,8,8,1,kv_exchange=all-gather,torch.float16,2.5581,1.7174,0.2472,126.6655
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA GB200,nccl,8,8,1,kv_exchange=ring,torch.float16,4.4580,5.5769,0.2472,98.0259
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,8,8,1,kv_exchange=all-gather,torch.float32,0.8717,1.2390,0.0010,90.6821
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA GB200,nccl,8,8,1,kv_exchange=ring,torch.float32,0.8889,1.2726,0.0010,90.6821
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,8,8,1,kv_exchange=all-gather,torch.float16,2.0999,3.7320,0.0052,156.5801
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA GB200,nccl,8,8,1,kv_exchange=ring,torch.float16,2.0551,3.8782,0.0052,156.5801
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,8,8,1,kv_exchange=all-gather,torch.float16,5.4174,15.7412,0.0103,429.4658
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA GB200,nccl,8,8,1,kv_exchange=ring,torch.float16,5.4103,15.7393,0.0103,429.4658
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,8,1,"polar_mode=halo-exchange,fused=False",torch.float16,2.5901,5.3517,4.5566,468.5688
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,8,1,"polar_mode=halo-exchange,fused=True",torch.float16,2.5895,7.4236,4.5566,502.3188
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,8,1,"polar_mode=reduce-scatter,fused=False",torch.float16,10.9967,8.6889,4.5597,3980.6807
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,8,1,"polar_mode=reduce-scatter,fused=True",torch.float16,6.8596,11.8954,4.5597,2604.3135
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,8,1,"polar_mode=halo-exchange,fused=False",torch.float16,1.1743,2.5931,2.4014,222.3623
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,8,1,"polar_mode=halo-exchange,fused=True",torch.float16,1.1833,3.0957,2.4014,229.3442
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,8,1,"polar_mode=reduce-scatter,fused=False",torch.float16,3.1883,3.5698,2.3964,1143.5176
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA GB200,nccl,8,8,1,"polar_mode=reduce-scatter,fused=True",torch.float16,2.0601,4.2761,2.3964,751.5254
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,8,8,1,"polar_mode=halo-exchange,fused=False",torch.float16,2.7974,5.7530,15.3544,425.2280
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,8,8,1,"polar_mode=halo-exchange,fused=True",torch.float16,2.8297,7.8526,15.3544,461.3862
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,8,8,1,"polar_mode=reduce-scatter,fused=False",torch.float16,4.7153,6.5389,15.4023,1120.5508
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA GB200,nccl,8,8,1,"polar_mode=reduce-scatter,fused=True",torch.float16,6.0155,11.9743,15.4023,1847.7832
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,8,8,1,"polar_mode=halo-exchange,fused=False",torch.float16,8.0315,17.0830,4.1006,1394.4082
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,8,8,1,"polar_mode=halo-exchange,fused=True",torch.float16,8.0293,23.1161,4.1006,1506.8916
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,8,8,1,"polar_mode=reduce-scatter,fused=False",torch.float16,35.8496,27.3470,4.1036,12753.8892
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA GB200,nccl,8,8,1,"polar_mode=reduce-scatter,fused=True",torch.float16,30.5239,53.6451,4.1036,8302.2017
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=reduce-scatter,torch.float32,1.6499,1.8955,6.5094,359.9365
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=transpose,torch.float32,2.2335,2.3280,52.0752,290.6260
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=reduce-scatter,torch.float32,1.5998,1.5977,10.7666,530.8530
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=transpose,torch.float32,2.3000,2.2879,52.0752,300.8447
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=reduce-scatter,torch.float32,3.6207,4.1178,17.2760,593.9067
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=transpose,torch.float32,5.4492,5.0427,104.1504,465.2388
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=reduce-scatter,torch.float32,2.1032,2.6079,49.1776,208.7900
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=transpose,torch.float32,2.5428,2.9933,389.6377,676.4639
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=reduce-scatter,torch.float32,2.9591,2.7775,49.1776,1286.2378
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=transpose,torch.float32,2.5266,3.1806,389.6377,1287.0312
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=reduce-scatter,torch.float32,3.8834,3.8820,86.8740,2004.2559
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=transpose,torch.float32,2.4509,3.2945,389.6377,1417.4341
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=reduce-scatter,torch.float32,5.4253,5.2094,135.5112,771.5767
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=transpose,torch.float32,5.4512,6.2766,779.2754,1492.0322
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=reduce-scatter,torch.bfloat16,3.1988,3.0061,49.1776,1019.5469
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=transpose,torch.bfloat16,2.6198,3.3177,389.6377,1287.0312
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=reduce-scatter,torch.bfloat16,4.0041,3.1979,86.8740,1417.0610
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA GB200,nccl,8,8,1,polar_exchange=transpose,torch.bfloat16,2.9786,3.2659,389.6377,1320.3340
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=reduce-scatter,torch.float32,1.4686,2.0829,37.1118,797.9087
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=transpose,torch.float32,1.4675,2.0861,37.1118,797.9087
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=reduce-scatter,torch.float32,1.8247,1.9469,37.1118,816.4663
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=transpose,torch.float32,1.8329,1.9302,37.1118,816.4663
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=reduce-scatter,torch.float32,3.2539,4.3122,74.2236,1305.2593
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=transpose,torch.float32,3.2513,4.3716,74.2236,1305.2593
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=reduce-scatter,torch.float32,1.1470,1.5134,284.6166,586.1816
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=transpose,torch.float32,1.1708,1.5240,284.6166,586.1816
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=reduce-scatter,torch.float32,5.7574,7.6744,284.6166,3648.3916
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=transpose,torch.float32,5.7574,7.6658,284.6166,3648.3916
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=reduce-scatter,torch.float32,6.4456,8.4727,284.6166,3793.5215
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=transpose,torch.float32,6.4380,8.4755,284.6166,3793.5215
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=reduce-scatter,torch.float32,3.8488,4.4159,569.2331,2019.5479
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=transpose,torch.float32,3.9210,4.4009,569.2331,2019.5479
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=reduce-scatter,torch.bfloat16,5.9142,7.6389,284.6166,3648.3916
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=transpose,torch.bfloat16,5.9114,7.6455,284.6166,3648.3916
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=reduce-scatter,torch.bfloat16,6.3223,7.8402,284.6166,3467.4829
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,polar_exchange=transpose,torch.bfloat16,6.3157,7.8401,284.6166,3467.4829
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=reduce-scatter,torch.float32,0.9884,1.4954,21.1047,433.5034
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=transpose,torch.float32,1.0321,1.4812,21.1047,433.5034
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=reduce-scatter,torch.float32,1.3006,1.2430,21.1047,444.0576
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=transpose,torch.float32,1.2937,1.2530,21.1047,444.0576
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=reduce-scatter,torch.float32,2.6574,2.8467,42.2095,782.2778
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=transpose,torch.float32,2.7368,4.4012,42.2095,782.2778
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=reduce-scatter,torch.float32,1.0538,1.4630,165.5684,360.0688
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=transpose,torch.float32,1.0842,1.4779,165.5684,360.0688
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=reduce-scatter,torch.float32,3.3721,4.2057,165.5684,1880.1611
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=transpose,torch.float32,3.3802,4.2136,165.5684,1880.1611
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=reduce-scatter,torch.float32,3.6800,4.6086,165.5684,1965.7656
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=transpose,torch.float32,3.6867,4.5943,165.5684,1965.7656
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=reduce-scatter,torch.float32,2.8657,3.0701,331.1368,1123.3662
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=transpose,torch.float32,2.8887,3.1334,331.1368,1123.3662
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=reduce-scatter,torch.bfloat16,3.4368,4.2223,165.5684,1880.1611
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=transpose,torch.bfloat16,3.4400,4.2194,165.5684,1880.1611
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=reduce-scatter,torch.bfloat16,3.6011,4.2509,165.5684,1796.2271
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,polar_exchange=transpose,torch.bfloat16,3.6018,4.2730,165.5684,1796.2271
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=reduce-scatter,torch.float32,1.0303,1.3804,11.3708,249.9219
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=transpose,torch.float32,1.1115,1.3607,11.3708,249.9219
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=reduce-scatter,torch.float32,1.2331,1.2002,11.3708,256.3120
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=transpose,torch.float32,1.2358,1.2193,11.3708,256.3120
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=reduce-scatter,torch.float32,2.9242,2.9284,22.7417,516.6499
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=transpose,torch.float32,2.8479,3.5094,22.7417,516.6499
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=reduce-scatter,torch.float32,1.1576,1.8954,88.8818,221.2700
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=transpose,torch.float32,1.1213,1.6814,88.8818,221.2700
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=reduce-scatter,torch.float32,1.9806,2.5186,88.8818,978.8843
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=transpose,torch.float32,1.9789,2.4026,88.8818,978.8843
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=reduce-scatter,torch.float32,2.1224,2.6742,88.8818,1026.1450
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=transpose,torch.float32,2.1474,2.9505,88.8818,1026.1450
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=reduce-scatter,torch.float32,2.8927,3.1485,177.7636,623.7881
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=transpose,torch.float32,2.9167,3.2710,177.7636,623.7881
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=reduce-scatter,torch.bfloat16,2.0436,2.4565,88.8818,978.8843
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=transpose,torch.bfloat16,2.0182,2.4533,88.8818,978.8843
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=reduce-scatter,torch.bfloat16,2.1345,2.4663,88.8818,939.1475
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,polar_exchange=transpose,torch.bfloat16,2.1002,2.4881,88.8818,939.1475
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=reduce-scatter,torch.float32,1.1794,1.8927,26.0376,786.8345
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=transpose,torch.float32,1.1522,1.9632,52.0752,812.8721
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=reduce-scatter,torch.float32,1.8668,2.1705,36.7822,815.9717
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=transpose,torch.float32,1.6114,1.6195,52.0752,775.6299
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=reduce-scatter,torch.float32,3.2378,4.1192,62.8198,1198.1533
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=transpose,torch.float32,3.1861,3.5548,104.1504,1196.8677
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=reduce-scatter,torch.float32,1.2962,1.6499,195.0891,498.6475
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=transpose,torch.float32,1.4645,1.8737,389.6377,759.6699
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=reduce-scatter,torch.float32,4.9442,6.5625,195.0891,3563.0879
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=transpose,torch.float32,4.6548,6.4429,389.6377,3757.6367
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=reduce-scatter,torch.float32,7.0170,10.7225,282.9663,3784.7080
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=transpose,torch.float32,5.4268,6.5288,389.6377,3698.9873
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=reduce-scatter,torch.float32,3.9122,4.3656,477.5150,1868.7173
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=transpose,torch.float32,3.8007,4.3689,779.2754,2260.7017
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=reduce-scatter,torch.bfloat16,4.9306,6.0066,195.0891,3563.0879
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=transpose,torch.bfloat16,4.7137,6.3008,389.6377,3757.6367
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=reduce-scatter,torch.bfloat16,6.5537,8.0282,282.9663,3586.7017
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,polar_exchange=transpose,torch.bfloat16,4.9984,6.0148,389.6377,3601.7549
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=reduce-scatter,torch.float32,1.2341,1.6748,18.5559,430.9546
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=transpose,torch.float32,1.3222,1.8057,37.1118,449.5103
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=reduce-scatter,torch.float32,1.5498,1.7491,22.2473,477.4121
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=transpose,torch.float32,1.5760,1.6597,37.1118,468.0679
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=reduce-scatter,torch.float32,3.2315,3.2619,40.8032,721.8091
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=transpose,torch.float32,3.8428,3.6455,74.2236,740.2983
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=reduce-scatter,torch.float32,1.4160,1.7551,142.5057,348.6899
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=transpose,torch.float32,1.5480,1.8920,284.6166,546.5986
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=reduce-scatter,torch.float32,3.8848,5.0576,142.5057,1858.8589
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=transpose,torch.float32,3.7446,4.9347,284.6166,2000.9697
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=reduce-scatter,torch.float32,4.9985,6.5047,179.2159,2109.2749
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=transpose,torch.float32,4.2755,4.6690,284.6166,2144.5166
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=reduce-scatter,torch.float32,3.5200,3.6288,321.3268,1127.9189
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=transpose,torch.float32,3.8716,4.0901,569.2331,1469.4844
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=reduce-scatter,torch.bfloat16,3.9438,4.6427,142.5057,1858.8589
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=transpose,torch.bfloat16,3.7888,4.9217,284.6166,2000.9697
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=reduce-scatter,torch.bfloat16,4.7988,5.4964,179.2159,1873.3970
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,polar_exchange=transpose,torch.bfloat16,4.1473,4.3816,284.6166,1945.8320
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=reduce-scatter,torch.float32,1.1661,1.5015,10.5524,248.7520
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=transpose,torch.float32,1.3197,1.6157,21.1047,259.3042
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=reduce-scatter,torch.float32,1.3386,1.3787,11.1237,270.7075
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=transpose,torch.float32,1.5054,1.4798,21.1047,269.8584
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=reduce-scatter,torch.float32,3.0443,3.0408,21.6760,439.8174
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=transpose,torch.float32,3.4785,3.5874,42.2095,454.7974
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=reduce-scatter,torch.float32,1.3108,1.7140,82.8990,223.8760
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=transpose,torch.float32,1.4437,1.8995,165.5684,340.2559
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=reduce-scatter,torch.float32,2.3490,2.9653,82.8990,973.4292
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=transpose,torch.float32,2.2246,3.0262,165.5684,1056.0986
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=reduce-scatter,torch.float32,2.9332,3.6267,90.1030,1088.7886
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=transpose,torch.float32,2.5359,2.7551,165.5684,1140.2080
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=reduce-scatter,torch.float32,3.1382,3.5710,172.7724,620.1011
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=transpose,torch.float32,3.5627,4.2165,331.1368,842.4458
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=reduce-scatter,torch.bfloat16,2.3177,2.7868,82.8990,973.4292
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=transpose,torch.bfloat16,2.2698,3.1070,165.5684,1056.0986
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=reduce-scatter,torch.bfloat16,2.8000,3.0812,90.1030,970.1978
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,polar_exchange=transpose,torch.bfloat16,2.4487,2.6381,165.5684,1034.6982
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=reduce-scatter,torch.float32,1.2093,1.5157,13.0188,447.3960
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=transpose,torch.float32,1.3456,1.6699,52.0752,464.4736
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=reduce-scatter,torch.float32,1.7590,1.9149,20.8740,617.3813
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=transpose,torch.float32,1.3518,1.4848,52.0752,458.8721
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=reduce-scatter,torch.float32,3.1470,3.3166,33.8928,745.1914
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=transpose,torch.float32,3.0031,3.1256,104.1504,708.5474
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=reduce-scatter,torch.float32,1.3691,1.6534,97.8147,305.3188
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=transpose,torch.float32,1.5473,1.8513,389.6377,704.2007
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=reduce-scatter,torch.float32,3.8524,4.7835,97.8147,2073.2749
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=transpose,torch.float32,2.8438,3.6147,389.6377,2365.0977
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=reduce-scatter,torch.float32,6.0788,9.3662,163.0930,2403.4346
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=transpose,torch.float32,3.2257,3.5779,389.6377,2432.4829
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=reduce-scatter,torch.float32,3.8554,3.4938,260.3673,1079.7686
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=transpose,torch.float32,3.6615,4.1529,779.2754,1811.8882
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=reduce-scatter,torch.bfloat16,3.5990,3.8328,97.8147,2073.2749
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=transpose,torch.bfloat16,2.9658,3.7365,389.6377,2365.0977
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=reduce-scatter,torch.bfloat16,5.3758,6.4467,163.0930,2077.8662
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,polar_exchange=transpose,torch.bfloat16,3.0202,3.4318,389.6377,2335.3389
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=reduce-scatter,torch.float32,1.2145,1.6610,9.2780,259.8511
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=transpose,torch.float32,1.4342,1.6749,37.1118,275.3110
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=reduce-scatter,torch.float32,1.3511,1.5760,11.1237,341.7212
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=transpose,torch.float32,1.5410,1.6200,37.1118,293.8687
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=reduce-scatter,torch.float32,3.0025,3.3146,20.4016,432.2793
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=transpose,torch.float32,3.4942,3.7965,74.2236,457.8179
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=reduce-scatter,torch.float32,1.4742,1.8558,71.4502,218.3760
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=transpose,torch.float32,1.5298,2.0365,284.6166,518.8306
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=reduce-scatter,torch.float32,2.8001,3.3351,71.4502,1091.3579
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=transpose,torch.float32,2.2823,2.9831,284.6166,1304.5244
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=reduce-scatter,torch.float32,4.0371,5.4018,89.6079,1258.2505
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=transpose,torch.float32,2.6131,2.6551,284.6166,1447.2798
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=reduce-scatter,torch.float32,3.4020,3.7720,160.6634,627.8232
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=transpose,torch.float32,3.9237,4.3803,569.2331,1226.2690
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=reduce-scatter,torch.bfloat16,2.6839,2.9743,71.4502,1091.3579
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=transpose,torch.bfloat16,2.3808,3.0645,284.6166,1304.5244
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=reduce-scatter,torch.bfloat16,3.6661,4.1187,89.6079,1091.0264
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,polar_exchange=transpose,torch.bfloat16,2.5437,2.5604,284.6166,1312.2725
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=reduce-scatter,torch.float32,1.2427,1.3813,6.5094,359.9365
+dist_sht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=transpose,torch.float32,1.3368,1.6203,52.0752,290.6260
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=reduce-scatter,torch.float32,1.7163,1.9120,10.7666,530.8530
+dist_isht_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=transpose,torch.float32,1.4430,1.4531,52.0752,300.8447
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=reduce-scatter,torch.float32,3.2842,3.1090,17.2760,593.9067
+dist_specconv_fwd_bwd_hdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=transpose,torch.float32,3.1467,3.5989,104.1504,465.2388
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=reduce-scatter,torch.float32,1.4535,1.9006,49.1776,208.7900
+dist_sht_fwd_bwd_qdeg_b1_c16_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=transpose,torch.float32,2.1541,2.2543,389.6377,676.4639
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=reduce-scatter,torch.float32,3.4185,3.8226,49.1776,1286.2378
+dist_sht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=transpose,torch.float32,1.8591,2.7603,389.6377,1287.0312
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=reduce-scatter,torch.float32,5.7453,8.6038,86.8740,2004.2559
+dist_isht_fwd_bwd_qdeg_b1_c256_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=transpose,torch.float32,2.1549,2.1920,389.6377,1417.4341
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=reduce-scatter,torch.float32,3.8458,3.8125,135.5112,771.5767
+dist_specconv_fwd_bwd_qdeg_b1_c64_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=transpose,torch.float32,3.8039,4.8721,779.2754,1492.0322
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=reduce-scatter,torch.bfloat16,3.0271,3.0548,49.1776,1019.5469
+dist_sht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=transpose,torch.bfloat16,2.0227,2.8933,389.6377,1287.0312
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=reduce-scatter,torch.bfloat16,4.9471,5.8389,86.8740,1417.0610
+dist_isht_fwd_bwd_qdeg_b1_c256_bfloat16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,polar_exchange=transpose,torch.bfloat16,2.1711,2.2986,389.6377,1320.3340
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,kv_exchange=all-gather,torch.float32,21.2099,42.7101,0.2472,199.0679
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,kv_exchange=ring,torch.float32,21.3287,42.7374,0.2472,231.0806
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,kv_exchange=all-gather,torch.float16,2.6515,6.3276,0.2472,167.1831
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,kv_exchange=ring,torch.float16,2.8554,6.8664,0.2472,187.4565
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,kv_exchange=all-gather,torch.float32,1.0294,1.3639,0.0034,199.8047
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,kv_exchange=ring,torch.float32,0.9676,1.7544,0.0034,215.6177
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,kv_exchange=all-gather,torch.float16,2.3073,7.9591,0.0315,543.6909
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,kv_exchange=ring,torch.float16,2.3514,9.0596,0.0315,543.6909
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,kv_exchange=all-gather,torch.float16,8.9435,36.7724,0.0631,1985.0464
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,kv_exchange=ring,torch.float16,8.6053,38.4162,0.0631,1985.0464
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,"polar_mode=halo-exchange,fused=False",torch.float16,7.5352,11.5065,12.2301,2169.0156
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,"polar_mode=halo-exchange,fused=True",torch.float16,6.3202,14.8827,12.2301,1852.1216
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,"polar_mode=reduce-scatter,fused=False",torch.float16,7.5364,11.5108,12.2301,2169.0156
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,"polar_mode=reduce-scatter,fused=True",torch.float16,6.3227,14.9184,12.2301,1852.1216
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,"polar_mode=halo-exchange,fused=False",torch.float16,2.7290,4.9386,6.3349,755.1118
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,"polar_mode=halo-exchange,fused=True",torch.float16,2.3898,6.1742,6.3349,706.5259
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,"polar_mode=reduce-scatter,fused=False",torch.float16,2.7384,4.9181,6.3349,755.1118
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,"polar_mode=reduce-scatter,fused=True",torch.float16,2.3924,6.2034,6.3349,706.5259
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,"polar_mode=halo-exchange,fused=False",torch.float16,6.3834,11.5705,40.7926,1486.8408
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,"polar_mode=halo-exchange,fused=True",torch.float16,8.4634,17.8181,40.7926,2489.4087
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,"polar_mode=reduce-scatter,fused=False",torch.float16,6.3989,11.6151,40.7926,1486.8408
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,"polar_mode=reduce-scatter,fused=True",torch.float16,8.4600,17.8702,40.7926,2489.4087
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,"polar_mode=halo-exchange,fused=False",torch.float16,28.0673,44.3700,11.0057,6876.3760
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,"polar_mode=halo-exchange,fused=True",torch.float16,24.0544,53.3285,11.0057,5841.2305
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,"polar_mode=reduce-scatter,fused=False",torch.float16,28.0747,44.3511,11.0057,6876.3760
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,1,2,"polar_mode=reduce-scatter,fused=True",torch.float16,24.0456,53.3626,11.0057,5841.2305
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,kv_exchange=all-gather,torch.float32,10.6547,21.3329,0.2472,163.3462
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,kv_exchange=ring,torch.float32,12.9769,22.2216,0.2472,155.7461
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,kv_exchange=all-gather,torch.float16,1.6867,3.3928,0.2472,139.4976
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,kv_exchange=ring,torch.float16,2.0607,4.1436,0.2472,129.9868
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,kv_exchange=all-gather,torch.float32,1.0835,1.4185,0.0034,163.5889
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,kv_exchange=ring,torch.float32,1.3799,2.9281,0.0034,147.7612
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,kv_exchange=all-gather,torch.float16,1.6529,4.8451,0.0315,430.4780
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,kv_exchange=ring,torch.float16,2.0474,7.1216,0.0315,319.7358
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,kv_exchange=all-gather,torch.float16,5.2818,20.2481,0.0631,1531.5601
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,kv_exchange=ring,torch.float16,5.5155,24.9633,0.0631,1087.9761
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,"polar_mode=halo-exchange,fused=False",torch.float16,4.3244,6.5457,12.2301,1124.8750
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,"polar_mode=halo-exchange,fused=True",torch.float16,3.9181,8.4648,12.2301,1029.4653
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,"polar_mode=reduce-scatter,fused=False",torch.float16,4.3113,6.5403,12.2301,1124.8750
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,"polar_mode=reduce-scatter,fused=True",torch.float16,3.9119,8.4635,12.2301,1029.4653
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,"polar_mode=halo-exchange,fused=False",torch.float16,1.6938,3.0335,6.3349,414.9751
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,"polar_mode=halo-exchange,fused=True",torch.float16,1.5622,3.5970,6.3349,414.9751
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,"polar_mode=reduce-scatter,fused=False",torch.float16,1.6852,3.0283,6.3349,414.9751
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,"polar_mode=reduce-scatter,fused=True",torch.float16,1.5684,3.5919,6.3349,414.9751
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,"polar_mode=halo-exchange,fused=False",torch.float16,3.9986,6.7054,40.7926,795.8491
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,"polar_mode=halo-exchange,fused=True",torch.float16,6.4591,12.3573,40.7926,1881.4995
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,"polar_mode=reduce-scatter,fused=False",torch.float16,4.0019,6.6979,40.7926,795.8491
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,"polar_mode=reduce-scatter,fused=True",torch.float16,6.4515,12.3612,40.7926,1881.4995
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,"polar_mode=halo-exchange,fused=False",torch.float16,15.5020,24.1179,11.0057,3499.2339
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,"polar_mode=halo-exchange,fused=True",torch.float16,16.7218,36.4954,11.0057,3174.5679
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,"polar_mode=reduce-scatter,fused=False",torch.float16,15.5010,24.1169,11.0057,3499.2339
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,1,4,"polar_mode=reduce-scatter,fused=True",torch.float16,16.7277,36.4924,11.0057,3174.5679
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,kv_exchange=all-gather,torch.float32,8.8440,11.3803,0.2472,153.3169
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,kv_exchange=ring,torch.float32,8.8129,18.7799,0.2472,110.1636
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,kv_exchange=all-gather,torch.float16,1.7494,2.0856,0.2472,125.6548
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,kv_exchange=ring,torch.float16,3.0611,4.7744,0.2472,97.2998
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,kv_exchange=all-gather,torch.float32,1.1868,1.6421,0.0034,145.4834
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,kv_exchange=ring,torch.float32,2.2959,4.8456,0.0034,105.9253
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,kv_exchange=all-gather,torch.float16,1.7670,4.1897,0.0315,373.8716
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,kv_exchange=ring,torch.float16,2.2684,7.4259,0.0315,191.9380
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,kv_exchange=all-gather,torch.float16,3.6137,12.0355,0.0631,1304.8169
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,kv_exchange=ring,torch.float16,5.2305,22.0261,0.0631,576.0718
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,"polar_mode=halo-exchange,fused=False",torch.float16,2.5521,3.7813,12.2301,602.8047
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,"polar_mode=halo-exchange,fused=True",torch.float16,2.7211,5.1140,12.2301,618.6250
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,"polar_mode=reduce-scatter,fused=False",torch.float16,2.5246,3.7770,12.2301,602.8047
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,"polar_mode=reduce-scatter,fused=True",torch.float16,2.7223,5.1010,12.2301,618.6250
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,"polar_mode=halo-exchange,fused=False",torch.float16,1.1704,2.0807,6.3349,244.9106
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,"polar_mode=halo-exchange,fused=True",torch.float16,1.2008,2.4617,6.3349,292.3677
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,"polar_mode=reduce-scatter,fused=False",torch.float16,1.1712,2.0663,6.3349,244.9106
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,"polar_mode=reduce-scatter,fused=True",torch.float16,1.1751,2.4557,6.3349,292.3677
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,"polar_mode=halo-exchange,fused=False",torch.float16,2.7224,4.0681,40.7926,450.3535
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,"polar_mode=halo-exchange,fused=True",torch.float16,5.4753,9.9411,40.7926,1577.5449
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,"polar_mode=reduce-scatter,fused=False",torch.float16,2.7222,4.0556,40.7926,450.3535
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,"polar_mode=reduce-scatter,fused=True",torch.float16,5.4841,10.0002,40.7926,1577.5449
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,"polar_mode=halo-exchange,fused=False",torch.float16,8.4397,13.0871,11.0057,1815.1143
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,"polar_mode=halo-exchange,fused=True",torch.float16,10.1570,20.9557,11.0057,1862.5732
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,"polar_mode=reduce-scatter,fused=False",torch.float16,8.4272,13.1052,11.0057,1815.1143
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,1,8,"polar_mode=reduce-scatter,fused=True",torch.float16,10.1554,20.9571,11.0057,1862.5732
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,kv_exchange=all-gather,torch.float32,21.1786,42.7878,0.2472,199.0679
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,kv_exchange=ring,torch.float32,21.3339,42.6789,0.2472,231.0806
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,kv_exchange=all-gather,torch.float16,2.6580,6.3574,0.2472,167.1831
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,kv_exchange=ring,torch.float16,2.8478,6.8462,0.2472,187.4565
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,kv_exchange=all-gather,torch.float32,0.7562,1.0381,0.0021,168.1597
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,kv_exchange=ring,torch.float32,0.7528,1.0385,0.0021,168.1597
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,kv_exchange=all-gather,torch.float16,2.3921,7.4890,0.0164,421.3325
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,kv_exchange=ring,torch.float16,2.3723,7.5044,0.0164,421.3325
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,kv_exchange=all-gather,torch.float16,8.0530,34.3747,0.0330,1488.4634
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,kv_exchange=ring,torch.float16,8.0554,34.3785,0.0330,1488.4634
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,"polar_mode=halo-exchange,fused=False",torch.float16,4.8847,9.5621,6.1151,1656.6504
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,"polar_mode=halo-exchange,fused=True",torch.float16,4.8860,13.6958,6.1151,1785.3223
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,"polar_mode=reduce-scatter,fused=False",torch.float16,12.6683,13.7124,6.1171,5453.5269
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,"polar_mode=reduce-scatter,fused=True",torch.float16,6.8723,15.6092,6.1171,2985.5581
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,"polar_mode=halo-exchange,fused=False",torch.float16,1.7784,4.1606,3.1674,659.5889
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,"polar_mode=halo-exchange,fused=True",torch.float16,1.7811,5.4678,3.1674,690.0693
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,"polar_mode=reduce-scatter,fused=False",torch.float16,3.6562,5.3137,3.1683,1606.2417
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,"polar_mode=reduce-scatter,fused=True",torch.float16,2.1406,5.9511,3.1683,989.2495
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,"polar_mode=halo-exchange,fused=False",torch.float16,5.5520,10.7880,20.3963,1466.6230
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,"polar_mode=halo-exchange,fused=True",torch.float16,5.7413,14.8674,20.3963,1600.2598
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,"polar_mode=reduce-scatter,fused=False",torch.float16,7.2595,11.7490,20.4050,1707.6431
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,"polar_mode=reduce-scatter,fused=True",torch.float16,8.6642,17.8049,20.4050,2527.6206
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,"polar_mode=halo-exchange,fused=False",torch.float16,19.7313,38.3186,5.5029,5233.4702
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,"polar_mode=halo-exchange,fused=True",torch.float16,19.7284,50.3450,5.5029,5649.6440
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,"polar_mode=reduce-scatter,fused=False",torch.float16,44.8861,51.4215,5.5049,17513.9893
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,2,2,1,"polar_mode=reduce-scatter,fused=True",torch.float16,31.5639,67.2038,5.5049,9531.6528
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,kv_exchange=all-gather,torch.float32,10.6871,21.4787,0.2472,163.3462
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,kv_exchange=ring,torch.float32,13.2487,22.2797,0.2472,155.7461
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,kv_exchange=all-gather,torch.float16,1.6987,3.4044,0.2472,139.4976
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,kv_exchange=ring,torch.float16,2.0836,4.1358,0.2472,129.9868
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,kv_exchange=all-gather,torch.float32,1.1336,1.4840,0.0021,131.9438
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,kv_exchange=ring,torch.float32,1.3926,1.9581,0.0021,139.8496
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,kv_exchange=all-gather,torch.float16,2.0098,4.5529,0.0164,308.1196
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,kv_exchange=ring,torch.float16,2.0461,5.4741,0.0164,308.1196
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,kv_exchange=all-gather,torch.float16,5.0626,19.2508,0.0330,1034.3472
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,kv_exchange=ring,torch.float16,5.1402,20.8305,0.0330,1034.3472
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,"polar_mode=halo-exchange,fused=False",torch.float16,3.9309,6.4373,6.1151,1118.7598
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,"polar_mode=halo-exchange,fused=True",torch.float16,3.2647,7.9539,6.1151,960.4863
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,"polar_mode=reduce-scatter,fused=False",torch.float16,7.8883,8.5431,6.1171,2764.0737
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,"polar_mode=reduce-scatter,fused=True",torch.float16,4.6800,9.1045,6.1171,1592.2456
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,"polar_mode=halo-exchange,fused=False",torch.float16,1.5659,3.0793,3.1674,411.8076
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,"polar_mode=halo-exchange,fused=True",torch.float16,1.3992,3.5960,3.1674,387.6553
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,"polar_mode=reduce-scatter,fused=False",torch.float16,2.5928,3.5330,3.1683,838.9565
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,"polar_mode=reduce-scatter,fused=True",torch.float16,1.7127,3.8326,3.1683,545.1558
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,"polar_mode=halo-exchange,fused=False",torch.float16,3.6832,6.7094,20.3963,775.5420
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,"polar_mode=halo-exchange,fused=True",torch.float16,4.8009,10.2111,20.3963,1278.4102
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,"polar_mode=reduce-scatter,fused=False",torch.float16,4.7628,7.2365,20.4050,901.6172
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,"polar_mode=reduce-scatter,fused=True",torch.float16,7.5572,12.8651,20.4050,2242.5913
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,"polar_mode=halo-exchange,fused=False",torch.float16,14.3059,23.6845,5.5029,3493.7310
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,"polar_mode=halo-exchange,fused=True",torch.float16,11.9686,27.1737,5.5029,2973.6855
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,"polar_mode=reduce-scatter,fused=False",torch.float16,27.0040,30.4071,5.5049,8815.2896
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,2,2,"polar_mode=reduce-scatter,fused=True",torch.float16,19.3066,36.2622,5.5049,5017.0283
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,kv_exchange=all-gather,torch.float32,8.8404,11.3419,0.2472,153.3169
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,kv_exchange=ring,torch.float32,8.8290,18.7124,0.2472,110.1636
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,kv_exchange=all-gather,torch.float16,1.7400,2.0685,0.2472,125.6548
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,kv_exchange=ring,torch.float16,3.0265,4.6692,0.2472,97.2998
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,kv_exchange=all-gather,torch.float32,1.2122,1.5614,0.0021,113.8384
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,kv_exchange=ring,torch.float32,1.6512,3.0673,0.0021,105.9238
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,kv_exchange=all-gather,torch.float16,1.9564,3.7284,0.0164,251.5132
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,kv_exchange=ring,torch.float16,2.0038,5.2539,0.0164,194.2964
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,kv_exchange=all-gather,torch.float16,3.3722,11.1575,0.0330,807.2915
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,kv_exchange=ring,torch.float16,3.9495,15.0781,0.0330,581.5005
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,"polar_mode=halo-exchange,fused=False",torch.float16,2.4442,3.7159,6.1151,596.6895
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,"polar_mode=halo-exchange,fused=True",torch.float16,2.2517,4.5254,6.1151,548.3872
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,"polar_mode=reduce-scatter,fused=False",torch.float16,4.3895,5.0658,6.1171,1419.3472
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,"polar_mode=reduce-scatter,fused=True",torch.float16,3.2467,5.5982,6.1171,895.9082
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,"polar_mode=halo-exchange,fused=False",torch.float16,1.1990,2.0645,3.1674,241.7393
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,"polar_mode=halo-exchange,fused=True",torch.float16,1.1368,2.3917,3.1674,242.2666
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,"polar_mode=reduce-scatter,fused=False",torch.float16,1.6439,2.3312,3.1683,455.3140
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,"polar_mode=reduce-scatter,fused=True",torch.float16,1.2944,2.6404,3.1683,324.7964
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,"polar_mode=halo-exchange,fused=False",torch.float16,2.4798,4.0608,20.3963,430.0020
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,"polar_mode=halo-exchange,fused=True",torch.float16,3.8077,7.4095,20.3963,973.6416
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,"polar_mode=reduce-scatter,fused=False",torch.float16,2.9696,4.3187,20.4050,498.6050
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,"polar_mode=reduce-scatter,fused=True",torch.float16,6.3516,9.9422,20.4050,2035.6284
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,"polar_mode=halo-exchange,fused=False",torch.float16,7.9726,12.8688,5.5029,1805.1602
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,"polar_mode=halo-exchange,fused=True",torch.float16,8.4735,18.8670,5.5029,1635.7065
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,"polar_mode=reduce-scatter,fused=False",torch.float16,14.3156,16.3053,5.5049,4465.9404
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,2,4,"polar_mode=reduce-scatter,fused=True",torch.float16,14.7230,28.0128,5.5049,2759.7163
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,kv_exchange=all-gather,torch.float32,10.7079,21.3311,0.2472,163.3462
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,kv_exchange=ring,torch.float32,13.0809,22.2782,0.2472,155.7461
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,kv_exchange=all-gather,torch.float16,1.7118,3.3973,0.2472,139.4976
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,kv_exchange=ring,torch.float16,2.0806,4.1272,0.2472,129.9868
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,kv_exchange=all-gather,torch.float32,0.7815,1.0517,0.0014,116.1221
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,kv_exchange=ring,torch.float32,0.7722,1.0506,0.0014,116.1221
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,kv_exchange=all-gather,torch.float16,2.1005,6.2393,0.0089,244.8306
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,kv_exchange=ring,torch.float16,2.1022,6.3594,0.0089,244.8306
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,kv_exchange=all-gather,torch.float16,6.7516,29.4570,0.0179,782.4668
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,kv_exchange=ring,torch.float16,6.7614,29.4244,0.0179,782.4668
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,"polar_mode=halo-exchange,fused=False",torch.float16,3.7825,7.7575,5.2573,864.7764
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,"polar_mode=halo-exchange,fused=True",torch.float16,3.8167,11.0124,5.2573,930.1670
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,"polar_mode=reduce-scatter,fused=False",torch.float16,12.3426,12.5527,5.2599,4471.8105
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,"polar_mode=reduce-scatter,fused=True",torch.float16,6.0726,13.3910,5.2599,2731.5762
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,"polar_mode=halo-exchange,fused=False",torch.float16,1.5952,3.2854,2.7412,366.9370
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,"polar_mode=halo-exchange,fused=True",torch.float16,1.5796,4.4784,2.7412,381.1479
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,"polar_mode=reduce-scatter,fused=False",torch.float16,3.4734,4.5805,2.7445,1265.6826
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,"polar_mode=reduce-scatter,fused=True",torch.float16,1.8202,4.8527,2.7445,830.6240
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,"polar_mode=halo-exchange,fused=False",torch.float16,3.9842,8.3287,17.6151,772.9395
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,"polar_mode=halo-exchange,fused=True",torch.float16,4.0815,11.4630,17.6151,841.5576
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,"polar_mode=reduce-scatter,fused=False",torch.float16,6.4698,9.5346,17.6365,1295.5122
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,"polar_mode=reduce-scatter,fused=True",torch.float16,8.1874,15.9888,17.6365,2074.9644
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,"polar_mode=halo-exchange,fused=False",torch.float16,13.7412,27.4516,4.7019,2674.2285
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,"polar_mode=halo-exchange,fused=True",torch.float16,13.7299,36.7136,4.7019,2888.6479
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,"polar_mode=reduce-scatter,fused=False",torch.float16,41.3689,42.9315,4.7046,14340.7227
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,4,4,1,"polar_mode=reduce-scatter,fused=True",torch.float16,29.1609,60.4727,4.7046,8712.1523
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,kv_exchange=all-gather,torch.float32,8.8310,11.3682,0.2472,153.3169
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,kv_exchange=ring,torch.float32,8.8222,18.7041,0.2472,110.1636
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,kv_exchange=all-gather,torch.float16,1.7392,2.0416,0.2472,125.6548
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,kv_exchange=ring,torch.float16,3.1774,4.6632,0.2472,97.2998
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,kv_exchange=all-gather,torch.float32,1.1282,1.7172,0.0014,98.0166
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,kv_exchange=ring,torch.float32,1.2698,2.1699,0.0014,101.9683
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,kv_exchange=all-gather,torch.float16,2.1169,4.0685,0.0089,188.2241
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,kv_exchange=ring,torch.float16,1.8696,4.7598,0.0089,188.2241
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,kv_exchange=all-gather,torch.float16,4.2063,15.9609,0.0179,554.7812
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,kv_exchange=ring,torch.float16,4.3452,17.6899,0.0179,554.7812
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,"polar_mode=halo-exchange,fused=False",torch.float16,2.8444,4.8649,5.2573,595.8311
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,"polar_mode=halo-exchange,fused=True",torch.float16,2.5191,6.3560,5.2573,516.6592
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,"polar_mode=reduce-scatter,fused=False",torch.float16,7.1360,7.5555,5.2599,2272.7871
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,"polar_mode=reduce-scatter,fused=True",torch.float16,4.0461,7.9182,5.2599,1464.8262
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,"polar_mode=halo-exchange,fused=False",torch.float16,1.3650,2.3742,2.7412,241.3140
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,"polar_mode=halo-exchange,fused=True",torch.float16,1.2638,2.9925,2.7412,229.0269
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,"polar_mode=reduce-scatter,fused=False",torch.float16,2.2825,3.0025,2.7445,668.4658
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,"polar_mode=reduce-scatter,fused=True",torch.float16,1.4818,3.2252,2.7445,465.6318
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,"polar_mode=halo-exchange,fused=False",torch.float16,2.7834,5.1060,17.6151,427.3101
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,"polar_mode=halo-exchange,fused=True",torch.float16,3.3491,7.7731,17.6151,679.3774
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,"polar_mode=reduce-scatter,fused=False",torch.float16,4.0414,5.8885,17.6365,696.9497
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,"polar_mode=reduce-scatter,fused=True",torch.float16,6.7461,11.5995,17.6365,1837.3965
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,"polar_mode=halo-exchange,fused=False",torch.float16,9.1352,16.1132,4.7019,1804.3589
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,"polar_mode=halo-exchange,fused=True",torch.float16,8.0451,19.7653,4.7019,1540.1577
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,"polar_mode=reduce-scatter,fused=False",torch.float16,23.1847,23.8845,4.7046,7228.2568
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,4,2,"polar_mode=reduce-scatter,fused=True",torch.float16,17.2925,32.2165,4.7046,4606.8784
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,kv_exchange=all-gather,torch.float32,9.1072,11.5649,0.2472,153.5366
+dist_attn_global_1deg_b1_c64_h1_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,kv_exchange=ring,torch.float32,10.6126,21.8039,0.2472,111.1772
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,kv_exchange=all-gather,torch.float16,1.7231,2.1017,0.2472,126.6655
+dist_attn_global_1deg_b1_c64_h1_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,kv_exchange=ring,torch.float16,3.1519,4.7822,0.2472,98.0259
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,kv_exchange=all-gather,torch.float32,0.7820,1.0620,0.0010,90.6821
+dist_nattn_1deg_b1_c64_h1_tc0017_float32_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,kv_exchange=ring,torch.float32,0.7760,1.0869,0.0010,90.6821
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,kv_exchange=all-gather,torch.float16,1.9519,5.3802,0.0052,156.5801
+dist_nattn_hdeg_b1_c64_h1_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,kv_exchange=ring,torch.float16,1.9248,5.4104,0.0052,156.5801
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,kv_exchange=all-gather,torch.float16,5.8476,25.9197,0.0103,429.4658
+dist_nattn_qdeg_b1_c64_h1_tc0017_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,kv_exchange=ring,torch.float16,5.8466,25.9036,0.0103,429.4658
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,"polar_mode=halo-exchange,fused=False",torch.float16,3.3219,6.6168,4.5566,468.5688
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,"polar_mode=halo-exchange,fused=True",torch.float16,3.3390,9.3772,4.5566,502.3188
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,"polar_mode=reduce-scatter,fused=False",torch.float16,12.4045,11.8897,4.5597,3980.6807
+dist_disco_hdeg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,"polar_mode=reduce-scatter,fused=True",torch.float16,5.6954,12.1002,4.5597,2604.3135
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,"polar_mode=halo-exchange,fused=False",torch.float16,1.3472,2.8039,2.4014,222.3623
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,"polar_mode=halo-exchange,fused=True",torch.float16,1.3644,3.7466,2.4014,229.3442
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,"polar_mode=reduce-scatter,fused=False",torch.float16,3.5540,4.2616,2.3964,1143.5176
+dist_disco_h1deg_b1_c256_tc003_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,"polar_mode=reduce-scatter,fused=True",torch.float16,1.7406,4.4241,2.3964,751.5254
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,"polar_mode=halo-exchange,fused=False",torch.float16,3.3055,6.7479,15.3544,425.2280
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,"polar_mode=halo-exchange,fused=True",torch.float16,3.3871,9.4640,15.3544,461.3862
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,"polar_mode=reduce-scatter,fused=False",torch.float16,5.8896,8.2198,15.4023,1120.5508
+dist_disco_prod_encoder_qhdeg_b1_c65_o780_g65_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,"polar_mode=reduce-scatter,fused=True",torch.float16,7.7539,14.8269,15.4023,1847.7832
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,"polar_mode=halo-exchange,fused=False",torch.float16,10.7101,20.7218,4.1006,1394.4082
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,"polar_mode=halo-exchange,fused=True",torch.float16,10.7386,28.9309,4.1006,1506.8916
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,"polar_mode=reduce-scatter,fused=False",torch.float16,40.2943,37.3711,4.1036,12753.8892
+dist_disco_prod_local_conv_hdeg_b1_c828_o828_g1_tc0028_float16_cuda,NVIDIA H100 80GB HBM3,nccl,8,8,1,"polar_mode=reduce-scatter,fused=True",torch.float16,28.2824,56.6214,4.1036,8302.2017
