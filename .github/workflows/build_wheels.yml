@@ -123,18 +123,18 @@ jobs:
           # uses the stock manylinux_2_28 image rather than PyTorch's builder --
           # but pinned by digest like the CUDA rows above. cibuildwheel resolves
           # the "manylinux_2_28" alias through its own table, and that table is
-          # rewritten on every cibuildwheel release: 4.2.1 -> 4.3.4 moved all of
-          # them from 2026.09.05-1 to 2026.10.21-1. Leaving the alias unpinned
+          # rewritten on every cibuildwheel release: 4.2.1 -> 4.3.5 moved all of
+          # them from 2026.09.05-1 to 2026.10.26-1. Leaving the alias unpinned
           # meant a dependabot patch bump silently changed the compiler and
           # system libraries this wheel is built against, with no diff saying so.
-          # The digest below is what cibuildwheel 4.3.4 selects, so pinning it is
+          # The digest below is what cibuildwheel 4.3.5 selects, so pinning it is
           # a no-op today; updating the image is now its own reviewable change.
           - torch-version: '2.15.0'
             torch-cuda: 'cpu'
             cuda-version: 'none'
             dist-tag: 'cpu'
             build-cuda: '0'
-            builder-image: 'quay.io/pypa/manylinux_2_28_x86_64@sha256:b74a5b6f1705ecff17be8bd792589bef9b3b039766d12205720ecd2a9e919192'
+            builder-image: 'quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3'
 
     steps:
     - uses: actions/checkout@v5
