@@ -29,54 +29,92 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""Gaussian random fields on the sphere: :class:`GaussianRandomFieldS2`, isotropic Whittle--Matérn fields sampled through an inverse SHT."""
+
+import math
+
 import torch
 
-from torch_harmonics.grid import RegularGridS2, _rejects_legacy_signature, require_regular_grid
+from torch_harmonics.grid import GridS2, _rejects_legacy_signature
 
-from .sht import InverseRealSHT
+from .sht import InverseRealSHT, _require_sht_grid
 
 
 class GaussianRandomFieldS2(torch.nn.Module):
     r"""
     Gaussian random field on the sphere via Karhunen--Loève expansion.
 
-    Samples realisations of a centred Gaussian random field on :math:`S^2`
-    whose covariance operator has the Matérn-like power spectrum
+    Samples realisations of a centred, isotropic Gaussian random field on a sphere of radius
+    :math:`R` with pointwise standard deviation :math:`\sigma`. Its covariance operator is
+    proportional to :math:`(\tau^2 - \Delta)^{-\alpha}`, a Whittle--Matérn field: its
+    eigenfunctions are the spherical harmonics, and since the Laplacian has the eigenvalues
+    :math:`-l(l+1)/R^2`, its angular power spectrum is
 
     .. math::
 
-        C_l = \sigma^2
-              \left(\frac{l(l+1)}{R^2} + \tau^2\right)^{-\alpha}
+        C_l = \frac{\sigma^2}{Z} \left(\frac{l(l+1)}{R^2} + \tau^2\right)^{-\alpha},
+        \qquad
+        Z = \sum_{l=1}^{l_{\max}-1} \frac{2l + 1}{4\pi} \left(\frac{l(l+1)}{R^2} + \tau^2\right)^{-\alpha}.
 
-    where :math:`l` is the spherical harmonic degree.  The field is generated
-    by drawing i.i.d. standard-normal spectral coefficients, scaling them by
-    :math:`\sqrt{C_l}`, and transforming to the spatial domain with an inverse
-    SHT.
+    A sample draws i.i.d. standard-normal complex coefficients, scales those of degree
+    :math:`l` by :math:`\sqrt{C_l}` and synthesizes them with the orthonormal inverse SHT, so
+    that :math:`C_l` is the angular power spectrum of the samples in the usual convention, and
+    their pointwise variance, the same everywhere on the sphere, is
+    :math:`\sum_l (2l + 1)\, C_l / (4\pi) = \sigma^2`. The normalization :math:`Z` runs over the
+    degrees the grid resolves, so that the variance is :math:`\sigma^2` whatever the other
+    parameters and the truncation.
 
-    Larger ``alpha`` produces smoother fields (steeper spectral roll-off);
-    ``tau`` controls the transition scale between the flat low-:math:`l`
-    plateau and the power-law decay.
+    What the parameters do:
+
+    - ``sigma`` is the **pointwise standard deviation**. The other parameters only shape the
+      spectrum, and leave the variance alone.
+    - ``tau`` sets the **correlation length**, about :math:`1/\tau` (an angle of
+      :math:`1/(\tau R)`). Degrees up to about :math:`\tau R` share a flat spectrum, the
+      plateau; above it the spectrum decays.
+    - ``alpha`` sets the **smoothness**: above the plateau :math:`C_l \propto l^{-2\alpha}`,
+      so a larger ``alpha`` moves the variance from small scales to large ones. In the
+      continuum the shape has a finite sum only for :math:`\alpha > 1`, and the field then
+      lies in the Sobolev space :math:`H^s` for :math:`s < \alpha - 1`; for
+      :math:`\alpha \le 1` the variance is spread ever more onto the smallest scales the grid
+      resolves as the resolution grows.
+    - ``radius`` is the radius :math:`R` of the sphere, in the units of :math:`1/\tau`. It
+      only enters through :math:`l(l+1)/R^2`: at a fixed ``tau`` a larger sphere holds more
+      correlation lengths, so its samples vary on smaller angular scales.
 
     Parameters
     ----------
-    grid : RegularGridS2
-        Descriptor of the grid the field is sampled on. It carries both extents, so
+    grid : RegularGridS2 or HealpixGrid
+        Descriptor of the grid the field is sampled on. It carries the extents, so
         the longitudinal resolution is whatever the grid says rather than being
-        assumed to be twice the latitudinal one.
+        assumed to be twice the latitudinal one. On a
+        :class:`~torch_harmonics.healpix.HealpixGrid` the samples are flat,
+        ``(N, npix)``. A :class:`~torch_harmonics.radial.SphericalProductGrid` is not
+        accepted.
     alpha : float, optional
-        Spectral exponent (smoothness).  Must be > 1 when ``sigma`` is not
-        given.  Default ``2.0``.
+        Smoothness exponent :math:`\alpha`, see above. Default ``2.0``.
     tau : float, optional
-        Inverse correlation length scale.  Default ``3.0``.
+        Inverse correlation length :math:`\tau`, see above. Default ``3.0``.
     sigma : float, optional
-        Overall amplitude.  If ``None`` (default), computed from ``alpha``
-        and ``tau`` so that the field variance is :math:`\mathcal{O}(1)`.
+        Pointwise standard deviation :math:`\sigma` of the field, positive. Default ``1.0``.
     radius : float, optional
-        Radius of the sphere.  Default ``1.0``.
+        Radius :math:`R` of the sphere. Default ``1.0``.
     dtype : torch.dtype, optional
         Floating-point dtype for the spectral amplitudes and internally sampled
         fields. With supplied ``xi``, the output dtype follows type promotion
         between ``xi`` and the field's dtype. Default ``torch.float32``.
+
+    Raises
+    ------
+    ValueError
+        If ``sigma`` is not a positive number.
+
+    Notes
+    -----
+    The spectral truncation is the default of the inverse SHT on ``grid`` (see
+    :func:`~torch_harmonics.truncate_sht`); there is no ``lmax`` argument. The constant mode :math:`l = 0` is left out, so
+    every sample has zero mean over the sphere. Orders :math:`m > 0` are scaled by
+    :math:`1/\sqrt{2}`, since each also stands for its conjugate at :math:`-m`, so that the
+    field is isotropic.
 
     Examples
     --------
@@ -87,38 +125,51 @@ class GaussianRandomFieldS2(torch.nn.Module):
     >>> samples = grf(4)          # 4 independent realisations
     >>> samples.shape
     torch.Size([4, 128, 256])
+
+    On a HEALPix grid the samples are flat:
+
+    >>> grf = GaussianRandomFieldS2(th.HealpixGrid(nside=16), alpha=2.5, tau=5.0)
+    >>> grf(4).shape
+    torch.Size([4, 3072])
     """
 
     @_rejects_legacy_signature(
         'nlat, alpha=2.0, tau=3.0, sigma=None, radius=1.0, grid="equiangular", dtype=torch.float32',
         grid=("nlat", None),
     )
-    def __init__(self, grid: RegularGridS2, alpha=2.0, tau=3.0, sigma=None, radius=1.0, dtype=torch.float32):
+    def __init__(self, grid: GridS2, alpha=2.0, tau=3.0, sigma=1.0, radius=1.0, dtype=torch.float32):
         super().__init__()
 
-        # both extents come from the descriptor; nlon is no longer assumed to be 2*nlat
-        self.grid = require_regular_grid(grid)
-        self.nlat, self.nlon = self.grid.shape
+        # the inverse SHT takes a regular grid or a HEALPix grid, and so does this
+        self.grid = _require_sht_grid(grid)
 
-        # Default value of sigma if None is given.
-        if sigma is None:
-            if alpha <= 1.0:
-                raise ValueError(f"Alpha must be greater than one, got {alpha}.")
-            sigma = tau ** (0.5 * (2 * alpha - 2.0))
+        if not (isinstance(sigma, (int, float)) and math.isfinite(sigma) and sigma > 0):
+            raise ValueError(f"sigma, the pointwise standard deviation of the field, must be a positive number, got {sigma!r}")
 
         # Inverse SHT
-        self.isht = InverseRealSHT(self.grid, norm="backward").to(dtype=dtype)
+        self.isht = self._inverse_sht(self.grid).to(dtype=dtype)
 
         lmax = self.isht.lmax
         mmax = self.isht.mmax
 
-        # Square root of the eigenvalues of C. Compute in float64 before
-        # casting so float32 intermediates cannot overflow when the final
-        # spectral amplitude is still representable.
-        sqrt_eig = torch.as_tensor([j * (j + 1) for j in range(lmax)], dtype=torch.float64).view(lmax, 1).repeat(1, mmax)
-        sqrt_eig = torch.tril(sigma * (((sqrt_eig / radius**2) + tau**2) ** (-alpha / 2.0)))
-        sqrt_eig[0, 0] = 0.0
-        sqrt_eig = sqrt_eig.to(dtype=dtype).unsqueeze(0)
+        # The Matérn shape S_l = (l(l+1)/R^2 + tau^2)^(-alpha), normalized over the degrees the
+        # field has, l = 0 left out, so that the pointwise variance sum_l (2l+1) C_l / (4 pi) of
+        # the orthonormal synthesis is sigma^2. In float64 and in log space, normalized by its
+        # largest term before exponentiating, so that no extreme tau or alpha under- or
+        # overflows, and cast only at the end.
+        degrees = torch.arange(lmax, dtype=torch.float64)
+        log_shape = -alpha * torch.log(degrees * (degrees + 1) / radius**2 + tau**2)
+        shape = torch.zeros(lmax, dtype=torch.float64)
+        if lmax > 1:
+            shape[1:] = torch.exp(log_shape[1:] - log_shape[1:].max())
+        norm = torch.sum((2 * degrees + 1) * shape) / (4 * math.pi)
+        power = sigma**2 * shape / norm if norm > 0 else shape
+        sqrt_eig = torch.tril(power.sqrt().view(lmax, 1).repeat(1, mmax))
+        # The real inverse SHT drops the imaginary part at m = 0, while a coefficient of order
+        # m > 0 also stands for its conjugate at -m. Unit-variance real and imaginary parts would
+        # give E|a_lm|^2 = C_l at m = 0 but 2 C_l at m > 0, so the field would not be isotropic.
+        sqrt_eig[:, 1:] /= 2.0**0.5
+        sqrt_eig = self._local_spectrum(sqrt_eig.to(dtype=dtype).unsqueeze(0)).contiguous()
         self.register_buffer("sqrt_eig", sqrt_eig)
 
         # Save mean and var of the standard Gaussian.
@@ -128,6 +179,19 @@ class GaussianRandomFieldS2(torch.nn.Module):
         self.register_buffer("mean", mean)
         self.register_buffer("var", var)
 
+    def _inverse_sht(self, grid: GridS2) -> torch.nn.Module:
+        """The inverse SHT the samples are synthesized with, orthonormal, so that :math:`C_l` is the field's angular power spectrum."""
+        return InverseRealSHT(grid, norm="ortho")
+
+    def _local_spectrum(self, x: torch.Tensor) -> torch.Tensor:
+        """The part of the spectrum ``(..., lmax, mmax)`` the inverse SHT takes: all of it."""
+        return x
+
+    def _draw(self, N: int) -> torch.Tensor:
+        """``N`` sets of standard complex Gaussian coefficients ``(N, lmax, mmax)``."""
+        xi = self.gaussian_noise.sample(torch.Size((N, self.isht.lmax, self.isht.mmax, 2))).squeeze(-1)
+        return torch.view_as_complex(xi)
+
     @property
     def gaussian_noise(self):
         # Module conversions, including those on a parent, can replace buffers.
@@ -135,15 +199,32 @@ class GaussianRandomFieldS2(torch.nn.Module):
         return torch.distributions.normal.Normal(self.mean, self.var)
 
     def forward(self, N, xi=None):
+        """
+        Draw samples of the random field.
+
+        Parameters
+        ----------
+        N : int
+            Number of samples to draw. Ignored when ``xi`` is given.
+        xi : torch.Tensor, optional
+            Complex spectral noise of shape ``(N, lmax, mmax)``, ``lmax`` and ``mmax`` those of
+            ``self.isht``, with independent standard-normal real and imaginary parts, to make
+            the sampling reproducible: each part of variance 1, unlike
+            ``torch.randn(..., dtype=torch.complex64)``, whose parts have variance 1/2. If
+            ``None`` (default), it is drawn here in the module's dtype.
+
+        Returns
+        -------
+        torch.Tensor
+            Real samples of shape ``(N, *grid.shape)``: ``(N, nlat, nlon)`` on a regular grid,
+            ``(N, npix)`` on HEALPix.
+        """
 
         # Sample Gaussian noise.
         if xi is None:
-            lmax = self.isht.lmax
-            mmax = self.isht.mmax
-            xi = self.gaussian_noise.sample(torch.Size((N, lmax, mmax, 2))).squeeze(-1)
-            xi = torch.view_as_complex(xi)
+            xi = self._draw(N)
 
         # Karhunen-Loeve expansion.
-        u = self.isht(xi * self.sqrt_eig)
+        u = self.isht(self._local_spectrum(xi) * self.sqrt_eig)
 
         return u

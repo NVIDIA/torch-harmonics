@@ -33,56 +33,86 @@ import math
 import torch
 import torch.nn as nn
 
-from torch_harmonics import InverseRealSHT, RealSHT
-from torch_harmonics.examples.models._layers import MLP, DropPath, LearnablePositionEmbedding, SequencePositionEmbedding, SpectralConvS2, SpectralPositionEmbedding
+from torch_harmonics.examples.models._layers import (
+    MLP,
+    DropPath,
+    LayerScale,
+    LearnablePositionEmbedding,
+    SequencePositionEmbedding,
+    SpectralPositionEmbedding,
+    SpectralProjection,
+    spectral_conv,
+)
 from torch_harmonics.grid import require_regular_grid
 
 
 class SphericalFourierNeuralOperatorBlock(nn.Module):
     """
-    Helper module for a single SFNO/FNO block. Can use both FFTs and SHTs to represent either FNO or SFNO blocks.
+    A single SFNO block, built around the library's :class:`~torch_harmonics.SpectralConvS2`.
+
+    The block applies the spectral convolution, a normalization, an optional inner skip, an
+    optional MLP, an optional LayerScale and drop path, and an optional outer skip. A block that
+    changes the grid passes its input to the skip connections through the band-limited projection
+    onto the output grid, with the truncation of the convolution.
 
     Parameters
     ----------
-    forward_transform : torch.nn.Module
-        Forward transform to use for the block
-    inverse_transform : torch.nn.Module
-        Inverse transform to use for the block
+    grid_in : RegularGridS2
+        Grid of the block's input
+    grid_out : RegularGridS2
+        Grid of the block's output
     input_dim : int
-        Input dimension
+        Number of input channels
     output_dim : int
-        Output dimension
+        Number of output channels of the spectral convolution. The MLP maps them back to
+        ``input_dim``, so with ``use_mlp=True`` the block returns ``input_dim`` channels.
+    lmax : int
+        Maximum degree (non-inclusive) of the spectral convolution
+    mmax : int
+        Maximum order (non-inclusive) of the spectral convolution
     mlp_ratio : float, optional
-        MLP expansion ratio, by default 2.0
+        Ratio of the MLP hidden channels to ``output_dim``, by default 2.0
     drop_rate : float, optional
-        Dropout rate, by default 0.0
+        Dropout rate inside the MLP, by default 0.0
     drop_path : float, optional
-        Drop path rate, by default 0.0
-    act_layer : torch.nn.Module, optional
-        Activation function to use, by default nn.GELU
+        Drop path (stochastic depth) rate, by default 0.0
+    act_layer : type, optional
+        Activation layer class used in the MLP, by default ``nn.GELU``. ``nn.Identity`` also changes
+        the gain of the weight initialization.
     norm_layer : str, optional
-        Type of normalization to use, by default "none"
+        Normalization after the convolution: ``"layer_norm"``, ``"instance_norm"`` or ``"none"``, by default "none"
     inner_skip : str, optional
-        Type of inner skip connection to use, by default "none"
+        Skip connection around the convolution: ``"none"``, ``"identity"`` or ``"linear"`` (1x1 convolution), by default "none"
     outer_skip : str, optional
-        Type of outer skip connection to use, by default "identity"
+        Skip connection around the whole block: ``"none"``, ``"identity"`` or ``"linear"`` (1x1 convolution), by default "identity"
     use_mlp : bool, optional
-        Whether to use MLP layers, by default True
+        Whether to apply an MLP after the convolution, by default True
     bias : bool, optional
-        Whether to use bias, by default False
+        Whether the spectral convolution learns a spectral bias, by default False
+    checkpointing : bool, optional
+        Whether to use gradient checkpointing in the MLP, by default False
+    layer_scale : float, optional
+        Initial value of a per-channel :class:`LayerScale` on the branch, by default None (off).
+        Requires an outer skip.
 
-    Returns
-    -------
-    torch.Tensor
-        Output tensor
+    Raises
+    ------
+    ValueError
+        If a skip type is unknown, if an ``"identity"`` skip is requested with ``input_dim != output_dim``,
+        if ``outer_skip="linear"`` without an MLP has ``input_dim != output_dim``, or if ``layer_scale`` is
+        set with ``outer_skip="none"``.
+    NotImplementedError
+        If ``norm_layer`` is unknown.
     """
 
     def __init__(
         self,
-        forward_transform,
-        inverse_transform,
+        grid_in,
+        grid_out,
         input_dim,
         output_dim,
+        lmax,
+        mmax,
         mlp_ratio=2.0,
         drop_rate=0.0,
         drop_path=0.0,
@@ -92,6 +122,8 @@ class SphericalFourierNeuralOperatorBlock(nn.Module):
         outer_skip="identity",
         use_mlp=True,
         bias=False,
+        checkpointing=False,
+        layer_scale=None,
     ):
         super().__init__()
 
@@ -103,7 +135,9 @@ class SphericalFourierNeuralOperatorBlock(nn.Module):
         if inner_skip == "linear" or inner_skip == "identity":
             gain_factor /= 2.0
 
-        self.global_conv = SpectralConvS2(forward_transform, inverse_transform, input_dim, output_dim, gain=gain_factor, bias=bias)
+        self.global_conv = spectral_conv(grid_in, grid_out, input_dim, output_dim, lmax, mmax, gain=gain_factor, bias=bias)
+        if grid_in != grid_out:
+            self.residual_projection = SpectralProjection(grid_in, grid_out, lmax, mmax)
 
         if inner_skip == "linear":
             self.inner_skip = nn.Conv2d(input_dim, output_dim, 1, 1)
@@ -119,28 +153,37 @@ class SphericalFourierNeuralOperatorBlock(nn.Module):
 
         # normalisation layer
         if norm_layer == "layer_norm":
-            self.norm = nn.LayerNorm(normalized_shape=(inverse_transform.nlat, inverse_transform.nlon), eps=1e-6)
+            self.norm = nn.LayerNorm(normalized_shape=grid_out.shape, eps=1e-6)
         elif norm_layer == "instance_norm":
             self.norm = nn.InstanceNorm2d(num_features=output_dim, eps=1e-6, affine=True, track_running_stats=False)
         elif norm_layer == "none":
             self.norm = nn.Identity()
         else:
-            raise NotImplementedError(f"Error, normalization {self.norm_layer} not implemented.")
+            raise NotImplementedError(f"Error, normalization {norm_layer} not implemented.")
 
         # dropout
         self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
 
         gain_factor = 1.0
-        if outer_skip == "linear" or inner_skip == "identity":
+        if outer_skip == "linear" or outer_skip == "identity":
             gain_factor /= 2.0
 
         if use_mlp == True:
             mlp_hidden_dim = int(output_dim * mlp_ratio)
             self.mlp = MLP(
-                in_features=output_dim, out_features=input_dim, hidden_features=mlp_hidden_dim, act_layer=act_layer, drop_rate=drop_rate, checkpointing=False, gain=gain_factor
+                in_features=output_dim,
+                out_features=input_dim,
+                hidden_features=mlp_hidden_dim,
+                act_layer=act_layer,
+                drop_rate=drop_rate,
+                checkpointing=checkpointing,
+                gain=gain_factor,
             )
 
         if outer_skip == "linear":
+            # only the MLP maps the branch back to input_dim, the channels of the outer skip
+            if not use_mlp and input_dim != output_dim:
+                raise ValueError(f"outer_skip='linear' without an MLP requires input_dim == output_dim, got input_dim={input_dim}, output_dim={output_dim}")
             self.outer_skip = nn.Conv2d(input_dim, input_dim, 1, 1)
             torch.nn.init.normal_(self.outer_skip.weight, std=math.sqrt(gain_factor / input_dim))
         elif outer_skip == "identity":
@@ -152,9 +195,34 @@ class SphericalFourierNeuralOperatorBlock(nn.Module):
         else:
             raise ValueError(f"Unknown skip connection type {outer_skip}")
 
-    def forward(self, x):
+        # layer scale
+        if layer_scale is not None:
+            if outer_skip == "none":
+                raise ValueError("layer_scale needs an outer skip")
+            self.layer_scale = LayerScale(input_dim if use_mlp else output_dim, init_value=layer_scale)
+        else:
+            self.layer_scale = nn.Identity()
 
-        x, residual = self.global_conv(x)
+    def forward(self, x):
+        """
+        Apply the block.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input of shape ``(batch, input_dim, *grid_in.shape)``
+
+        Returns
+        -------
+        torch.Tensor
+            Output of shape ``(batch, input_dim, *grid_out.shape)``, or ``(batch, output_dim, *grid_out.shape)``
+            with ``use_mlp=False``. With a skip connection, the output is at least float32.
+        """
+
+        # the skips take the input in at least float32, which keeps a half-precision residual stream in float32
+        residual = self.residual_projection(x) if hasattr(self, "residual_projection") else x.to(torch.promote_types(x.dtype, torch.float32))
+
+        x = self.global_conv(x)
 
         x = self.norm(x)
 
@@ -163,6 +231,8 @@ class SphericalFourierNeuralOperatorBlock(nn.Module):
 
         if hasattr(self, "mlp"):
             x = self.mlp(x)
+
+        x = self.layer_scale(x)
 
         x = self.drop_path(x)
 
@@ -174,9 +244,12 @@ class SphericalFourierNeuralOperatorBlock(nn.Module):
 
 class SphericalFourierNeuralOperator(nn.Module):
     """
-    SphericalFourierNeuralOperator module. Implements the 'linear' variant of the Spherical Fourier Neural Operator
-    as presented in :cite:`Bonev2023`. Spherical convolutions are applied via spectral transforms to apply a geometrically consistent
-    and approximately equivariant architecture.
+    Spherical Fourier Neural Operator (SFNO), the 'linear' variant presented in :cite:`Bonev2023`.
+
+    Spherical convolutions are applied via spectral transforms, which makes the architecture
+    geometrically consistent and approximately equivariant. A pointwise MLP encoder lifts the input to
+    ``embed_dim`` channels, a stack of ``SphericalFourierNeuralOperatorBlock`` processes it, and a
+    pointwise MLP decoder maps it to ``out_chans`` channels.
 
     Parameters
     ----------
@@ -192,31 +265,43 @@ class SphericalFourierNeuralOperator(nn.Module):
     out_chans : int, optional
         Number of output channels, by default 3
     embed_dim : int, optional
-        Dimension of the embeddings, by default 256
+        Number of channels inside the network, by default 256
     num_layers : int, optional
-        Number of layers in the network, by default 4
+        Number of SFNO blocks, by default 4
     activation_function : str, optional
-        Activation function to use, by default "gelu"
+        Activation function: ``"relu"``, ``"gelu"`` or ``"identity"``, by default "gelu"
     encoder_layers : int, optional
-        Number of layers in the encoder, by default 1
-    use_mlp : int, optional
+        Number of 1x1 convolutions in the encoder MLP, by default 1
+    use_mlp : bool, optional
         Whether to use MLPs in the SFNO blocks, by default True
-    mlp_ratio : int, optional
-        Ratio of MLP to use, by default 2.0
+    mlp_ratio : float, optional
+        Ratio of the hidden channels to ``embed_dim`` in the block, encoder and decoder MLPs, by default 2.0
     drop_rate : float, optional
-        Dropout rate, by default 0.0
+        Dropout rate after the encoder and inside the block MLPs, by default 0.0
     drop_path_rate : float, optional
-        Dropout path rate, by default 0.0
+        Drop path rate of the last block; the rate grows linearly from 0 over the blocks, by default 0.0
     normalization_layer : str, optional
-        Type of normalization layer to use ("layer_norm", "instance_norm", "none"), by default "none"
+        Normalization in the blocks: ``"layer_norm"``, ``"instance_norm"`` or ``"none"``, by default "none"
     hard_thresholding_fraction : float, optional
-        Fraction of hard thresholding (frequency cutoff) to apply, by default 1.0
+        Fraction of the spectral modes the blocks keep. Both ``lmax`` and ``mmax`` are set to
+        ``int(min(nlat, nlon // 2) * hard_thresholding_fraction)`` of ``grid_internal``, by default 1.0
     residual_prediction : bool, optional
-        Whether to add a single large skip connection, by default False
+        Whether to add the input to the output, through a 1x1 convolution if ``in_chans != out_chans``, by default False
     pos_embed : str, optional
-        Type of positional embedding to use, by default "none"
+        Position embedding added after the encoder: ``"none"``, ``"sequence"``, ``"spectral"``,
+        ``"learnable lat"`` or ``"learnable latlon"``, by default "none"
     bias : bool, optional
-        Whether to use a bias, by default False
+        Whether the encoder and decoder output layers learn a bias and the spectral convolutions a spectral bias, by default False
+    checkpointing : bool, optional
+        Whether to use gradient checkpointing in the block MLPs, by default False
+    layer_scale : float, optional
+        Initial value of a per-channel LayerScale on each block branch, by default None (off)
+    decoder_layers : int, optional
+        Number of 1x1 convolutions in the decoder MLP, by default 1
+    block_inner_skip : str, optional
+        Inner skip connection of the blocks: ``"none"``, ``"identity"`` or ``"linear"``, by default "none"
+    block_outer_skip : str, optional
+        Outer skip connection of the blocks: ``"none"``, ``"identity"`` or ``"linear"``, by default "identity"
 
     Examples
     --------
@@ -256,6 +341,11 @@ class SphericalFourierNeuralOperator(nn.Module):
         residual_prediction=False,
         pos_embed="none",
         bias=False,
+        checkpointing=False,
+        layer_scale=None,
+        decoder_layers=1,
+        block_inner_skip="none",
+        block_outer_skip="identity",
     ):
 
         super().__init__()
@@ -303,28 +393,11 @@ class SphericalFourierNeuralOperator(nn.Module):
         else:
             raise ValueError(f"Unknown position embedding type {pos_embed}")
 
-        # construct an encoder with num_encoder_layers
-        num_encoder_layers = 1
-        encoder_hidden_dim = int(self.embed_dim * mlp_ratio)
-        current_dim = self.in_chans
-        encoder_layers = []
-        for l in range(num_encoder_layers - 1):
-            fc = nn.Conv2d(current_dim, encoder_hidden_dim, 1, bias=True)
-            # initialize the weights correctly
-            scale = math.sqrt(2.0 / current_dim)
-            nn.init.normal_(fc.weight, mean=0.0, std=scale)
-            if fc.bias is not None:
-                nn.init.constant_(fc.bias, 0.0)
-            encoder_layers.append(fc)
-            encoder_layers.append(self.activation_function())
-            current_dim = encoder_hidden_dim
-        fc = nn.Conv2d(current_dim, self.embed_dim, 1, bias=bias)
-        scale = math.sqrt(1.0 / current_dim)
-        nn.init.normal_(fc.weight, mean=0.0, std=scale)
-        if fc.bias is not None:
-            nn.init.constant_(fc.bias, 0.0)
-        encoder_layers.append(fc)
-        self.encoder = nn.Sequential(*encoder_layers)
+        # store inner sequential of encoder and decoder for backward compatibility with old checkpoints
+        hidden_dim = int(self.embed_dim * mlp_ratio)
+        self.encoder = MLP(
+            self.in_chans, hidden_features=hidden_dim, out_features=self.embed_dim, act_layer=self.activation_function, output_bias=bias, num_layers=self.encoder_layers
+        ).fwd
 
         # compute the modes for the sht
         modes_lat = self.h
@@ -333,10 +406,7 @@ class SphericalFourierNeuralOperator(nn.Module):
 
         modes_lat = modes_lon = int(min(modes_lat, modes_lon) * self.hard_thresholding_fraction)
 
-        self.trans_down = RealSHT(self.grid, lmax=modes_lat, mmax=modes_lon).float()
-        self.itrans_up = InverseRealSHT(self.grid, lmax=modes_lat, mmax=modes_lon).float()
-        self.trans = RealSHT(self.grid_internal, lmax=modes_lat, mmax=modes_lon).float()
-        self.itrans = InverseRealSHT(self.grid_internal, lmax=modes_lat, mmax=modes_lon).float()
+        self.lmax, self.mmax = modes_lat, modes_lon
 
         self.blocks = nn.ModuleList([])
         for i in range(self.num_layers):
@@ -345,43 +415,30 @@ class SphericalFourierNeuralOperator(nn.Module):
             last_layer = i == self.num_layers - 1
 
             block = SphericalFourierNeuralOperatorBlock(
-                self.trans_down if first_layer else self.trans,
-                self.itrans_up if last_layer else self.itrans,
+                self.grid if first_layer else self.grid_internal,
+                self.grid if last_layer else self.grid_internal,
                 self.embed_dim,
                 self.embed_dim,
+                self.lmax,
+                self.mmax,
                 mlp_ratio=mlp_ratio,
                 drop_rate=drop_rate,
                 drop_path=dpr[i],
                 act_layer=self.activation_function,
                 norm_layer=self.normalization_layer,
+                inner_skip=block_inner_skip,
+                outer_skip=block_outer_skip,
                 use_mlp=use_mlp,
                 bias=bias,
+                checkpointing=checkpointing,
+                layer_scale=layer_scale,
             )
 
             self.blocks.append(block)
 
-        # construct an decoder with num_decoder_layers
-        num_decoder_layers = 1
-        decoder_hidden_dim = int(self.embed_dim * mlp_ratio)
-        current_dim = self.embed_dim
-        decoder_layers = []
-        for l in range(num_decoder_layers - 1):
-            fc = nn.Conv2d(current_dim, decoder_hidden_dim, 1, bias=True)
-            # initialize the weights correctly
-            scale = math.sqrt(2.0 / current_dim)
-            nn.init.normal_(fc.weight, mean=0.0, std=scale)
-            if fc.bias is not None:
-                nn.init.constant_(fc.bias, 0.0)
-            decoder_layers.append(fc)
-            decoder_layers.append(self.activation_function())
-            current_dim = decoder_hidden_dim
-        fc = nn.Conv2d(current_dim, self.out_chans, 1, bias=bias)
-        scale = math.sqrt(1.0 / current_dim)
-        nn.init.normal_(fc.weight, mean=0.0, std=scale)
-        if fc.bias is not None:
-            nn.init.constant_(fc.bias, 0.0)
-        decoder_layers.append(fc)
-        self.decoder = nn.Sequential(*decoder_layers)
+        self.decoder = MLP(
+            self.embed_dim, hidden_features=hidden_dim, out_features=self.out_chans, act_layer=self.activation_function, output_bias=bias, num_layers=decoder_layers
+        ).fwd
 
         # residual projection for when in_chans != out_chans
         if self.residual_prediction and self.in_chans != self.out_chans:
@@ -391,9 +448,31 @@ class SphericalFourierNeuralOperator(nn.Module):
 
     @torch.compiler.disable
     def no_weight_decay(self):
-        return {"pos_embed", "cls_token"}
+        """
+        Names of the parameters to exclude from weight decay: those of a learnable position embedding.
+
+        Returns
+        -------
+        set of str
+            Parameter names as :meth:`~torch.nn.Module.named_parameters` gives them, e.g. ``{"pos_embed.position_embeddings"}``;
+            empty for the fixed position embeddings or none.
+        """
+        return {f"pos_embed.{name}" for name, _ in self.pos_embed.named_parameters()}
 
     def forward_features(self, x):
+        """
+        Apply the dropout after the encoder and the SFNO blocks.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Encoded input of shape ``(batch, embed_dim, nlat, nlon)`` on ``grid``
+
+        Returns
+        -------
+        torch.Tensor
+            Output of the blocks, of shape ``(batch, embed_dim, nlat, nlon)`` on ``grid``
+        """
 
         x = self.pos_drop(x)
 
@@ -403,14 +482,26 @@ class SphericalFourierNeuralOperator(nn.Module):
         return x
 
     def forward(self, x):
+        """
+        Apply the model.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input of shape ``(batch, in_chans, nlat, nlon)`` on ``grid``
+
+        Returns
+        -------
+        torch.Tensor
+            Output of shape ``(batch, out_chans, nlat, nlon)`` on ``grid``
+        """
 
         if self.residual_prediction:
             residual = x
 
         x = self.encoder(x)
 
-        if self.pos_embed is not None:
-            x = self.pos_embed(x)
+        x = self.pos_embed(x)
 
         x = self.forward_features(x)
 

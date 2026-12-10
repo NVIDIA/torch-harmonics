@@ -28,22 +28,9 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 -->
 
-<!-- <div align="center">
-    <img src="https://raw.githubusercontent.com/NVIDIA/torch-harmonics/main/images/logo/logo.png"  width="568">
-    <br>
-    <a href="https://github.com/NVIDIA/torch-harmonics/actions/workflows/tests.yml"><img src="https://github.com/NVIDIA/torch-harmonics/actions/workflows/tests.yml/badge.svg"></a>
-    <a href="https://pypi.org/project/torch_harmonics/"><img src="https://img.shields.io/pypi/v/torch_harmonics"></a>
-</div> -->
-
-<!--
-[![pypi](https://img.shields.io/pypi/v/torch_harmonics)](https://pypi.org/project/torch_harmonics/)
--->
-
-<!-- # spherical harmonic transforms -->
-
 # torch-harmonics
 
-[**Overview**](#overview) | [**Installation**](#installation) | [**More information**](#more-about-torch-harmonics) | [**Getting started**](#getting-started) | [**Contributors**](#contributors) | [**Cite us**](#cite-us) | [**References**](#references)
+[**Overview**](#overview) | [**Installation**](#installation) | [**Getting started**](#getting-started) | [**Grids**](#grids) | [**Distributed**](#distributed) | [**Background**](#background) | [**Examples**](#examples-and-reproducibility) | [**Cite us**](#cite-us) | [**References**](#references)
 
 [![tests](https://github.com/NVIDIA/torch-harmonics/actions/workflows/tests.yml/badge.svg)](https://github.com/NVIDIA/torch-harmonics/actions/workflows/tests.yml)
 [![coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/NVIDIA/torch-harmonics/coverage-data/badge.json&cacheSeconds=3600)](https://github.com/NVIDIA/torch-harmonics/tree/coverage-data)
@@ -56,17 +43,25 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Overview
 
-torch-harmonics implements differentiable signal processing on the sphere. This includes differentiable implementations of the spherical harmonic transforms, vector spherical harmonic transforms and discrete-continuous convolutions on the sphere. The package was originally implemented to enable Spherical Fourier Neural Operators (SFNO) [1]. A description of the library as a whole is given in [7].
+torch-harmonics implements differentiable signal processing and machine learning on the sphere in PyTorch. The package was originally implemented to enable Spherical Fourier Neural Operators (SFNO) [1]; a description of the library as a whole is given in [7]. Full documentation, with guides, tutorials and the API reference, is at [nvidia.github.io/torch-harmonics](https://nvidia.github.io/torch-harmonics/).
+
+> **Upgrading from 0.9?** Version 1.0 changes how most layers are built, and some defaults. The [migration guide](https://nvidia.github.io/torch-harmonics/migration.html) lists what to change in your code and what to check in results and checkpoints.
 
 <div align="center">
 <img src="https://raw.githubusercontent.com/NVIDIA/torch-harmonics/main/images/overview.png" width="760">
 </div>
 
-The SHT algorithm uses quadrature rules to compute the projection onto the associated Legendre polynomials and FFTs for the projection onto the harmonic basis. This algorithm tends to outperform others with better asymptotic scaling for most practical purposes [2].
+All of it is provided as `torch.nn.Module`s, differentiable, `torch.compile`-friendly, with custom CPU and CUDA kernels where they pay off:
 
-torch-harmonics uses PyTorch primitives to implement these operations, making it fully differentiable. Moreover, the quadrature can be distributed onto multiple ranks making it spatially distributed.
+- **Spherical harmonic transforms**: scalar and vector, forward and inverse (`RealSHT`, `InverseRealSHT`, `RealVectorSHT`, `InverseRealVectorSHT`), with independent `lmax`, `mmax` and `lmmax` truncation described by a `SpectralGrid`.
+- **Spectral convolutions**: `SpectralConvS2`, the building block of SFNO.
+- **Discrete-continuous (DISCO) convolutions** [5]: `DiscreteContinuousConvS2` and `DiscreteContinuousConvTransposeS2`, localized convolutions with a choice of filter bases [2].
+- **Attention on the sphere** [6]: global `AttentionS2` and geodesic `NeighborhoodAttentionS2`.
+- **Resampling, integration and random fields**: `ResampleS2`, `QuadratureS2`, `QuadratureVolume` and `GaussianRandomFieldS2`.
+- **Grids**: equiangular, Fejér-1, Legendre-Gauss, Lobatto, trapezoidal and HEALPix, and their products with radial grids for volumetric data. Every layer accepts every angular grid, and all but `GaussianRandomFieldS2` a product grid.
+- **Distributed counterparts** of every layer in `torch_harmonics.distributed`, for model parallelism over a 2D process grid.
 
-torch-harmonics has been used to implement a variety of differentiable PDE solvers which generated the animations below. Moreover, it has enabled the development of Spherical Fourier Neural Operators  [1].
+torch-harmonics has been used to implement a variety of differentiable PDE solvers, which generated the animations below, and spherical neural operators [1, 2, 6].
 
 <div align="center">
 <table border="0" cellspacing="0" cellpadding="0">
@@ -75,16 +70,12 @@ torch-harmonics has been used to implement a variety of differentiable PDE solve
         <td><img src="https://media.githubusercontent.com/media/NVIDIA/torch-harmonics/main/images/zonal_jet.gif"  width="240"></td>
         <td><img src="https://media.githubusercontent.com/media/NVIDIA/torch-harmonics/main/images/allen-cahn.gif"  width="240"></td>
     </tr>
-<!--     <tr>
-        <td style="text-align:center; border-style : hidden!important;">Shallow Water Eqns.</td>
-        <td style="text-align:center; border-style : hidden!important;">Ginzburg-Landau Eqn.</td>
-        <td style="text-align:center; border-style : hidden!important;">Allen-Cahn Eqn.</td>
-    </tr>  -->
 </table>
 </div>
 
-
 ## Installation
+
+torch-harmonics requires Python 3.11 or newer and PyTorch 2.9 or newer.
 
 ### Prebuilt wheels
 
@@ -108,7 +99,9 @@ For a CPU-only build, install the `torch-harmonics` package from [PyPI](#pypi).
 
 > **Tip:** Run `nvidia-smi` to check your driver's CUDA version.
 
-**Older PyTorch or CUDA** (PyTorch before 2.9, CUDA before 12.6) have no prebuilt wheels. Use the [Docker container](#building-from-source), which brings a matching PyTorch and CUDA, or build torch-harmonics from source against your installed PyTorch, adding `--no-deps` so that pip does not replace it with a newer one (`pip install --no-build-isolation --no-deps .`). These combinations are not tested.
+> **Note:** `torch.compile` of the float32 vector SHTs can give wrong results with PyTorch before 2.13 (seen on H100 with 2.12); if you compile models that contain them, use PyTorch 2.13 or newer.
+
+**Older PyTorch or CUDA** (PyTorch before 2.9, CUDA before 12.6) have no prebuilt wheels. Use the [Docker container](#docker), which brings a matching PyTorch and CUDA, or build torch-harmonics from source against your installed PyTorch, adding `--no-deps` so that pip does not replace it with a newer one (`pip install --no-build-isolation --no-deps .`). These combinations are not tested.
 
 ### PyPI
 
@@ -120,10 +113,10 @@ pip install torch-harmonics
 
 ### Building from source
 
-If your OS, PyTorch or CUDA toolkit version is not covered by the available wheels, we recomment building torch-harmonics from the GitHub repository. Use `--no-build-isolation` so that custom CPU and CUDA kernels compile against your existing torch installation:
+If your OS, PyTorch or CUDA toolkit version is not covered by the available wheels, we recommend building torch-harmonics from the GitHub repository. Use `--no-build-isolation` so that custom CPU and CUDA kernels compile against your existing torch installation:
 
 ```bash
-git clone git@github.com:NVIDIA/torch-harmonics.git
+git clone https://github.com/NVIDIA/torch-harmonics.git
 cd torch-harmonics
 pip install --no-build-isolation -e .
 ```
@@ -140,110 +133,49 @@ pip install --no-build-isolation -e .
 
 :warning: Custom CUDA extensions require architectures >= 7.0.
 
+### Docker
+
 Alternatively, build a Docker container:
 
 ```bash
-git clone git@github.com:NVIDIA/torch-harmonics.git
+git clone https://github.com/NVIDIA/torch-harmonics.git
 cd torch-harmonics
 docker build . -t torch_harmonics
 docker run --gpus all -it --rm --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 torch_harmonics
 ```
 
-## More about torch-harmonics
-
-### Spherical harmonics
-
-The [spherical harmonics](https://en.wikipedia.org/wiki/Spherical_harmonics) are special functions defined on the two-dimensional sphere $S^2$ (embedded in three dimensions). They form an orthonormal basis of the space of square-integrable functions defined on the sphere $L^2(S^2)$ and are comparable to the harmonic functions defined on a circle/torus. The spherical harmonics are defined as
-
-$$
-Y_l^m(\theta, \lambda) = \sqrt{\frac{(2l + 1)}{4 \pi} \frac{(l - m)!}{(l + m)!}} P_l^m(\cos \theta)  \exp(im\lambda),
-$$
-
-where $\theta$ and $\lambda$ are colatitude and longitude respectively, and $P_l^m$ the normalized, [associated Legendre polynomials](https://en.wikipedia.org/wiki/Associated_Legendre_polynomials).
-
-<div align="center">
-<img src="https://media.githubusercontent.com/media/NVIDIA/torch-harmonics/main/images/spherical_harmonics.gif" width="432">
-<br>
-Spherical harmonics up to degree 5
-</div>
-
-### Spherical harmonic transform
-
-The spherical harmonic transform (SHT)
-
-$$
-f_l^m = \int_{S^2}  \overline{Y_{l}^{m}}(\theta, \lambda) f(\theta, \lambda) \mathrm{d} \mu(\theta, \lambda)
-$$
-
-realizes the projection of a signal $f(\theta, \lambda)$ on $S^2$ onto the spherical harmonics basis. The SHT generalizes the Fourier transform on the sphere. Conversely, a truncated series expansion of a function $f$ can be written in terms of spherical harmonics as
-
-$$
-f (\theta, \lambda) = \sum_{m=-M}^{M} \exp(im\lambda) \sum_{l=|m|}^{M} \hat f_l^m  P_l^m (\cos \theta),
-$$
-
-where $\hat{f}_l^m$, are the expansion coefficients associated to the mode $m$, $n$.
-
-The implementation of the SHT follows the algorithm as presented in [2]. A direct spherical harmonic transform can be accomplished by a Fourier transform
-
-$$
-\hat f^m(\theta) = \frac{1}{2 \pi} \int_{0}^{2\pi} f(\theta, \lambda) \exp(-im\lambda) \mathrm{d} \lambda
-$$
-
-in longitude and a Legendre transform
-
-$$
-\hat f_l^m = \frac{1}{2} \int^{\pi}_0 \hat f^{m} (\theta) P_l^m (\cos \theta) \sin \theta \mathrm{d} \theta
-$$
-
-in latitude.
-
-### Discrete Legendre transform
-
-The second integral, which computed the projection onto the Legendre polynomials is realized with quadrature. On the Gaussian grid, we use Gaussian quadrature in the $\cos \theta$ domain. The integral
-
-$$
-\hat f_l^m = \frac{1}{2} \int_{-1}^1 \hat{f}^m(\arccos x) P_l^m (x) \mathrm{d} x
-$$
-
-is obtained with the substitution $x = \cos \theta$ and then approximated by the sum
-
-$$
-\hat f_l^m = \sum_{j=1}^{N_\theta}  \hat{f}^m(\arccos x_j) P_l^m(x_j) w_j.
-$$
-
-Here, $x_j \in [-1,1]$ are the quadrature nodes with the respective quadrature weights $w_j$.
-
-### Discrete-continuous convolutions on the sphere
-
-torch-harmonics now provides local discrete-continuous (DISCO) convolutions as outlined in [5] on the sphere. These are use in local neural operators [2] to generalize convolutions to structured and unstructured meshes on the sphere.
-
-### Spherical (neighborhood) attention
-
-torch-harmonics introduces spherical attention mechanisms which correctly generalize the attention mechanism to the sphere. The use of quadrature rules makes the resulting operations approximately equivariant and equivariant in the continuous limit. Moreover, neighborhood attention is correctly generalized onto the sphere by using the geodesic distance to determine the size of the neighborhood.
-
 ## Getting started
 
-The main functionality of `torch_harmonics` is provided in the form of `torch.nn.Modules` for composability. A minimum example is given by:
+The functionality of `torch_harmonics` is provided as `torch.nn.Module`s. A transform round trip on a Gaussian grid, which runs as is on CPU or GPU:
 
 ```python
 import torch
 import torch_harmonics as th
 
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-nlat = 512
-nlon = 2*nlat
-batch_size = 32
-signal = torch.randn(batch_size, nlat, nlon, device=device)
+grid = th.LegendreGaussGrid(nlat=64, nlon=128)
+sht = th.RealSHT(grid).to(device)                  # default truncation: lmax = mmax = 64
+isht = th.InverseRealSHT(grid).to(device)
 
-# transform data on an equiangular grid
-grid = th.EquiangularGrid(nlat=nlat, nlon=nlon)
-sht = th.RealSHT(grid).to(device)
+# a band-limited field: synthesize it from random coefficients
+coeffs = torch.randn(4, sht.lmax, sht.mmax, dtype=torch.complex64, device=device)
+coeffs[..., 0].imag = 0                            # order 0 is real for a real field
+coeffs = torch.tril(coeffs)                        # only l >= m exists
+field = isht(coeffs)                               # (4, 64, 128)
 
-coeffs = sht(signal)
+# analysis recovers the coefficients: to about 1e-6 in float32, or 1e-3 on GPUs that run
+# float32 matmuls in TF32, as NVIDIA's PyTorch containers do by default
+print((sht(field) - coeffs).abs().max())
+
+# a learnable DISCO convolution on the same grid
+conv = th.DiscreteContinuousConvS2(grid_in=grid, grid_out=grid, in_channels=1, out_channels=8, kernel_shape=3).to(device)
+features = conv(field.unsqueeze(1))                # (4, 8, 64, 128)
 ```
 
-### Grids
+The [getting started notebook](./notebooks/getting_started.ipynb) and the [guides](https://nvidia.github.io/torch-harmonics/) go further.
+
+## Grids
 
 Every layer takes a grid descriptor rather than a resolution and a grid name.
 The descriptor holds both, along with everything that follows from where the
@@ -268,7 +200,7 @@ coordinates:
 - **Legendre-Gauss**: rings at the roots of the Legendre polynomial in $\cos\theta$, excluding the poles. Gaussian quadrature is exact up to the highest polynomial degree for a given number of rings, so this grid supports the highest SHT bandlimit per ring.
 - **Lobatto**: Gauss-Lobatto nodes, i.e. Legendre-Gauss-like rings that include both poles.
 - **Trapezoidal**: rings equally spaced in $\cos\theta$ with the trapezoidal rule, which places them densely near the equator and sparsely near the poles. Its quadrature converges only algebraically, so it is suited for quadrature and localized operators but not for an SHT at a high bandlimit.
-- **HEALPix** [8]: `12 * nside**2` pixels of equal area on `4 * nside - 1` rings of constant latitude. The rings have different lengths, so a field is stored as a flat tensor of shape `(..., npix)` in RING order. HEALPix supports attention, DISCO convolutions and quadrature but not the SHT yet.
+- **HEALPix** [8]: `12 * nside**2` pixels of equal area on `4 * nside - 1` rings of constant latitude. The rings have different lengths, so a field is stored as a flat tensor of shape `(..., npix)` in RING order. Every layer accepts HEALPix. Its SHT synthesis is exact, while its analysis is approximate: about 1e-2 relative error at the default `lmax = 2 * nside`, or about 1e-6 with `RealSHT(grid, iter=3)`. The distributed layers accept it too, decomposed along latitude only (see below).
 
 | grid type          | class                                      | field shape    | accepted by                                              |
 | ------------------ | ------------------------------------------ | -------------- | -------------------------------------------------------- |
@@ -277,7 +209,7 @@ coordinates:
 | `"legendre-gauss"` | `th.LegendreGaussGrid(nlat=..., nlon=...)` | `(nlat, nlon)` | every layer                                              |
 | `"lobatto"`        | `th.LobattoGrid(nlat=..., nlon=...)`       | `(nlat, nlon)` | every layer                                              |
 | `"trapezoidal"`    | `th.TrapezoidalGrid(nlat=..., nlon=...)`   | `(nlat, nlon)` | every layer                                              |
-| `"healpix"`        | `th.HealpixGrid(nside=...)`                | `(npix,)`      | `AttentionS2`, `NeighborhoodAttentionS2`, `DiscreteContinuousConvS2`, `DiscreteContinuousConvTransposeS2`, `QuadratureS2` |
+| `"healpix"`        | `th.HealpixGrid(nside=...)`                | `(npix,)`      | every layer; distributed: polar splits only              |
 
 Equiangular and Fejér-1 grids use native quadrature at the default SHT
 truncation. Explicitly higher `lmax` bounds can use folded scalar and vector
@@ -306,7 +238,7 @@ y = decode(q, key=h, value=h)                          # keys and values on the 
 Volumetric fields on balls, shells or the space outside a sphere use a radial grid
 together with any of the grids above. `th.SphericalProductGrid(angular, radial)` samples
 the same angular grid at every radius, and a field on it is laid out
-`(..., nr, *angular.shape)`. Every layer accepts a product grid and acts on each shell
+`(..., nr, *angular.shape)`. Every layer except `GaussianRandomFieldS2` accepts a product grid and acts on each shell
 alike, treating the radius as a batch axis. `th.QuadratureVolume` integrates over the
 volume:
 
@@ -321,29 +253,155 @@ y = conv(x)                                            # every shell convolved a
 volume = th.QuadratureVolume(grid)(torch.ones(grid.shape))   # 4/3 pi (2^3 - 1^3)
 ```
 
-The distributed layers take the *global* grid and derive each rank's shard from
-it. Passing a resolution where a descriptor belongs raises a `TypeError` naming
-the replacement, and a layer that does not support a grid yet refuses it at
-construction. See [Grids](https://nvidia.github.io/torch-harmonics/api/utilities.html#grids)
-for the full descriptor API, and the [grid descriptors notebook](./notebooks/grid_descriptors.ipynb) for a walkthrough.
+See [Grids](https://nvidia.github.io/torch-harmonics/api/utilities.html#grids) for the full descriptor API, and the [grid descriptors notebook](./notebooks/grid_descriptors.ipynb) for a walkthrough.
 
-### Distributed and further reading
+## Distributed
 
-To enable scalable model-parallelism, `torch-harmonics` implements a distributed variant of the SHT located in `torch_harmonics.distributed`.
+`torch_harmonics.distributed` has a distributed counterpart of every layer, for model parallelism over a 2D process grid that splits fields along latitude (polar ranks) and longitude (azimuth ranks). Each rank holds its piece of the field; the layers take the *global* grid and derive each rank's shard from it. Register the process groups once, built on every rank:
 
-Detailed usage of torch-harmonics, alongside helpful analysis provided in a series of notebooks:
+```python
+import os
+
+import torch
+import torch.distributed as dist
+import torch_harmonics as th
+import torch_harmonics.distributed as thd
+
+torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))  # bind this rank to its GPU first
+dist.init_process_group(backend="nccl")
+num_polar, num_azimuth = 2, 4                      # world size 8
+rank, size = dist.get_rank(), dist.get_world_size()
+
+polar_group = azimuth_group = None
+for p in range(num_polar):                         # every rank creates every group, in the same order
+    ranks = list(range(p * num_azimuth, (p + 1) * num_azimuth))
+    group = dist.new_group(ranks)
+    azimuth_group = group if rank in ranks else azimuth_group
+for a in range(num_azimuth):
+    ranks = list(range(a, size, num_azimuth))
+    group = dist.new_group(ranks)
+    polar_group = group if rank in ranks else polar_group
+
+thd.init(polar_group, azimuth_group)
+
+grid = th.EquiangularGrid(nlat=721, nlon=1440)
+sht = thd.DistributedRealSHT(grid).cuda()          # takes and returns this rank's shard
+```
+
+HEALPix grids are split along latitude only. The [distributed guide](https://nvidia.github.io/torch-harmonics/guide/distributed.html) covers the process grid, how fields and coefficients are split, the communication options (`polar_exchange`, `polar_mode`, `kv_exchange`) and which layer supports what.
+
+### Training
+
+Training a model on a process grid takes three steps beyond a serial run, none of which an error message points out when it is missing:
+
+```python
+model = MyModel(grid).cuda()                       # distributed layers, and pointwise layers of your own
+thd.broadcast_parameters(model)                    # shared parameters start alike on the ranks that share them
+integrate = thd.DistributedQuadratureS2(grid, normalize=True).cuda()
+
+for x, y in loader:                                # this rank's tile of each field
+    loss = integrate((model(x) - y) ** 2).mean()   # the integral over the whole sphere, on every rank
+    optimizer.zero_grad()
+    loss.backward()
+    thd.reduce_parameter_gradients(model)          # complete the gradients across the spatial ranks
+    optimizer.step()
+```
+
+A backward pass leaves in each parameter's gradient only the contribution of this rank's points. `reduce_parameter_gradients` sums each gradient over the ranks that share its parameter, which depends on the layer: the weights of `DistributedSpectralConvS2`, for example, are split along the degrees across the polar ranks and summed over the azimuth ranks only, and with `operator_type="diagonal"` split along the orders as well and not summed at all. Frameworks that reduce the gradients themselves, in a communication hook for example, can read each parameter's rule from `thd.gradient_reduction`. Data parallelism over replicas of the process grid works as usual, with `DistributedDataParallel` over the ranks that hold the same tile.
+
+The [distributed training guide](https://nvidia.github.io/torch-harmonics/guide/distributed_training.html) walks through a complete run, from the process groups to a checkpoint the serial model loads, with data parallelism on top; its script is [`examples/distributed/train_distributed.py`](./examples/distributed/train_distributed.py).
+
+## Tutorials
+
+A series of notebooks shows torch-harmonics in use; they are also rendered in the [documentation](https://nvidia.github.io/torch-harmonics/tutorials/index.html):
 
 1. [Getting started](./notebooks/getting_started.ipynb)
-2. [Quadrature](./notebooks/quadrature.ipynb)
-3. [Visualizing the spherical harmonics](./notebooks/plot_spherical_harmonics.ipynb)
-4. [Spectral fitting vs. SHT](./notebooks/gradient_analysis.ipynb)
-5. [Conditioning of the Gramian](./notebooks/conditioning_sht.ipynb)
-6. [Solving the Helmholtz equation](./notebooks/helmholtz.ipynb)
-7. [Solving the shallow water equations](./notebooks/shallow_water_equations.ipynb)
-8. [Training Spherical Fourier Neural Operators (SFNO)](./notebooks/train_spherical_neural_operator.ipynb)
-9. [Resampling signals on the sphere](./notebooks/resample_sphere.ipynb)
-10. [Grid descriptors](./notebooks/grid_descriptors.ipynb)
-11. [Computing partial derivatives with the SHT](./notebooks/partial_derivatives.ipynb)
+2. [Grid descriptors](./notebooks/grid_descriptors.ipynb)
+3. [Quadrature](./notebooks/quadrature.ipynb)
+4. [Visualizing the spherical harmonics](./notebooks/plot_spherical_harmonics.ipynb)
+5. [Computing partial derivatives with the SHT](./notebooks/partial_derivatives.ipynb)
+6. [Spectral fitting vs. SHT](./notebooks/gradient_analysis.ipynb)
+7. [Conditioning of the Gramian](./notebooks/conditioning_sht.ipynb)
+8. [Resampling signals on the sphere](./notebooks/resample_sphere.ipynb)
+9. [Filter basis functions](./notebooks/filter_basis_functions.ipynb)
+10. [Testing equivariance](./notebooks/equivariance_test.ipynb)
+11. [Solving the Helmholtz equation](./notebooks/helmholtz.ipynb)
+12. [Solving the Poisson equation in a ball and outside a sphere](./notebooks/poisson_equation.ipynb)
+13. [Solving the shallow water equations](./notebooks/shallow_water_equations.ipynb)
+14. [Training Spherical Fourier Neural Operators (SFNO)](./notebooks/train_spherical_neural_operator.ipynb)
+15. [The Stanford 2D-3D-S dataset](./notebooks/stanford_2d3ds_dataset.ipynb)
+
+## Background
+
+### Spherical harmonics
+
+The [spherical harmonics](https://en.wikipedia.org/wiki/Spherical_harmonics) are special functions defined on the two-dimensional sphere $S^2$ (embedded in three dimensions). They form an orthonormal basis of the space of square-integrable functions defined on the sphere $L^2(S^2)$ and are comparable to the harmonic functions defined on a circle/torus. The spherical harmonics are defined as
+
+$$
+Y_l^m(\theta, \lambda) = \sqrt{\frac{(2l + 1)}{4 \pi} \frac{(l - m)!}{(l + m)!}} P_l^m(\cos \theta)  \exp(im\lambda),
+$$
+
+where $\theta$ and $\lambda$ are colatitude and longitude respectively, and $P_l^m$ the [associated Legendre polynomials](https://en.wikipedia.org/wiki/Associated_Legendre_polynomials).
+
+<div align="center">
+<img src="https://media.githubusercontent.com/media/NVIDIA/torch-harmonics/main/images/spherical_harmonics.gif" width="432">
+<br>
+Spherical harmonics up to degree 5
+</div>
+
+### Spherical harmonic transform
+
+The spherical harmonic transform (SHT)
+
+$$
+f_l^m = \int_{S^2}  \overline{Y_{l}^{m}}(\theta, \lambda) f(\theta, \lambda) \mathrm{d} \mu(\theta, \lambda)
+$$
+
+realizes the projection of a signal $f(\theta, \lambda)$ on $S^2$ onto the spherical harmonics basis. The SHT generalizes the Fourier transform on the sphere. Conversely, a truncated series expansion of a function $f$ can be written in terms of spherical harmonics as
+
+$$
+f (\theta, \lambda) = \sum_{m=-M}^{M} \exp(im\lambda) \sum_{l=|m|}^{M} \hat f_l^m  P_l^m (\cos \theta),
+$$
+
+where $\hat{f}_l^m$ are the expansion coefficients of degree $l$ and order $m$, and $P_l^m$ here includes the normalization factor of $Y_l^m$.
+
+The implementation of the SHT follows the algorithm presented in [3], which tends to outperform algorithms with better asymptotic scaling for most practical purposes; the vector SHT follows [4]. A direct spherical harmonic transform can be accomplished by a Fourier transform
+
+$$
+\hat f^m(\theta) = \frac{1}{2 \pi} \int_{0}^{2\pi} f(\theta, \lambda) \exp(-im\lambda) \mathrm{d} \lambda
+$$
+
+in longitude and a Legendre transform
+
+$$
+\hat f_l^m = \frac{1}{2} \int^{\pi}_0 \hat f^{m} (\theta) P_l^m (\cos \theta) \sin \theta \mathrm{d} \theta
+$$
+
+in latitude.
+
+### Discrete Legendre transform
+
+The second integral, which computes the projection onto the Legendre polynomials is realized with quadrature. On the Gaussian grid, we use Gaussian quadrature in the $\cos \theta$ domain. The integral
+
+$$
+\hat f_l^m = \frac{1}{2} \int_{-1}^1 \hat{f}^m(\arccos x) P_l^m (x) \mathrm{d} x
+$$
+
+is obtained with the substitution $x = \cos \theta$ and then approximated by the sum
+
+$$
+\hat f_l^m = \sum_{j=1}^{N_\theta}  \hat{f}^m(\arccos x_j) P_l^m(x_j) w_j.
+$$
+
+Here, $x_j \in [-1,1]$ are the quadrature nodes with the respective quadrature weights $w_j$.
+
+### Discrete-continuous convolutions on the sphere
+
+torch-harmonics provides the discrete-continuous (DISCO) convolutions of [5] on the sphere. They are used in localized neural operators [2] to generalize convolutions to structured and unstructured meshes on the sphere.
+
+### Spherical (neighborhood) attention
+
+torch-harmonics implements attention on the sphere [6]. The use of quadrature rules makes the resulting operations approximately equivariant and equivariant in the continuous limit. Moreover, neighborhood attention is correctly generalized onto the sphere by using the geodesic distance to determine the size of the neighborhood.
 
 ## Benchmarks
 
@@ -363,6 +421,24 @@ python benchmarks/run.py --save-csv before.csv
 python benchmarks/run.py --reference-csv before.csv
 ```
 
+The distributed layers have their own runner, launched on every rank. One launch measures
+one polar x azimuth decomposition, each entry in every communication mode it has (for the
+SHTs and the spectral convolution, `polar_exchange="reduce-scatter"` and `"transpose"`), and
+reports the slowest rank's time and the memory per rank; `--update` merges the rows of
+further decompositions into the same CSV:
+
+```bash
+torchrun --nproc_per_node=8 benchmarks/run_distributed.py --grid_size_polar 8 --save-csv dist.csv
+torchrun --nproc_per_node=8 benchmarks/run_distributed.py --grid_size_polar 4 --grid_size_azimuth 2 --save-csv dist.csv --update
+```
+
+Under Slurm, `srun` launches the ranks directly, on one node or several; the first node of
+the job is the rendezvous unless `MASTER_ADDR` is set:
+
+```bash
+srun -N 2 --ntasks-per-node=4 --gpus-per-node=4 python benchmarks/run_distributed.py --grid_size_polar 8 --save-csv dist.csv
+```
+
 See [CONTRIBUTING.md](CONTRIBUTING.md#running-benchmarks) for the full workflow expected
 in performance-related PRs.
 
@@ -374,34 +450,32 @@ The `examples` folder contains training scripts for three distinct tasks:
 * [depth estimation on the sphere](./examples/depth/train.py)
 * [semantic segmentation on the sphere](./examples/segmentation/train.py)
 
-Results from the papers can generally be reproduced by running `python train.py`. In the case of some older results the number of epochs and learning-rate may need to be adjusted by passing the corresponding command line argument.
+Each script runs with `python train.py`; `--help` lists its options.
+
+[`examples/distributed/train_distributed.py`](./examples/distributed/train_distributed.py) trains a small model on 8 ranks, a 2 x 2 process grid with data parallelism over two replicas; launch it with `torchrun --nproc_per_node=8`. The [distributed training guide](https://nvidia.github.io/torch-harmonics/guide/distributed_training.html) explains it step by step.
 
 ## Remarks on automatic mixed precision (AMP) support
 
-Note that torch-harmonics uses Fourier transforms from `torch.fft` which in turn uses kernels from the optimized `cuFFT` library. This library supports fourier transforms of `float32` and `float64` (i.e. `single` and `double` precision) tensors for all input sizes. For `float16` (i.e. `half` precision) and `bfloat16` inputs however, the dimensions which are transformed are restricted to powers of two. Since data is converted to one of these reduced precision floating point formats when `torch.autocast` is used, torch-harmonics will issue an error when the input shapes are not powers of two. For these cases, we recommend disabling autocast for the harmonics transform specifically:
+The layers run under `torch.autocast` in `float16` and `bfloat16`. The SHTs keep their Legendre contraction in the low precision, and run the FFT in `float32` where they have to: for `bfloat16`, which has no complex type, and for `float16` on HEALPix. On a regular grid, `float16` FFTs run in `float16`, where cuFFT takes only lengths that are powers of two: an SHT on a grid whose `nlon` is not one fails under `float16` autocast. Run it in `float32` with autocast disabled:
 
 ```python
 import torch
 import torch_harmonics as th
 
-sht = th.RealSHT(th.EquiangularGrid(nlat=512, nlon=1024)).cuda()
+grid = th.EquiangularGrid(nlat=361, nlon=720)      # nlon is not a power of two
+sht = th.RealSHT(grid).cuda()
+proj = torch.nn.Linear(720, 720).cuda()
+x = torch.randn(4, 361, 720, device="cuda")
 
-with torch.autocast(device_type="cuda", enabled = True):
-   # do some AMP converted math here
-   x = some_math(x)
-   # convert tensor to float32
-   x = x.to(torch.float32)
-   # now disable autocast specifically for the transform,
-   # making sure that the tensors are not converted
-   # back to reduced precision internally
-   with torch.autocast(device_type="cuda", enabled = False):
-      xt = sht(x)
-
-   # continue operating on the transformed tensor
-   xt = some_more_math(xt)
+with torch.autocast(device_type="cuda", dtype=torch.float16):
+    y = proj(x)                                    # float16 under autocast
+    with torch.autocast(device_type="cuda", enabled=False):
+        coeffs = sht(y.float())                    # the transform in float32
 ```
 
-Depending on the problem, it might be beneficial to upcast data to `float64` instead of `float32` precision for numerical stability.
+The [SHT guide](https://nvidia.github.io/torch-harmonics/guide/spherical_harmonic_transforms.html#sht-precision) lists the precision of each step for every case. `SpectralConvS2` and `DistributedSpectralConvS2` always run their SHTs in at least `float32`, and only the spectral bias and channel mixing follow autocast.
+
+The layers also run in `float64`, which keeps their precomputed tables in double precision, except `DistributedNeighborhoodAttentionS2` on regular grids, whose CUDA kernels compute in `float32`.
 
 ## Contributors
 

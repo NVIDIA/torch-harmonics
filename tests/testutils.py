@@ -35,13 +35,15 @@ import os
 import unittest
 from dataclasses import dataclass
 from typing import ClassVar
+from unittest import mock
 
 import torch
 import torch.distributed as dist
 
 import torch_harmonics.distributed as thd
-from torch_harmonics import GridS2, as_grid
+from torch_harmonics import GridS2, HealpixGrid, SphericalProductGrid, as_grid, as_radial_grid
 from torch_harmonics.grid import _GRID_REGISTRY
+from torch_harmonics.radial import split_radial
 from torch_harmonics.utils import torch_compile_supported
 
 # For tests that call torch.compile themselves: torch refuses it outright on some
@@ -108,7 +110,30 @@ def set_seed(seed=333):
     return
 
 
+def float64_buffers(module):
+    """Names of the module's float64 buffers."""
+    return [name for name, b in module.named_buffers() if b.dtype == torch.float64]
+
+
+def move_as_to_mps(module):
+    """Move ``module`` to the CPU as if the CPU were a device without float64, such as MPS.
+
+    A module that keeps float64 weights downcasts them to float32 on such a move; any other
+    move leaves them alone.
+    """
+    with mock.patch("torch_harmonics.utils._NO_FLOAT64_DEVICE_TYPES", frozenset({"cpu"})):
+        return module.to("cpu")
+
+
 def disable_tf32():
+    """
+    Compute float32 matmuls and convolutions in IEEE float32 rather than TF32.
+
+    conftest.py calls this once per session, before any test runs, so every test runs
+    without TF32 whatever its order or the container's default. Individual tests do not
+    need to call it. The suite is run with pytest; a test file run directly would not
+    load conftest.py.
+    """
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.fp32_precision = "ieee"
         torch.backends.cudnn.fp32_precision = "ieee"
@@ -133,13 +158,47 @@ def maybe_autocast(device_type, dtype):
         yield
 
 
+def world_rank() -> int:
+    """Rank of this test process.
+
+    Read from WORLD_RANK, which CI and tests/run_tests.sh set, or else from RANK, which
+    torchrun sets; 0 when neither is set, as in a serial run. The distributed setup below
+    and the output silencing in conftest.py both use this, so they always agree.
+    """
+    rank = os.getenv("WORLD_RANK")
+    if rank is None:
+        rank = os.getenv("RANK", 0)
+    return int(rank)
+
+
+def process_grid():
+    """
+    The polar x azimuth decomposition the distributed tests run on, from ``GRID_POLAR`` and ``GRID_AZIMUTH``.
+
+    The earlier names ``GRID_H`` and ``GRID_W`` are read where the new ones are not set; both
+    forms set to different values is refused. Each defaults to 1, as in a serial run.
+    """
+    sizes = []
+    for name, legacy in (("GRID_POLAR", "GRID_H"), ("GRID_AZIMUTH", "GRID_W")):
+        value, old = os.getenv(name), os.getenv(legacy)
+        if value is not None and old is not None and int(value) != int(old):
+            raise RuntimeError(f"{name}={value} and its earlier name {legacy}={old} disagree; set {name} only")
+        sizes.append(int(value if value is not None else old if old is not None else 1))
+    return tuple(sizes)
+
+
 def setup_distributed_context(ctx):
-    ctx.world_rank = int(os.getenv("WORLD_RANK", 0))
-    ctx.grid_size_h = int(os.getenv("GRID_H", 1))
-    ctx.grid_size_w = int(os.getenv("GRID_W", 1))
+    ctx.world_rank = world_rank()
+    ctx.grid_size_polar, ctx.grid_size_azimuth = process_grid()
     port = int(os.getenv("MASTER_PORT", "29501"))
     master_address = os.getenv("MASTER_ADDR", "localhost")
-    ctx.world_size = ctx.grid_size_h * ctx.grid_size_w
+    ctx.world_size = ctx.grid_size_polar * ctx.grid_size_azimuth
+
+    # A launcher that sets WORLD_SIZE (torchrun, run_tests.sh) must start exactly one
+    # process per grid cell; otherwise the process group can never form.
+    launched = os.getenv("WORLD_SIZE")
+    if launched is not None and int(launched) != ctx.world_size:
+        raise RuntimeError(f"WORLD_SIZE={launched} processes were launched, but GRID_POLAR * GRID_AZIMUTH = {ctx.world_size}")
 
     if torch.cuda.is_available():
         if ctx.world_rank == 0:
@@ -164,42 +223,40 @@ def setup_distributed_context(ctx):
         init_kwargs["device_id"] = ctx.device
     dist.init_process_group(**init_kwargs)
 
-    ctx.wrank = ctx.world_rank % ctx.grid_size_w
-    ctx.hrank = ctx.world_rank // ctx.grid_size_w
+    ctx.azimuth_rank = ctx.world_rank % ctx.grid_size_azimuth
+    ctx.polar_rank = ctx.world_rank // ctx.grid_size_azimuth
 
-    ctx.w_group = None
-    ctx.h_group = None
+    ctx.azimuth_group = None
+    ctx.polar_group = None
 
-    wgroups = []
-    for w in range(0, ctx.world_size, ctx.grid_size_w):
-        start = w
-        end = w + ctx.grid_size_w
-        wgroups.append(list(range(start, end)))
+    azimuth_groups = []
+    for start in range(0, ctx.world_size, ctx.grid_size_azimuth):
+        azimuth_groups.append(list(range(start, start + ctx.grid_size_azimuth)))
 
     if ctx.world_rank == 0:
-        print("w-groups:", wgroups)
-    for grp in wgroups:
+        print("azimuth groups:", azimuth_groups)
+    for grp in azimuth_groups:
         if len(grp) == 1:
             continue
         tmp_group = dist.new_group(ranks=grp)
         if ctx.world_rank in grp:
-            ctx.w_group = tmp_group
+            ctx.azimuth_group = tmp_group
 
-    hgroups = [sorted(list(i)) for i in zip(*wgroups)]
+    polar_groups = [sorted(list(i)) for i in zip(*azimuth_groups)]
 
     if ctx.world_rank == 0:
-        print("h-groups:", hgroups)
-    for grp in hgroups:
+        print("polar groups:", polar_groups)
+    for grp in polar_groups:
         if len(grp) == 1:
             continue
         tmp_group = dist.new_group(ranks=grp)
         if ctx.world_rank in grp:
-            ctx.h_group = tmp_group
+            ctx.polar_group = tmp_group
 
     if ctx.world_rank == 0:
-        print(f"Running distributed tests on grid H x W = {ctx.grid_size_h} x {ctx.grid_size_w}")
+        print(f"Running distributed tests on a polar x azimuth grid of {ctx.grid_size_polar} x {ctx.grid_size_azimuth}")
 
-    thd.init(ctx.h_group, ctx.w_group)
+    thd.init(ctx.polar_group, ctx.azimuth_group)
 
     # gloo on a CPU-only host gives every rank a plain "cpu" device, whose index is
     # None -- set_device would reject it and take the whole module down at setup.
@@ -227,12 +284,12 @@ def setup_class_from_context(cls, ctx_dict):
 
     cls.device = ctx.device
     cls.world_rank = ctx.world_rank
-    cls.grid_size_h = ctx.grid_size_h
-    cls.grid_size_w = ctx.grid_size_w
-    cls.h_group = ctx.h_group
-    cls.w_group = ctx.w_group
-    cls.hrank = ctx.hrank
-    cls.wrank = ctx.wrank
+    cls.grid_size_polar = ctx.grid_size_polar
+    cls.grid_size_azimuth = ctx.grid_size_azimuth
+    cls.polar_group = ctx.polar_group
+    cls.azimuth_group = ctx.azimuth_group
+    cls.polar_rank = ctx.polar_rank
+    cls.azimuth_rank = ctx.azimuth_rank
 
 
 def setup_module(ctx_dict={}):
@@ -263,11 +320,11 @@ def split_tensor_dim(tensor, dim=-2, dimsize=1, dimrank=0):
     return tensor_local
 
 
-def split_tensor_hw(tensor, hdim=-2, wdim=-1, hsize=1, wsize=1, hrank=0, wrank=0):
-    """Split tensor along height/width according to process grid ranks."""
+def split_tensor_spatial(tensor, lat_dim=-2, lon_dim=-1, polar_size=1, azimuth_size=1, polar_rank=0, azimuth_rank=0):
+    """Split ``tensor`` along its latitude and longitude dimensions into this rank's piece of the polar x azimuth grid."""
     with torch.no_grad():
-        tensor_local = split_tensor_dim(tensor, dim=wdim, dimsize=wsize, dimrank=wrank)
-        tensor_local = split_tensor_dim(tensor_local, dim=hdim, dimsize=hsize, dimrank=hrank)
+        tensor_local = split_tensor_dim(tensor, dim=lon_dim, dimsize=azimuth_size, dimrank=azimuth_rank)
+        tensor_local = split_tensor_dim(tensor_local, dim=lat_dim, dimsize=polar_size, dimrank=polar_rank)
 
     return tensor_local
 
@@ -308,17 +365,82 @@ def all_gather_tensors(tensor, group, dim=0, shapes=None):
     return gathered
 
 
-def gather_tensor_hw(tensor, hdim=-2, wdim=-1, hshapes=[], wshapes=[], hsize=1, wsize=1, hrank=0, wrank=0, hgroup=None, wgroup=None):
-    """Gather tensor along height/width according to process grid ranks and shapes."""
+def gather_tensor_spatial(
+    tensor, lat_dim=-2, lon_dim=-1, polar_shapes=[], azimuth_shapes=[], polar_size=1, azimuth_size=1, polar_rank=0, azimuth_rank=0, polar_group=None, azimuth_group=None
+):
+    """Gather the pieces of ``tensor`` along its latitude and longitude dimensions from the polar x azimuth grid, the inverse of :func:`split_tensor_spatial`."""
     with torch.no_grad():
         tensor = tensor.contiguous()
-        if wsize > 1:
-            tensor = torch.cat(all_gather_tensors(tensor, wgroup, dim=wdim, shapes=wshapes), dim=wdim)
+        if azimuth_size > 1:
+            tensor = torch.cat(all_gather_tensors(tensor, azimuth_group, dim=lon_dim, shapes=azimuth_shapes), dim=lon_dim)
 
-        if hsize > 1:
-            tensor = torch.cat(all_gather_tensors(tensor, hgroup, dim=hdim, shapes=hshapes), dim=hdim)
+        if polar_size > 1:
+            tensor = torch.cat(all_gather_tensors(tensor, polar_group, dim=lat_dim, shapes=polar_shapes), dim=lat_dim)
 
     return tensor
+
+
+# the radial factor of a product-grid row, see make_grid
+TEST_RADIAL = as_radial_grid("legendre-gauss", nr=2, r_inner=1.0, r_outer=2.0)
+
+
+def make_grid(name, shape):
+    """
+    A grid descriptor from a test row's grid name and shape: ``(nside,)`` for HEALPix, ``(nlat, nlon)`` otherwise.
+
+    A ``"+radial"`` suffix on the name makes it the product with ``TEST_RADIAL``.
+    """
+    angular, _, radial = name.partition("+")
+    grid = HealpixGrid(nside=shape[0]) if angular == "healpix" else as_grid(angular, nlat=shape[0], nlon=shape[1])
+    if radial:
+        grid = SphericalProductGrid(grid, TEST_RADIAL)
+    return grid
+
+
+class ShardedFieldMixin:
+    """
+    Split a global field into this rank's piece and gather it back, as a grid shard describes them.
+
+    For the distributed tests whose layers take HEALPix as well as regular grids: a HEALPix
+    shard is a band of pixels of the flat axis, a regular one a block of latitudes and
+    longitudes. A product grid's field has its radial axis in front of the angular ones, and
+    the shard is of the angular grid. Expects the attributes setup_class_from_context sets.
+    """
+
+    def skip_unless_decomposable(self, *grids):
+        """HEALPix decomposes along latitude only; a layer on it refuses an azimuth group, which the refusal tests cover."""
+        if self.grid_size_azimuth > 1 and any(isinstance(split_radial(g)[0], HealpixGrid) for g in grids):
+            self.skipTest("HEALPix decomposes along latitude only")
+
+    def split_field(self, tensor, shard):
+        """This rank's piece of a global field, as ``shard`` describes it."""
+        if isinstance(shard.grid, HealpixGrid):
+            tensor_local = torch.split(tensor, list(shard.pixel_shapes), dim=-1)[self.polar_rank].contiguous()
+        else:
+            tensor_local = split_tensor_spatial(
+                tensor, lat_dim=-2, lon_dim=-1, polar_size=self.grid_size_polar, azimuth_size=self.grid_size_azimuth, polar_rank=self.polar_rank, azimuth_rank=self.azimuth_rank
+            )
+        return tensor_local
+
+    def gather_field(self, tensor, shard):
+        """The global field from every rank's piece, as ``shard`` describes them."""
+        if isinstance(shard.grid, HealpixGrid):
+            lat_dim, polar_shapes, azimuth_shapes, azimuth_size = -1, list(shard.pixel_shapes), [], 1
+        else:
+            lat_dim, polar_shapes, azimuth_shapes, azimuth_size = -2, list(shard.lat_shapes), list(shard.lon_shapes), self.grid_size_azimuth
+        return gather_tensor_spatial(
+            tensor,
+            lat_dim=lat_dim,
+            lon_dim=-1,
+            polar_shapes=polar_shapes,
+            azimuth_shapes=azimuth_shapes,
+            polar_size=self.grid_size_polar,
+            azimuth_size=azimuth_size,
+            polar_rank=self.polar_rank,
+            azimuth_rank=self.azimuth_rank,
+            polar_group=self.polar_group,
+            azimuth_group=self.azimuth_group,
+        )
 
 
 def reduce_success(success, device, group=None):

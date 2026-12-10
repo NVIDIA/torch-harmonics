@@ -37,7 +37,7 @@ equiangular grid raises instead of being ignored.
 | `"legendre-gauss"` | `LegendreGaussGrid` | `nlat`,`nlon` | Gauss-Legendre nodes                                       | no    | yes                          |
 | `"lobatto"`        | `LobattoGrid`       | `nlat`,`nlon` | Gauss-Lobatto nodes                                        | yes   | yes                          |
 | `"trapezoidal"`    | `TrapezoidalGrid`   | `nlat`,`nlon` | equispaced in `cos(colatitude)`                            | yes   | only at low truncation       |
-| `"healpix"`        | `HealpixGrid`       | `nside`       | `12 * nside**2` equal-area pixels on `4 * nside - 1` rings | no    | no                           |
+| `"healpix"`        | `HealpixGrid`       | `nside`       | `12 * nside**2` equal-area pixels on `4 * nside - 1` rings | no    | yes; analysis approximate    |
 
 The first five are latitude-longitude grids: `nlat` latitude rings with `nlon`
 equispaced longitudes each. They differ only in where the rings sit and in the
@@ -76,11 +76,12 @@ before v1.0.0.
 
 **HEALPix.** The HEALPix pixelization in RING order: equal-area pixels on rings
 whose length grows from 4 at the poles to `4 * nside` at the equator. Its
-quadrature integrates only constants exactly, so it does not support an SHT.
-It is accepted by `AttentionS2`, `NeighborhoodAttentionS2`,
-`DiscreteContinuousConvS2`, `DiscreteContinuousConvTransposeS2` and `QuadratureS2`;
-the SHTs, spectral convolutions, resampling, random fields and the
-distributed layers require a latitude-longitude grid. `HealpixGrid.from_level(k)`
+quadrature integrates only constants exactly, so no SHT on it is exact in
+analysis. The scalar and vector SHTs accept it all the same: synthesis is exact,
+and analysis is approximate, refined by Jacobi iteration (see "SHT on HEALPix"
+below). Every other layer accepts it as well, and so does every distributed
+layer, with the grid decomposed along latitude only: more than one azimuth rank is
+rejected (see "HEALPix" in the distributed guide). `HealpixGrid.from_level(k)`
 builds the grid with `nside = 2**k`.
 
 ## Spherical harmonic truncation
@@ -96,7 +97,7 @@ how far each bound can go:
 | `"legendre-gauss"` | `nlat`                              | `nlat`                   | `(nlon + 1) // 2`     | raises `ValueError`                        |
 | `"lobatto"`        | `nlat - 1`                          | `nlat - 1`               | `(nlon + 1) // 2`     | raises `ValueError`                        |
 | `"trapezoidal"`    | `(nlat + 1) // 2`                   | `(nlat + 1) // 2`        | `(nlon + 1) // 2`     | warns (any SHT on this grid warns)         |
-| `"healpix"`        | SHT not supported yet               | SHT not supported yet    | SHT not supported yet | SHT not supported yet                      |
+| `"healpix"`        | none; default `lmax` is `2 * nside` | `3 * nside`              | `3 * nside`           | warns                                      |
 
 - `max_exact_degree` is the degree up to which the latitude quadrature keeps
   the associated Legendre functions discretely orthogonal.
@@ -106,13 +107,19 @@ how far each bound can go:
 - `max_azimuthal_order` depends only on the longitude sampling. For even
   `nlon` it excludes the Nyquist order `nlon / 2`: its sine component is zero at
   every longitude, so the complex coefficient cannot be recovered.
+- HEALPix has no exact quadrature, so its default comes from `default_sht_degree`
+  instead, `2 * nside`, where its approximate analysis is well conditioned (see
+  "SHT on HEALPix" below). Its rings differ in length, so its order bound is
+  not a ring's Nyquist limit: orders beyond a ring's limit are aliased on that
+  ring and recovered from the rings jointly, up to the same `3 * nside` as the
+  degree.
 
 `th.truncate_sht(grid, lmax, mmax, lmmax)` resolves the bounds, and the SHTs use
 it:
 
 | arguments             | resolved bounds                                                                        |
 | --------------------- | -------------------------------------------------------------------------------------- |
-| none, or only `lmmax` | triangular: `lmax = mmax = min(max_exact_degree, max_azimuthal_order)`                 |
+| none, or only `lmmax` | triangular: `lmax = mmax = min(default_sht_degree, max_azimuthal_order)`               |
 | only `mmax`           | `lmax = mmax`                                                                          |
 | only `lmax`           | `mmax = lmax`; raises if that exceeds `max_azimuthal_order`, so pass `mmax` explicitly |
 | `lmax` and `mmax`     | kept as given, also beyond the grid limits; `mmax > lmax` raises                       |
@@ -131,6 +138,75 @@ th.truncate_sht(th.as_grid("legendre-gauss", nlat=128, nlon=256))   # SpectralGr
 th.truncate_sht(th.as_grid("equiangular", nlat=721, nlon=1440))    # SpectralGrid(lmax=361, mmax=361, lmmax=None, onesided=True)
 th.truncate_sht(th.as_grid("legendre-gauss", nlat=64, nlon=64))     # SpectralGrid(lmax=32, mmax=32, lmmax=None, onesided=True): longitude binds
 ```
+
+### Table storage
+
+The SHTs store their Legendre tables in blocks of orders. A block of orders
+`[ms, me)` holds only the degrees those orders have, `ms <= l < lmax`, or
+`l < me - 1 + lmmax` with a band limit, so the triangle `l < m` that a dense
+`(mmax, lmax, nlat)` table fills with zeros is never stored, and the forward
+and inverse transforms contract one block at a time. For a triangular
+truncation that roughly halves both the tables and the Legendre contraction:
+on a 721 by 1440 equiangular grid with `lmax=mmax=720`, a float32 table
+shrinks from 1.4 GiB to 0.73 GiB.
+
+`block_size` sets the number of orders per block, and `None` keeps one dense
+table. Smaller blocks store less but contract in more, smaller matrix products.
+The default is the environment variable `TORCH_HARMONICS_SHT_BLOCK_SIZE`
+(an integer, or `none`) if it is set, else 32; an explicit argument wins.
+
+```python
+sht_b64 = th.RealSHT(grid, block_size=64)      # blocks of 64 orders
+sht_dense = th.RealSHT(grid, block_size=None)  # None: one dense table
+```
+
+Identical transforms share their tables only when their block sizes agree. A
+block size of at least `mmax` is a single block, the dense table, and shares
+it with `block_size=None`. The distributed transforms cut their blocks at the
+same global multiples of `block_size`, so a rank holds the serial blocks of its
+orders. `weights`, `pct` and `dpct` assemble the dense table on access, for
+inspection. HEALPix transforms store their tables in the same blocks.
+
+## SHT on HEALPix
+
+`RealSHT`, `InverseRealSHT`, `RealVectorSHT` and `InverseRealVectorSHT` accept a
+`HealpixGrid`. Fields are flat, `(..., npix)` in RING order (`(..., 2, npix)` for a
+vector field), and coefficients have the usual `(..., lmax, mmax)` layout:
+
+```python
+grid = th.HealpixGrid(nside=64)
+sht = th.RealSHT(grid, iter=3)    # lmax = mmax = 128
+isht = th.InverseRealSHT(grid)
+coeffs = sht(x)                   # x: (..., 49152)
+```
+
+Each ring is Fourier transformed at its own length and phase offset. Orders beyond a
+ring's Nyquist limit are aliased, not dropped: the polar rings carry as few as 4
+pixels, far fewer than the transform has orders.
+
+Synthesis is exact. Analysis is approximate, because no quadrature on HEALPix makes the
+spherical harmonics discretely orthogonal. It uses ring weights
+(`th.healpix.healpix_ring_weights`): the smallest correction to the equal-area weights
+that integrates every zonal harmonic below degree `3 * nside` exactly, computed at
+construction rather than shipped as data. Most of the remaining error is in the orders
+`m > 0`, which no choice of weights corrects. Jacobi iteration does: `iter=k` repeats
+`a <- a + A(f - S a)`, at the cost of one more synthesis and analysis each. For a field
+band-limited to the default `lmax = 2 * nside`, the relative error of the recovered
+coefficients is:
+
+| `iter` | relative error |
+| ------ | -------------- |
+| 0      | ~1e-2          |
+| 1      | ~1e-3          |
+| 3      | ~1e-6          |
+
+These match healpy's `map2alm(..., iter=k, use_weights=True)`, and the vector SHT
+behaves alike. `iter=3` is recommended when precision matters. Up to `lmax = 3 * nside`
+the transform is accepted, but analysis degrades quickly above `2 * nside`.
+
+The vector coefficients relate to healpy's spin-1 gradient and curl coefficients
+(`map2alm_spin` / `alm2map_spin` with `spin=1`) by `a_E = sqrt(l (l + 1)) * s` and
+`a_B = -sqrt(l (l + 1)) * t`, with the field components `(u_theta, u_phi)` as they are.
 
 ## Folded high-bandwidth SHT analysis
 
@@ -167,13 +243,13 @@ This makes $U_m$ real and symmetric. Scalar continuation uses $(-1)^m$ and
 tangential vector continuation uses $(-1)^{m+1}$. Both derivative components
 use the same vector parity. Precomputation runs in float64 degree/order blocks;
 modules retain only real, nonpersistent weights and cast them when requested.
-A two-entry cache can retain up to two completed float64 projection tables in
-host memory, in addition to the independent projection buffers owned by each
-module.
+Identical transforms share their projection tables rather than each holding a
+copy.
 
 This increases construction time while removing meridional FFTs from every
 analysis call. Persistent storage remains one scalar projection table or two
-vector projection tables. Distributed ranks generate their local global-order
+vector projection tables, stored in order blocks like every SHT table (see
+"Table storage" above). Distributed ranks generate their local global-order
 range on the full meridian, then retain their latitude shard. Polar ranks repeat
 that initialization work, but forward communication remains the existing two
 azimuth redistributions and polar reduce-scatter. There is no latitude gather.
@@ -215,8 +291,9 @@ and `2 * nlat` for F1.
 For either grid, folded analysis uses more constructor work and projection
 memory than native quadrature, while avoiding meridional resampling during each
 forward call. On a 180 by 360 Fejér-1 grid with `lmax=mmax=180`, a float64
-scalar projection is about 44.5 MiB and a vector projection about 89 MiB; temporary
-construction memory is block bounded. The cache may retain two projections.
+scalar projection is about 26 MiB in the default blocks of 32 orders (44.5 MiB as
+one dense table) and a vector projection about 52 MiB (89 MiB); temporary
+construction memory is block bounded.
 Synthesis evaluates Legendre functions directly on the requested grid.
 
 ## Field shapes
@@ -245,6 +322,80 @@ of quadrature weights are available, and they are not interchangeable:
 `grid.quad_weights` has one entry per point and sums to `4*pi`, while
 `grid.colat_weights` has one entry per ring and sums to 2.
 
+(volumetric-fields)=
+
+## Volumetric fields
+
+A field in a volume, on a ball, a shell or the space outside a sphere, is sampled on the
+same angular grid at every radius: the direct product of a radial grid and a sampling of
+the sphere. `SphericalProductGrid(angular, radial)` describes it, with any angular grid,
+HEALPix included, and a field on it has shape `(..., nr, *angular.shape)`, the radius
+directly in front of the angular axes:
+
+```python
+import torch
+
+shells = th.as_radial_grid("legendre-gauss", nr=8, r_inner=1.0, r_outer=2.0)
+grid = th.SphericalProductGrid(th.as_grid("legendre-gauss", nlat=32, nlon=64), shells)
+
+grid.shape                # (8, 32, 64)
+shells.domain             # "shell"
+```
+
+**Radial grids.** The bounds `r_inner` and `r_outer` say which domain a radial grid covers:
+a ball (`r_inner = 0`), a shell (both finite), the half-line (`r_inner = 0`,
+`r_outer = inf`) or the exterior of a sphere (`r_inner > 0`, `r_outer = inf`). Two rules
+are available, `radial_grid_types()` lists them:
+
+- `"legendre-gauss"` (`LegendreGaussRadialGrid`): Gauss nodes on a bounded domain, exact
+  for polynomials in `r` of degree `2 nr - 1`. Neither bound is a node.
+- `"geometric"` (`GeometricRadialGrid`): nodes between `r_min` and `r_max` whose distances
+  from the inner boundary, `r - r_inner`, are in geometric progression, so they crowd
+  towards it; for unbounded domains: a few dozen nodes cover several decades. It integrates only over `[r_min, r_max]`, so these should span
+  the radii the field lives on.
+
+The radial rules have a registry of their own: `as_radial_grid("legendre-gauss", ...)` is
+the radial rule, `as_grid("legendre-gauss", ...)` the angular grid.
+
+**Layers.** Every layer on the sphere accepts a product grid in place of its angular grid
+and acts on each shell alike, with the radius as one more batch axis: an SHT transforms
+every shell, a DISCO convolution or an attention layer applies the same weights on every
+shell. A layer with an input and an output grid needs both on the same radial grid, and
+refuses otherwise, since it cannot change the radial sampling. The only layer that
+rejects a product grid is `GaussianRandomFieldS2`.
+
+```python
+x = torch.randn(4, 3, *grid.shape)               # (batch, channels, nr, nlat, nlon)
+
+th.RealSHT(grid)(x).shape                         # (4, 3, 8, 32, 32): every shell transformed
+conv = th.DiscreteContinuousConvS2(grid, grid, in_channels=3, out_channels=5, kernel_shape=3)
+conv(x).shape                                     # (4, 5, 8, 32, 64)
+```
+
+A vector field on a product grid has its component axis in front of the radius,
+`(..., 2, nr, *angular.shape)`. Coupling the shells, a radial derivative or a radial
+transform for instance, is up to the model: the layers on the sphere never mix radii. The
+radial Poisson solver of the examples, `torch_harmonics.examples.RadialPoissonSolver`, and
+its tutorial `poisson_equation.ipynb` show one way.
+
+**Integrals.** `QuadratureS2` on a product grid integrates every shell over the sphere and
+returns one value per radius, `(..., nr)`. `QuadratureVolume` integrates over the volume,
+with the weights `grid.quad_weights`, which are the radial weights times `r**2` times the
+angular weights:
+
+```python
+th.QuadratureS2(grid)(x).shape                    # (4, 3, 8): one integral per shell
+th.QuadratureVolume(grid)(torch.ones(grid.shape, dtype=torch.float64))   # 4/3 pi (2^3 - 1^3)
+```
+
+**Distributed.** The distributed layers accept product grids as well. The process grid
+splits the angular axes only: every rank holds all shells of its angular tile, and
+`DistributedQuadratureVolume` sums the shells locally before the reduction across ranks.
+
+A product grid round-trips through `to_dict()` and `SphericalProductGrid.from_dict()`, which
+nest the two factors' own representations, so it can be stored in a config like any other
+grid (see below).
+
 ## Spatial and spectral domains
 
 A spatial grid describes physical sample locations and quadrature weights. A
@@ -270,10 +421,6 @@ to the spatial grid. The `.grid` attribute is the spatial descriptor in both
 directions; `grid_in` and `grid_out` identify the
 actual input and output domains:
 
-For a `SphericalProductGrid`, these descriptors describe the angular domains.
-The radial shells remain a separate axis in the field and are available on the
-layer through `.radial`.
-
 ```python
 grid = th.as_grid("legendre-gauss", nlat=128, nlon=256)
 sht = th.RealSHT(grid, lmax=85, mmax=43, lmmax=43)
@@ -282,6 +429,10 @@ isht = th.InverseRealSHT(grid, lmax=85, mmax=43, lmmax=43)
 assert sht.grid_out == isht.grid_in
 assert sht.grid_in == isht.grid_out
 ```
+
+For a `SphericalProductGrid`, these descriptors describe the angular domains.
+The radial shells remain a separate axis in the field and are available on the
+layer through `.radial`.
 
 ## Mapping between grids
 
@@ -298,33 +449,15 @@ decode = th.AttentionS2(grid_in=hp, grid_out=ll, in_channels=32, num_heads=4)
 ```
 
 The distributed layers take the *global* grid; each rank derives its own part
-of it.
+of it. A HEALPix grid is split into bands of rings along the polar group only;
+an azimuth group of more than one rank is rejected.
 
 ## Migrating from earlier versions
 
 Before v1.0.0, layers took a resolution and a grid name. They now take a
 descriptor, usually as the first argument, and calling them the old way raises a
-`TypeError` that shows the replacement.
-
-| before v1.0.0                                                                                         | now                                                                      |
-| ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `RealSHT(nlat, nlon, grid="legendre-gauss")`                                                          | `RealSHT(th.as_grid("legendre-gauss", nlat=nlat, nlon=nlon))`            |
-| `QuadratureS2((nlat, nlon), grid="equiangular")`                                                      | `QuadratureS2(th.as_grid("equiangular", nlat=nlat, nlon=nlon))`          |
-| `ResampleS2(nlat_in, nlon_in, nlat_out, nlon_out, grid_in=..., grid_out=...)`                         | `ResampleS2(grid_in, grid_out)`                                          |
-| `DiscreteContinuousConvS2(c_in, c_out, in_shape, out_shape, kernel_shape, grid_in=..., grid_out=...)` | `DiscreteContinuousConvS2(grid_in, grid_out, c_in, c_out, kernel_shape)` |
-| `NeighborhoodAttentionS2(c_in, in_shape, out_shape, grid_in=..., grid_out=...)`                       | `NeighborhoodAttentionS2(grid_in, grid_out, c_in)`                       |
-| `GaussianRandomFieldS2(nlat, grid=...)` (with `nlon = 2 * nlat`)                                      | `GaussianRandomFieldS2(th.as_grid(..., nlat=nlat, nlon=2 * nlat))`       |
-
-The same pattern applies to the other layers and to their distributed versions.
-Other changes to look out for:
-
-- The grid name `"equiangular-trapezoidal"` is now `"trapezoidal"`.
-- The default `theta_cutoff` of the DISCO convolutions and neighborhood attention
-  is now one node spacing of the grid, `grid.max_node_spacing`, rather than
-  `pi / (nlat - 1)`. The two agree on an equiangular grid with
-  `nlon = 2 * (nlat - 1)` or more; elsewhere a warning tells you the default
-  changed. Pass `theta_cutoff` explicitly to keep the old value, or use
-  `th.truncate_support(grid)` to see the new one.
+`TypeError` that shows the replacement. The {doc}`migration guide <../migration>`
+lists the new calls, and the other changes to check when moving from 0.9.
 
 ## Storing a grid in a config
 

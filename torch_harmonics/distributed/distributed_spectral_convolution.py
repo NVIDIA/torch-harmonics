@@ -29,29 +29,32 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
-import math
 from typing import Optional
 
 import torch
 import torch.nn as nn
 
 from torch_harmonics._field_contract import check_field
-from torch_harmonics.grid import RegularGridS2, _rejects_legacy_signature, require_regular_grid
+from torch_harmonics.grid import GridS2, _rejects_legacy_signature
 from torch_harmonics.radial import split_radial_pair
-from torch_harmonics.truncation import truncate_sht
-from torch_harmonics.utils import compile_if_supported
+from torch_harmonics.sht import _require_sht_grid
+from torch_harmonics.spectral_convolution import _contract_spectral, _init_spectral_weight, _reject_complex_spectral_weights
+from torch_harmonics.truncation import _truncate_spectral_conv
 
 from .distributed_quadrature import DistributedQuadratureS2
 from .distributed_sht import DistributedInverseRealSHT, DistributedRealSHT
-from .primitives import copy_to_azimuth_region, copy_to_polar_region
-from .utils import azimuth_group_rank, azimuth_group_size, polar_group_rank, polar_group_size
+from .primitives import copy_to_spatial_region
+from .utils import azimuth_group_rank, azimuth_group_size, polar_group_rank, polar_group_size, spatial_group_size
 
 
 class DistributedSpectralConvS2(nn.Module):
     r"""
     Distributed spectral convolution layer on :math:`S^2` implemented with
-    distributed real SHT (Driscoll-Healy formulation, see https://api.semanticscholar.org/CorpusID:122817218).
+    distributed real SHT.
     Computation is split across polar and azimuth communicator groups.
+    Both SHTs compute in at least float32 precision. Spectral bias and channel
+    mixing follow the ambient autocast settings. With real weights, autocast
+    can run the contraction in float16 or bfloat16. The layer returns the input dtype.
 
     **Distribution scheme.**
     The forward and inverse SHTs are performed by
@@ -59,29 +62,32 @@ class DistributedSpectralConvS2(nn.Module):
     respectively — see their docstrings for the all-to-all transpose
     sequence.  After the forward SHT, the spectral coefficients are split so
     that degrees ``l`` are distributed across polar ranks and orders ``m``
-    across azimuth ranks.  The learnable spectral weight
-    ``K[groups, c_in, c_out, l]`` is stored with its ``l`` dimension sharded
-    across polar ranks (each rank holds only its local ``lmax_local`` slice).
-    The spectral contraction is therefore fully local — no communication is
-    needed for the channel mixing.
+    across azimuth ranks. The weight is sharded along ``l`` across polar
+    ranks. In diagonal mode it is also sharded along ``m`` across azimuth
+    ranks. Azimuth rank zero owns the real order-zero component of each
+    polar shard. The spectral contraction is local to each rank.
+
+    **HEALPix.** Either grid may be a :class:`~torch_harmonics.healpix.HealpixGrid`, whose
+    local field is this rank's band of rings of the flat ``(..., npix)`` axis (see
+    :class:`~torch_harmonics.healpix.HealpixGridShardS2`). A HEALPix grid decomposes along
+    latitude only, so the layer then requires an azimuth group of one rank and raises
+    ``NotImplementedError`` otherwise. With one azimuth rank every grid shares the same
+    spectral layout, ``l`` split across the polar ranks and all ``m`` local, so HEALPix and
+    regular grids mix freely on the two sides.
 
     .. note::
         When saving a checkpoint to a single file, the weight tensor must be
-        gathered across polar ranks along the ``l`` dimension to recover the
-        full ``(groups, c_in, c_out, lmax)`` shape.  Likewise, when loading a
-        serial checkpoint into the distributed module, the ``l`` dimension must
-        be split according to
+        gathered along ``l`` across polar ranks and, in diagonal mode, along
+        ``m`` across azimuth ranks. When loading a serial checkpoint, split the
+        same dimensions according to
         :func:`~torch_harmonics.distributed.compute_split_shapes`.
 
     .. note::
-        The spectral weight ``K[g, c_in, c_out, l]`` has no ``m`` dimension —
-        it is broadcast over the spectral orders during the contraction.
-        Because orders are split across azimuth ranks, each rank computes only
-        a partial sum of the weight gradient (over its local ``m`` modes).
-        For correct gradients the user must **all-reduce (sum) the weight
-        gradients across azimuth ranks**.  This can be implemented via
-        :class:`torch.nn.parallel.DistributedDataParallel` communication hooks
-        or :meth:`torch.Tensor.register_post_accumulate_grad_hook`.
+        For ``"complex-degree"`` and ``"driscoll-healy"``, each azimuth rank
+        computes a partial weight gradient over its local orders, which has to be
+        summed across the azimuth ranks; in diagonal mode each rank owns distinct
+        weights for its local orders. :func:`reduce_parameter_gradients` does
+        this, with the gradients of the rest of the model.
 
     .. seealso::
         :class:`torch_harmonics.SpectralConvS2`
@@ -90,11 +96,11 @@ class DistributedSpectralConvS2(nn.Module):
 
     Parameters
     ----------
-    grid_in : RegularGridS2
-        Descriptor of the input grid. It carries the resolution as well as the
+    grid_in : RegularGridS2 or HealpixGrid
+        Descriptor of the *global* input grid. It carries the resolution as well as the
         quadrature rule, so no separate shape argument is needed.
-    grid_out : RegularGridS2
-        Descriptor of the output grid.
+    grid_out : RegularGridS2 or HealpixGrid
+        Descriptor of the *global* output grid.
     in_channels : int
         Number of input channels.
     out_channels : int
@@ -105,22 +111,45 @@ class DistributedSpectralConvS2(nn.Module):
         If ``True``, adds a learnable spectral bias computed from the spatial
         integral (replicated across process groups as needed), by default
         ``False``.
+    lmax : int, optional
+        Maximum spherical harmonic degree (non-inclusive) of the spectral support.
+    mmax : int, optional
+        Maximum azimuthal order (non-inclusive) of the spectral support.
+    lmmax : int, optional
+        Maximum degree-minus-order bandwidth (non-inclusive): only modes with
+        ``l - m < lmmax`` are retained. ``None`` leaves it unrestricted.
+    operator_type : str, optional
+        ``"complex-degree"`` (default), ``"driscoll-healy"`` or ``"diagonal"``,
+        as in :class:`~torch_harmonics.SpectralConvS2`.
+    polar_exchange : str, optional
+        How the Legendre contraction of both SHTs is completed over the polar group,
+        ``"reduce-scatter"`` (the default) or ``"transpose"``, see
+        :class:`DistributedRealSHT`. Results agree up to rounding.
 
     Raises
     ------
-    AssertionError
+    TypeError
+        If a grid is neither a regular grid nor a HEALPix grid.
+    ValueError
         If ``in_channels`` or ``out_channels`` is not divisible by
-        ``num_groups``.
+        ``num_groups``, or ``operator_type`` or ``polar_exchange`` is unknown.
+    NotImplementedError
+        If a grid is a HEALPix grid and the azimuth group has more than one rank.
 
     Returns
     -------
     torch.Tensor
-        Local output of shape ``(..., out_channels, nlat_out_local, nlon_out_local)``.
+        Local output of shape ``(batch, out_channels, nlat_out_local, nlon_out_local)``, or
+        ``(batch, out_channels, npix_out_local)`` on a HEALPix output grid.
 
     Notes
     -----
-    The layer truncates ``lmax``/``mmax`` to the distributed SHT limits, and
-    stores only this rank's local ``lmax`` slice of the spectral weights.
+    ``lmax``, ``mmax`` and ``lmmax`` resolve exactly as in
+    :class:`~torch_harmonics.SpectralConvS2`, so a serial and a distributed layer
+    built with the same arguments share their spectral support. Only
+    ``"driscoll-healy"`` guarantees full :math:`SO(3)` equivariance for arbitrary
+    learned weights with complete degrees and spectral bias disabled. Partial
+    degrees and a learned spectral bias with nonzero degrees can break it.
     """
 
     @_rejects_legacy_signature(
@@ -130,12 +159,17 @@ class DistributedSpectralConvS2(nn.Module):
     )
     def __init__(
         self,
-        grid_in: RegularGridS2,
-        grid_out: RegularGridS2,
+        grid_in: GridS2,
+        grid_out: GridS2,
         in_channels: int,
         out_channels: int,
         num_groups: Optional[int] = 1,
         bias: Optional[bool] = False,
+        lmax: Optional[int] = None,
+        mmax: Optional[int] = None,
+        lmmax: Optional[int] = None,
+        operator_type: str = "complex-degree",
+        polar_exchange: str = "reduce-scatter",
     ):
         super().__init__()
 
@@ -147,33 +181,28 @@ class DistributedSpectralConvS2(nn.Module):
         # copy inputs
         # on a pair of product grids every shell is convolved alike, see SpectralConvS2.forward
         grid_in, grid_out, self.radial = split_radial_pair(grid_in, grid_out)
-        self.grid_in = require_regular_grid(grid_in, "grid_in")
-        self.grid_out = require_regular_grid(grid_out, "grid_out")
-        self.nlat_in, self.nlon_in = self.grid_in.shape
-        self.nlat_out, self.nlon_out = self.grid_out.shape
+        self.grid_in = _require_sht_grid(grid_in)
+        self.grid_out = _require_sht_grid(grid_out)
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.num_groups = num_groups
+        self.operator_type = operator_type
 
         # get the comms grid:
         self.comm_size_polar = polar_group_size()
         self.comm_rank_polar = polar_group_rank()
         self.comm_size_azimuth = azimuth_group_size()
         self.comm_rank_azimuth = azimuth_group_rank()
+        self.comm_size_spatial = spatial_group_size()
 
-        # compute truncation
-        trunc_in = truncate_sht(self.grid_in)
-        trunc_out = truncate_sht(self.grid_out)
-
-        # compute lmax and lmin
-        lmax = min(trunc_in.lmax, trunc_out.lmax)
-        mmax = min(trunc_in.mmax, trunc_out.mmax)
-        self.lmax = min(lmax, mmax)
-        self.mmax = self.lmax
+        # resolve the spectral support shared by the forward and inverse SHT
+        trunc = _truncate_spectral_conv(self.grid_in, self.grid_out, lmax, mmax, lmmax)
+        self.lmax, self.mmax, self.lmmax = trunc.lmax, trunc.mmax, trunc.lmmax
 
         # set up sht layers
-        self.sht = DistributedRealSHT(self.grid_in, lmax=self.lmax, mmax=self.mmax)
-        self.isht = DistributedInverseRealSHT(self.grid_out, lmax=self.lmax, mmax=self.mmax)
+        self.sht = DistributedRealSHT(self.grid_in, lmax=self.lmax, mmax=self.mmax, lmmax=self.lmmax, polar_exchange=polar_exchange)
+        self.isht = DistributedInverseRealSHT(self.grid_out, lmax=self.lmax, mmax=self.mmax, lmmax=self.lmmax, polar_exchange=polar_exchange)
+        self.polar_exchange = polar_exchange
 
         # extract sht parameters
         self.l_shapes = self.isht.l_shapes
@@ -184,11 +213,16 @@ class DistributedSpectralConvS2(nn.Module):
         # weight shape
         weight_shape = [num_groups, in_channels // num_groups, out_channels // num_groups, self.lmax_local]
 
-        # Compute scaling factor for correct initialization
-        scale = math.sqrt(1.0 / (in_channels // num_groups)) * torch.ones(self.lmax_local, dtype=torch.complex64)
-        # seemingly the first weight is not really complex, so we need to account for that
-        scale[0] *= math.sqrt(2.0)
-        self.weight = nn.Parameter(scale * torch.randn(*weight_shape, dtype=torch.complex64))
+        weight = _init_spectral_weight(weight_shape, self.mmax_local, self.operator_type, owns_degree_zero=self.comm_rank_polar == 0, owns_order_zero=self.comm_rank_azimuth == 0)
+        self.weight = nn.Parameter(weight)
+        if self.operator_type == "driscoll-healy":
+            self.register_load_state_dict_pre_hook(_reject_complex_spectral_weights)
+
+        # the gradient groups of the parameters, see reduce_parameter_gradients: the weights
+        # are split along l across the polar ranks, and the azimuth ranks each contribute the
+        # part of a weight's gradient from their orders, except in diagonal mode, where the
+        # weights, like the spectral bias, are split along m too
+        self._gradient_reduction = {"weight": None if self.operator_type == "diagonal" else "azimuth", "spectral_bias": None}
 
         if bias:
             self.spectral_bias = nn.Parameter(torch.zeros(1, self.in_channels, self.lmax_local, self.mmax_local, dtype=torch.complex64))
@@ -196,15 +230,25 @@ class DistributedSpectralConvS2(nn.Module):
 
     def extra_repr(self):
         radial = "" if self.radial is None else f",\nradial={self.radial!r}"
-        return f"grid_in={self.grid_in!r},\ngrid_out={self.grid_out!r}{radial},\nin_channels={self.in_channels}, out_channels={self.out_channels}, lmax={self.lmax}, mmax={self.mmax}, num_groups={self.num_groups}"
-
-    @compile_if_supported
-    def _contract_lwise(self, ac: torch.Tensor, bc: torch.Tensor) -> torch.Tensor:
-        # any axes between the channels and (l, m), i.e. the radial one, ride along
-        resc = torch.einsum("bgi...xy,giox->bgo...xy", ac, bc)
-        return resc
+        return f"grid_in={self.grid_in!r},\ngrid_out={self.grid_out!r}{radial},\nin_channels={self.in_channels}, out_channels={self.out_channels}, lmax={self.lmax}, mmax={self.mmax}, lmmax={self.lmmax}, num_groups={self.num_groups}, bias={hasattr(self, 'spectral_bias')}, operator_type={self.operator_type!r}, polar_exchange={self.polar_exchange!r}"
 
     def forward(self, x):
+        """
+        Apply the spectral convolution to this rank's shard of a field.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Local input, ``(batch, in_channels, nlat_in_local, nlon_in_local)`` on a regular
+            grid or ``(batch, in_channels, npix_in_local)`` on HEALPix; on a product grid with
+            the radial axis after the channel one.
+
+        Returns
+        -------
+        torch.Tensor
+            Local output, ``(batch, out_channels, nlat_out_local, nlon_out_local)`` or
+            ``(batch, out_channels, npix_out_local)``, in the dtype of ``x``.
+        """
         check_field(x, self.sht.shard, leading=(None, self.in_channels), radial=self.radial)
 
         dtype = x.dtype
@@ -212,40 +256,30 @@ class DistributedSpectralConvS2(nn.Module):
         # compute integral in case if bias is used
         if hasattr(self, "spectral_bias"):
             integral = self.quadrature(x)
-            if self.comm_size_polar > 1:
-                integral = copy_to_polar_region(integral)
-            if self.comm_size_azimuth > 1:
-                integral = copy_to_azimuth_region(integral)
+            # replicated from here on: its gradient is summed back over the whole block in
+            # one all-reduce, rather than one per axis
+            if self.comm_size_spatial > 1:
+                integral = copy_to_spatial_region(integral)
 
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            x = x.to(torch.float32)
-            # the SHT result is contiguous by construction, so no .contiguous() here: a copy
-            # over a complex buffer cannot be codegen'd by inductor, as triton has no complex
-            # type and the kernel signature then fails with KeyError: 'complex64'
-            x = self.sht(x)
+            x = x.to(torch.promote_types(dtype, torch.float32))
+            x = torch.view_as_real(self.sht(x))
 
-        # store the shapes; the radial axis of a product field rides along, see SpectralConvS2.forward
+        # The radial axis on a product grid rides along with the spectral axes.
         B, C = x.shape[:2]
         rest = x.shape[2:]
 
-        # deal with bias. `integral` is computed from the real-valued input above, so it is a
-        # real tensor and broadcasts over the re/im axis: applying the bias on the real view is
-        # exact and keeps this pointwise op off the complex dtype (see above).
         if hasattr(self, "spectral_bias"):
             bias = torch.view_as_real(self.spectral_bias)
             if self.radial is not None:
                 bias = bias.unsqueeze(2)
-            bias = integral.reshape(*integral.shape, 1, 1, 1) * bias
-            x = torch.view_as_complex(torch.view_as_real(x) + bias)
+            x = x + integral.reshape(*integral.shape, 1, 1, 1) * bias
 
-        # perform contraction
         x = x.reshape(B, self.num_groups, C // self.num_groups, *rest)
-        xp = self._contract_lwise(x, self.weight)
-        # merge the group axes on the real view: the einsum output can be non-contiguous, in
-        # which case this reshape copies, and that copy must not be over a complex buffer
-        x = torch.view_as_complex(torch.view_as_real(xp).reshape(B, self.out_channels, *rest, 2).contiguous())
-
+        x = _contract_spectral(x, self.weight, self.operator_type, owns_order_zero=self.comm_rank_azimuth == 0)
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            x = x.to(torch.promote_types(x.dtype, torch.float32))
+            x = torch.view_as_complex(x.reshape(B, self.out_channels, *rest).contiguous())
             x = self.isht(x)
 
         # convert datatype

@@ -39,11 +39,11 @@ Two variants, selected by the public ``fused=`` flag (mirrors the serial
              via an all-to-all (channel<->azimuth swap), the sparse psi
              contraction runs against the full nlon_in row, polar
              reduce_scatter completes the H sum, a second a2a swaps back to
-             channel-distributed, then a local einsum with the replicated
+             channel-distributed, then a local weight contraction with the replicated
              weight produces ``(B, O, H_out_local, W_out_local)``. The
              K-expanded intermediate is saved for backward.
 
-  ``fused=True``  : the reordered path. The weight einsum is done FIRST, on
+  ``fused=True``  : the reordered path. The weight contraction is done FIRST, on
              the local azimuth channel shard, through the backend's fused
              node (K-expanded recomputed in backward, not saved); the
              collectives then move only the K-less ``(B, O, H, W)``. Trades
@@ -67,6 +67,7 @@ from itertools import accumulate
 
 import torch
 
+from torch_harmonics.disco._disco_utils import _weight_contraction
 from torch_harmonics.distributed.primitives import (
     compute_split_shapes,
     distributed_transpose_azimuth,
@@ -85,11 +86,11 @@ def _distributed_disco_fwd_a2a(layer, x: torch.Tensor) -> torch.Tensor:
 
     Pattern:
       1. (optional) channel <-> azimuth A2A so W is local.
-      2. (halo) borrow r_lat input rows from each polar neighbour.
+      2. (halo) borrow the input rows this rank's output rows reach from its polar neighbours.
       3. Sparse psi contraction → K-expanded (B, C, K, H_out, W).
       4. (reduce-scatter only) polar reduce_scatter on H.
       5. (optional) azimuth <-> channel A2A back so W is split, C is local.
-      6. Local einsum (C, K) × (O, C, K) → (B, O, H_out_local, W_out_local).
+      6. Local weight contraction (C, K) × (O, C, K) → (B, O, H_out_local, W_out_local).
 
     Two polar strategies, chosen by the layer's ``polar_mode``:
 
@@ -115,11 +116,11 @@ def _distributed_disco_fwd_a2a(layer, x: torch.Tensor) -> torch.Tensor:
         x = distributed_transpose_azimuth(x, (1, -1), layer.lon_in_shapes)
 
     # Borrow the input rows this rank's output rows reach into. psi's columns were keyed to
-    # the padded band at construction, so the contraction below reads it directly. As in the
-    # attention layer, skipped when r_lat == 0 (support within the local rows, e.g. a coarse
-    # output grid): there is nothing to borrow, and the call would only post empty P2Ps.
-    if use_halo and comm_size_polar > 1 and layer.r_lat > 0:
-        x = polar_halo_exchange(x, layer.r_lat)
+    # the halo-padded band at construction, so the contraction below reads it directly. If
+    # the support stays within the local rows, e.g. on a coarse output grid, the plan is the
+    # identity and the exchange posts nothing.
+    if use_halo and comm_size_polar > 1:
+        x = polar_halo_exchange(x, layer.halo)
 
     x = layer.backend.contract(layer, x)
 
@@ -138,10 +139,7 @@ def _distributed_disco_fwd_a2a(layer, x: torch.Tensor) -> torch.Tensor:
         chan_shapes = compute_split_shapes(num_chans, comm_size_azimuth)
         x = distributed_transpose_azimuth(x, (-1, 1), chan_shapes)
 
-    B, C, K, H, W = x.shape
-    x = x.reshape(B, layer.groups, layer.groupsize, K, H, W)
-    out = torch.einsum("bgckxy,gock->bgoxy", x, layer._weight_r()).contiguous()
-    return out.reshape(B, layer.groups * layer.out_per_group, H, W)
+    return _weight_contraction(x, layer._weight_r())
 
 
 # ---------------------------------------------------------------------------
@@ -152,16 +150,16 @@ def _distributed_disco_fwd_a2a(layer, x: torch.Tensor) -> torch.Tensor:
 def _distributed_disco_fwd_a2a_reordered(layer, x: torch.Tensor) -> torch.Tensor:
     """Reordered + fused A2A DISCO forward (the ``fused=True`` path).
 
-    The weight einsum (a linear contraction over C, K) commutes with the linear
+    The weight contraction (linear, over C, K) commutes with the linear
     collectives, so it is done FIRST — on the local azimuth channel shard, through
     the backend's fused node (which recomputes the K-expanded in backward instead
     of saving it, where the backend can). The collectives then move the K-less
     ``(B, O, H, W)`` instead of the K-expanded tensor:
 
-        transpose(W->C) -> fused contraction+einsum(local C-shard) ->
+        transpose(W->C) -> fused contraction+weights(local C-shard) ->
             reduce_scatter(polar, H) -> reduce_scatter(azimuth, W)
 
-    vs the non-reordered a2a (``fused=False``), which keeps the einsum last and
+    vs the non-reordered a2a (``fused=False``), which keeps the weight contraction last and
     saves/communicates the K-expanded. This trades ~one extra contraction in
     backward for K x lower activation memory and K x less collective volume.
 
@@ -195,9 +193,9 @@ def _distributed_disco_fwd_a2a_reordered(layer, x: torch.Tensor) -> torch.Tensor
     x = distributed_transpose_azimuth(x, (1, -1), layer.lon_in_shapes) if comm_size_azimuth > 1 else x
 
     # (halo) borrow the input rows this rank's output rows reach into; psi's columns were
-    # keyed to the padded band at construction. See _distributed_disco_fwd_a2a.
-    if use_halo and comm_size_polar > 1 and layer.r_lat > 0:
-        x = polar_halo_exchange(x, layer.r_lat)
+    # keyed to the halo-padded band at construction. See _distributed_disco_fwd_a2a.
+    if use_halo and comm_size_polar > 1:
+        x = polar_halo_exchange(x, layer.halo)
     local_in_channels = x.shape[1]
     chan_start = ([0] + list(accumulate(compute_split_shapes(in_channels, comm_size_azimuth)[:-1])))[comm_rank_azimuth] if comm_size_azimuth > 1 else 0
     chan_end = chan_start + local_in_channels
@@ -228,7 +226,7 @@ def _distributed_disco_fwd_a2a_reordered(layer, x: torch.Tensor) -> torch.Tensor
         # (n_local_groups, out_per_group, groupsize, K)
         weight_local = weight.reshape(groups, out_per_group, groupsize, K)[group_lo:group_hi]
 
-    # 2+3. fused contraction + local weight einsum ->
+    # 2+3. fused contraction + local weight contraction ->
     #      (B, n_local_groups * out_per_group, H_out_full, W_full).
     local_out = layer.backend.conv(layer, x_padded, weight_local, n_local_groups, local_groupsize, recompute=True)
 
@@ -253,7 +251,7 @@ def _distributed_disco_fwd_a2a_reordered(layer, x: torch.Tensor) -> torch.Tensor
     # back a channels-last / non-default-strided tensor; without this it
     # propagates downstream and trips DDP's gradient-layout-contract warning on
     # the next layer (e.g. the 1x1 MLP conv gets a channels-last weight grad).
-    # The non-reordered a2a path is already contiguous via its einsum. Use a
+    # The non-reordered a2a path is already contiguous via its weight matmul. Use a
     # plain .contiguous() (the memory_format= kwarg is silently ignored in some
     # op paths).
     return out.contiguous()

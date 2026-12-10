@@ -33,7 +33,7 @@ import unittest
 
 import torch
 from parameterized import parameterized
-from testutils import compare_tensors, gather_tensor_hw, range_atol, reduce_success, set_seed, setup_class_from_context, setup_module, split_tensor_hw, teardown_module
+from testutils import compare_tensors, gather_tensor_spatial, range_atol, reduce_success, set_seed, setup_class_from_context, setup_module, split_tensor_spatial, teardown_module
 
 import torch_harmonics as th
 import torch_harmonics.distributed as thd
@@ -63,22 +63,24 @@ class TestDistributedQuadrature(unittest.TestCase):
         setup_class_from_context(cls, _DIST_CTX)
 
     def _split_helper(self, tensor):
-        return split_tensor_hw(tensor, hdim=-2, wdim=-1, hsize=self.grid_size_h, wsize=self.grid_size_w, hrank=self.hrank, wrank=self.wrank)
+        return split_tensor_spatial(
+            tensor, lat_dim=-2, lon_dim=-1, polar_size=self.grid_size_polar, azimuth_size=self.grid_size_azimuth, polar_rank=self.polar_rank, azimuth_rank=self.azimuth_rank
+        )
 
     def _gather_helper(self, tensor, quadrature_dist):
 
-        tensor_gather = gather_tensor_hw(
+        tensor_gather = gather_tensor_spatial(
             tensor,
-            hdim=-2,
-            wdim=-1,
-            hshapes=quadrature_dist.lat_shapes,
-            wshapes=quadrature_dist.lon_shapes,
-            hsize=self.grid_size_h,
-            wsize=self.grid_size_w,
-            hrank=self.hrank,
-            wrank=self.wrank,
-            hgroup=self.h_group,
-            wgroup=self.w_group,
+            lat_dim=-2,
+            lon_dim=-1,
+            polar_shapes=quadrature_dist.lat_shapes,
+            azimuth_shapes=quadrature_dist.lon_shapes,
+            polar_size=self.grid_size_polar,
+            azimuth_size=self.grid_size_azimuth,
+            polar_rank=self.polar_rank,
+            azimuth_rank=self.azimuth_rank,
+            polar_group=self.polar_group,
+            azimuth_group=self.azimuth_group,
         )
 
         return tensor_gather
@@ -142,6 +144,97 @@ class TestDistributedQuadrature(unittest.TestCase):
         ok = compare_tensors("gradients", igrad_gather_full, igrad_full, atol=0.0, rtol=0.0, verbose=verbose)
         self.assertTrue(reduce_success(ok, self.device), "gradients")
 
+    @parameterized.expand(
+        [
+            [8, 4, 3, False],
+            [8, 2, 2, True],
+            [16, 2, 3, False],
+        ]
+    )
+    def test_distributed_quadrature_healpix(self, nside, batch_size, num_chan, normalize, verbose=False):
+        """A HEALPix field is a flat pixel axis split into bands of rings along the polar group."""
+        if self.grid_size_azimuth > 1:
+            self.skipTest("HEALPix decomposes along latitude only")
 
-if __name__ == "__main__":
-    unittest.main()
+        set_seed(333)
+
+        B, C = batch_size, num_chan
+        grid = th.HealpixGrid(nside=nside)
+        quad_local = th.QuadratureS2(grid, normalize=normalize).to(self.device)
+        quad_dist = thd.DistributedQuadratureS2(grid, normalize=normalize).to(self.device)
+
+        inp_full = torch.randn((B, C, grid.npoints), dtype=torch.float32, device=self.device)
+
+        # serial quadrature
+        inp_full.requires_grad = True
+        out_full = quad_local(inp_full)
+        with torch.no_grad():
+            ograd_full = torch.randn_like(out_full)
+        out_full.backward(ograd_full)
+        igrad_full = inp_full.grad.clone()
+
+        # distributed quadrature: the shard knows how many pixels every rank holds
+        pixel_shapes = quad_dist.pixel_shapes
+        self.assertEqual(sum(pixel_shapes), grid.npoints)
+        inp_local = torch.split(inp_full.detach().clone(), pixel_shapes, dim=-1)[self.polar_rank].contiguous()
+        self.assertEqual(inp_local.shape[-1], quad_dist.shard.npoints)
+        inp_local.requires_grad = True
+        out_local = quad_dist(inp_local)
+        out_local.backward(ograd_full.clone())
+        igrad_local = inp_local.grad.clone()
+
+        # only the spatial axis is reduced: a single field integrates to a scalar
+        self.assertEqual(quad_dist(inp_local[0, 0].detach()).shape, torch.Size([]))
+
+        verbose = verbose and self.world_rank == 0
+
+        with torch.no_grad():
+            atol = range_atol(quad_local(inp_full.detach().abs()), 0.0, _QUAD_ULPS)
+        ok = compare_tensors("output", out_local, out_full, atol=atol, rtol=0.0, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "output")
+
+        igrad_gather_full = gather_tensor_spatial(
+            igrad_local,
+            lat_dim=-1,
+            lon_dim=-1,
+            polar_shapes=pixel_shapes,
+            azimuth_shapes=[],
+            polar_size=self.grid_size_polar,
+            azimuth_size=1,
+            polar_rank=self.polar_rank,
+            azimuth_rank=self.azimuth_rank,
+            polar_group=self.polar_group,
+            azimuth_group=self.azimuth_group,
+        )
+        ok = compare_tensors("gradients", igrad_gather_full, igrad_full, atol=0.0, rtol=0.0, verbose=verbose)
+        self.assertTrue(reduce_success(ok, self.device), "gradients")
+
+    def test_forward_mode_on_a_single_rank(self):
+        """
+        Without a split there is nothing to reduce and the layers call no collective, so they
+        differentiate in forward mode like the serial ones. The reduction primitives have no
+        forward-mode rule, so the guard around them is what keeps this working.
+        """
+        if thd.spatial_group_size() > 1:
+            self.skipTest("the spatial reduction has no forward-mode rule; this checks the single-rank path that skips it")
+        set_seed(333)
+        grid = th.as_grid("equiangular", nlat=12, nlon=24)
+        product = th.SphericalProductGrid(grid, th.LegendreGaussRadialGrid(nr=3, r_inner=1.0, r_outer=2.0))
+        for name, dist_layer, serial_layer, shape in (
+            ("surface", thd.DistributedQuadratureS2(grid), th.QuadratureS2(grid), (2, 3, *grid.shape)),
+            ("volume", thd.DistributedQuadratureVolume(product), th.QuadratureVolume(product), (2, 3, 3, *grid.shape)),
+        ):
+            dist_layer, serial_layer = dist_layer.to(self.device), serial_layer.to(self.device)
+            x = torch.randn(shape, device=self.device)
+            tangent = torch.randn_like(x)
+            out, out_tangent = torch.func.jvp(dist_layer, (x,), (tangent,))
+            # the quadrature is linear: its tangent is the integral of the input's tangent
+            self.assertTrue(compare_tensors(f"{name} output", out, serial_layer(x), atol=0.0, rtol=0.0))
+            self.assertTrue(compare_tensors(f"{name} tangent", out_tangent, serial_layer(tangent), atol=0.0, rtol=0.0))
+
+    def test_a_healpix_grid_refuses_an_azimuthal_decomposition(self):
+        """With azimuth ranks the rings would be cut mid-ring; the layer says so at construction."""
+        if self.grid_size_azimuth == 1:
+            self.skipTest("needs an azimuth group of more than one rank")
+        with self.assertRaises(NotImplementedError):
+            thd.DistributedQuadratureS2(th.HealpixGrid(nside=8))

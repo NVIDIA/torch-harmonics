@@ -36,24 +36,25 @@ import torch.amp as amp
 import torch.nn as nn
 
 from torch_harmonics import AttentionS2, DiscreteContinuousConvS2, InverseRealSHT, NeighborhoodAttentionS2, RealSHT, ResampleS2
-from torch_harmonics.examples.models._layers import MLP, DropPath, LayerNorm, LearnablePositionEmbedding, SequencePositionEmbedding, SpectralPositionEmbedding
+from torch_harmonics.examples.models._layers import (
+    MLP,
+    DropPath,
+    LayerNorm,
+    LearnablePositionEmbedding,
+    SequencePositionEmbedding,
+    SpectralPositionEmbedding,
+    _compute_cutoff_radius,
+)
 from torch_harmonics.grid import require_regular_grid
 
 
 # heuristic for finding theta_cutoff
-def _compute_cutoff_radius(nlat, kernel_shape, basis_type):
-    # "morlet" is the deprecated unnormalized alias of "harmonic", with the same support
-    theta_cutoff_factor = {"piecewise linear": 0.5, "harmonic": 0.5, "morlet": 0.5, "zernike": math.sqrt(2.0)}
-
-    return (kernel_shape[0] + 1) * theta_cutoff_factor[basis_type] * math.pi / float(nlat - 1)
-
-
 class DiscreteContinuousEncoder(nn.Module):
     """
     Discrete-continuous encoder for spherical transformers.
 
-    This module performs downsampling using discrete-continuous convolutions on the sphere,
-    reducing the spatial resolution while maintaining the spectral properties of the data.
+    This module maps the input from ``grid_in`` onto ``grid_out`` with a single DISCO convolution,
+    run in fp32 with autocast disabled.
 
     Parameters
     ----------
@@ -65,14 +66,14 @@ class DiscreteContinuousEncoder(nn.Module):
         Number of input channels, by default 2
     out_chans : int, optional
         Number of output channels, by default 2
-    kernel_shape : tuple, optional
-        Kernel shape for convolution, by default (3, 3)
+    kernel_shape : int or tuple of int, optional
+        Kernel shape of the DISCO convolution, by default (3, 3); an int for ``"zernike"``
     basis_type : str, optional
-        Filter basis type, by default "harmonic"
+        Filter basis type of the DISCO convolution ("piecewise linear", "harmonic", "fourier-bessel", "zernike"), by default "harmonic"
     groups : int, optional
-        Number of groups for grouped convolution, by default 1
+        Number of groups of the DISCO convolution, by default 1
     bias : bool, optional
-        Whether to use bias, by default False
+        Whether the DISCO convolution uses a bias, by default False
     """
 
     def __init__(
@@ -102,6 +103,19 @@ class DiscreteContinuousEncoder(nn.Module):
         )
 
     def forward(self, x):
+        """
+        Encode the input.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input tensor of shape ``(batch, in_chans, *grid_in.shape)``
+
+        Returns
+        -------
+        torch.Tensor
+            Output tensor of shape ``(batch, out_chans, *grid_out.shape)``
+        """
 
         dtype = x.dtype
 
@@ -117,8 +131,8 @@ class DiscreteContinuousDecoder(nn.Module):
     """
     Discrete-continuous decoder for spherical transformers.
 
-    This module performs upsampling using either spherical harmonic transforms or resampling,
-    followed by discrete-continuous convolutions to restore spatial resolution.
+    This module maps the input from ``grid_in`` onto ``grid_out``, by a spherical harmonic transform round trip or by
+    bilinear resampling, followed by a DISCO convolution on ``grid_out``. It runs in fp32 with autocast disabled.
 
     Parameters
     ----------
@@ -130,16 +144,17 @@ class DiscreteContinuousDecoder(nn.Module):
         Number of input channels, by default 2
     out_chans : int, optional
         Number of output channels, by default 2
-    kernel_shape : tuple, optional
-        Kernel shape for convolution, by default (3, 3)
+    kernel_shape : int or tuple of int, optional
+        Kernel shape of the DISCO convolution, by default (3, 3); an int for ``"zernike"``
     basis_type : str, optional
-        Filter basis type, by default "harmonic"
+        Filter basis type of the DISCO convolution ("piecewise linear", "harmonic", "fourier-bessel", "zernike"), by default "harmonic"
     groups : int, optional
-        Number of groups for grouped convolution, by default 1
+        Number of groups of the DISCO convolution, by default 1
     bias : bool, optional
-        Whether to use bias, by default False
+        Whether the DISCO convolution learns a bias, by default False
     upsample_sht : bool, optional
-        Whether to use SHT for upsampling, by default False
+        Whether to upsample with a forward SHT on ``grid_in`` and an inverse SHT on ``grid_out`` instead of
+        :class:`~torch_harmonics.ResampleS2`, by default False
     """
 
     def __init__(
@@ -173,11 +188,25 @@ class DiscreteContinuousDecoder(nn.Module):
             kernel_shape=kernel_shape,
             basis_type=basis_type,
             groups=groups,
-            bias=False,
+            bias=bias,
+            # the support is sized on the coarse input grid: the upsampled field carries only its resolution
             theta_cutoff=_compute_cutoff_radius(grid_in.nlat, kernel_shape, basis_type),
         )
 
     def forward(self, x):
+        """
+        Decode the input.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input tensor of shape ``(batch, in_chans, *grid_in.shape)``
+
+        Returns
+        -------
+        torch.Tensor
+            Output tensor of shape ``(batch, out_chans, *grid_out.shape)``
+        """
 
         dtype = x.dtype
 
@@ -194,8 +223,9 @@ class SphericalAttentionBlock(nn.Module):
     """
     Spherical attention block for transformers on the sphere.
 
-    This module implements a single attention block that can use either global attention
-    or neighborhood attention on spherical data, followed by an optional MLP.
+    This module implements a pre-norm transformer block: global or neighborhood attention with an identity skip
+    connection, followed by an optional MLP with drop path and a second identity skip connection. The skip connections
+    require ``in_chans == out_chans`` and ``grid_in`` and ``grid_out`` of the same shape.
 
     Parameters
     ----------
@@ -212,21 +242,22 @@ class SphericalAttentionBlock(nn.Module):
     mlp_ratio : float, optional
         Ratio of MLP hidden dimension to output dimension, by default 2.0
     drop_rate : float, optional
-        Dropout rate, by default 0.0
+        Dropout rate of the MLP and of the global attention, by default 0.0
     drop_path : float, optional
-        Drop path rate, by default 0.0
-    act_layer : nn.Module, optional
-        Activation layer, by default nn.GELU
+        Drop path rate of the MLP branch, by default 0.0
+    act_layer : type of nn.Module, optional
+        Activation class of the MLP, by default nn.GELU
     norm_layer : str, optional
-        Normalization layer type, by default "none"
+        Normalization before the attention and the MLP ("layer_norm", "instance_norm", "none"), by default "none"
     use_mlp : bool, optional
-        Whether to use MLP after attention, by default True
+        Whether to use an MLP after attention, by default True
     bias : bool, optional
-        Whether to use bias, by default False
+        Whether the attention projections use a bias, by default False
     attention_mode : str, optional
-        Attention mode ("neighborhood" or "global"), by default "neighborhood"
+        "neighborhood" for :class:`~torch_harmonics.NeighborhoodAttentionS2`, run in fp32 with autocast disabled; any other
+        value selects global :class:`~torch_harmonics.AttentionS2`. By default "neighborhood"
     theta_cutoff : float, optional
-        Cutoff radius for neighborhood attention, by default None
+        Cutoff radius of the neighborhood attention; None uses ``(7 / sqrt(pi)) * pi / (grid_in.nlat - 1)``, by default None
     """
 
     def __init__(
@@ -307,6 +338,19 @@ class SphericalAttentionBlock(nn.Module):
         self.skip1 = nn.Identity()
 
     def forward(self, x):
+        """
+        Apply the block.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input tensor of shape ``(batch, in_chans, *grid_in.shape)``
+
+        Returns
+        -------
+        torch.Tensor
+            Output tensor of shape ``(batch, out_chans, *grid_out.shape)``
+        """
 
         residual = x
 
@@ -340,7 +384,10 @@ class SphericalAttentionBlock(nn.Module):
 
 class SphericalTransformer(nn.Module):
     """
-    Spherical transformer model designed to approximate mappings from spherical signals to spherical signals
+    Spherical transformer model designed to approximate mappings from spherical signals to spherical signals.
+
+    A ``DiscreteContinuousEncoder`` maps the input onto ``grid_internal``, a position embedding is applied, then
+    ``num_layers`` ``SphericalAttentionBlock`` layers, and a ``DiscreteContinuousDecoder`` maps back onto ``grid``.
 
     Parameters
     ----------
@@ -360,37 +407,38 @@ class SphericalTransformer(nn.Module):
     num_layers : int, optional
         Number of layers in the network, by default 4
     activation_function : str, optional
-        Activation function to use, by default "gelu"
-    encoder_kernel_shape : tuple, optional
-        Kernel shape for encoder, by default (3, 3)
+        Activation function of the block MLPs ("relu", "gelu", "identity"), by default "gelu"
+    encoder_kernel_shape : int or tuple of int, optional
+        Kernel shape of the DISCO convolutions in the encoder and the decoder, by default (3, 3); an int for ``"zernike"``
     filter_basis_type : str, optional
-        Filter basis type, by default "harmonic"
+        Filter basis type of the DISCO convolutions ("piecewise linear", "harmonic", "fourier-bessel", "zernike"), by default "harmonic"
     num_heads : int, optional
         Number of attention heads, by default 1
     use_mlp : bool, optional
-        Whether to use MLPs in the SFNO blocks, by default True
+        Whether to use MLPs in the attention blocks, by default True
     mlp_ratio : float, optional
-        Ratio of MLP to use, by default 2.0
+        Ratio of MLP hidden dimension to ``embed_dim``, by default 2.0
     drop_rate : float, optional
-        Dropout rate, by default 0.0
+        Dropout rate after the position embedding, in the MLPs and in the global attention, by default 0.0
     drop_path_rate : float, optional
-        Dropout path rate, by default 0.0
+        Maximum drop path rate; the rates increase linearly from 0 to this value over the layers, by default 0.0
     normalization_layer : str, optional
         Type of normalization layer to use ("layer_norm", "instance_norm", "none"), by default "none"
-    hard_thresholding_fraction : float, optional
-        Fraction of hard thresholding (frequency cutoff) to apply, by default 1.0
     residual_prediction : bool, optional
-        Whether to add a single large skip connection, by default False
+        Whether to add the input to the output, which requires ``in_chans == out_chans``, by default False
     pos_embed : str, optional
-        Type of positional embedding to use, by default "spectral"
+        Position embedding on ``grid_internal`` ("sequence", "spectral", "learnable lat", "learnable latlon", "none"),
+        by default "spectral"
     upsample_sht : bool, optional
-        Use SHT upsampling if true, else linear interpolation, by default False
+        Whether the decoder upsamples with an SHT round trip instead of bilinear :class:`~torch_harmonics.ResampleS2`,
+        by default False
     attention_mode : str, optional
-        Attention mode ("neighborhood" or "global"), by default "neighborhood"
+        "neighborhood" for neighborhood attention, any other value (e.g. "global") for global attention, by default "neighborhood"
     bias : bool, optional
-        Whether to use bias, by default False
+        Whether the attention projections use a bias, by default False
     theta_cutoff : float, optional
-        Cutoff radius for neighborhood attention, by default None
+        Cutoff radius of the neighborhood attention; None uses ``(7 / sqrt(pi)) * pi / (grid_internal.nlat - 1)``,
+        by default None
 
     Examples
     --------
@@ -424,7 +472,6 @@ class SphericalTransformer(nn.Module):
         drop_rate=0.0,
         drop_path_rate=0.0,
         normalization_layer="none",
-        hard_thresholding_fraction=1.0,
         residual_prediction=False,
         pos_embed="spectral",
         upsample_sht=False,
@@ -441,7 +488,6 @@ class SphericalTransformer(nn.Module):
         self.embed_dim = embed_dim
         self.num_layers = num_layers
         self.encoder_kernel_shape = encoder_kernel_shape
-        self.hard_thresholding_fraction = hard_thresholding_fraction
         self.normalization_layer = normalization_layer
         self.use_mlp = use_mlp
         self.residual_prediction = residual_prediction
@@ -525,9 +571,31 @@ class SphericalTransformer(nn.Module):
 
     @torch.compiler.disable
     def no_weight_decay(self):
-        return {"pos_embed", "cls_token"}
+        """
+        Names of the parameters to exclude from weight decay: those of a learnable position embedding.
+
+        Returns
+        -------
+        set of str
+            Parameter names as :meth:`~torch.nn.Module.named_parameters` gives them, e.g. ``{"pos_embed.position_embeddings"}``;
+            empty for the fixed position embeddings or none.
+        """
+        return {f"pos_embed.{name}" for name, _ in self.pos_embed.named_parameters()}
 
     def forward_features(self, x):
+        """
+        Apply the position dropout and the attention blocks on ``grid_internal``.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input tensor of shape ``(batch, embed_dim, *grid_internal.shape)``
+
+        Returns
+        -------
+        torch.Tensor
+            Output tensor of the same shape
+        """
         x = self.pos_drop(x)
 
         for blk in self.blocks:
@@ -536,15 +604,26 @@ class SphericalTransformer(nn.Module):
         return x
 
     def forward(self, x):
+        """
+        Apply the model.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input tensor of shape ``(batch, in_chans, nlat, nlon)`` on ``grid``
+
+        Returns
+        -------
+        torch.Tensor
+            Output tensor of shape ``(batch, out_chans, nlat, nlon)`` on ``grid``
+        """
 
         if self.residual_prediction:
             residual = x
 
         x = self.encoder(x)
 
-        if self.pos_embed is not None:
-            # x = x + self.pos_embed
-            x = self.pos_embed(x)
+        x = self.pos_embed(x)
 
         x = self.forward_features(x)
 

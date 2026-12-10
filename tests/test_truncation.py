@@ -66,9 +66,6 @@ _EXACT_DEGREE = {
     "trapezoidal": lambda nlat: (nlat + 1) // 2,
 }
 
-# grids whose default lmax changed in v0.9.0 and therefore still announce it
-_WARNING_GRIDS = ["equiangular", "trapezoidal"]
-_QUIET_GRIDS = ["fejer1", "legendre-gauss", "lobatto"]
 
 _NLATS = [32, 33, 128, 129]
 
@@ -212,15 +209,6 @@ class TestGridSpectralBounds(unittest.TestCase):
 class TestTruncateSht(unittest.TestCase):
     """The policy side: what the transform keeps."""
 
-    def setUp(self):
-        # These classes exercise the default truncation, so they necessarily take the
-        # path that announces the v0.9.0 change, once per equiangular parameterization.
-        # It is noise here; test_changed_default_warns and
-        # test_unchanged_default_does_not_warn cover the announcement itself, and both
-        # override this filter through assertWarns / catch_warnings.
-        warnings.filterwarnings("ignore", message="Default SHT truncation changed", category=UserWarning)
-        self.addCleanup(warnings.resetwarnings)
-
     @parameterized.expand(
         [
             # grid, (nlat, nlon), expected spectral grid
@@ -293,38 +281,16 @@ class TestTruncateSht(unittest.TestCase):
         with self.assertRaises(ValueError):
             truncate_sht(g, lmax="bad")
 
-    @parameterized.expand([[grid] for grid in _WARNING_GRIDS])
-    def test_changed_default_warns(self, grid):
-        with self.assertWarns(UserWarning):
-            truncate_sht(as_grid(grid, nlat=128, nlon=256))
-
-    @parameterized.expand([[grid] for grid in _QUIET_GRIDS])
-    def test_unchanged_default_does_not_warn(self, grid):
+    @parameterized.expand([[grid] for grid in ("equiangular", "fejer1", "legendre-gauss", "lobatto")])
+    def test_the_default_is_silent(self, grid):
+        """The default truncation is no longer announced as changed, on any grid."""
         with warnings.catch_warnings():
             warnings.simplefilter("error", UserWarning)
             truncate_sht(as_grid(grid, nlat=128, nlon=256))
-
-    @parameterized.expand([[grid] for grid in _WARNING_GRIDS])
-    def test_explicit_lmax_does_not_warn(self, grid):
-        """The notice is about the default being chosen for you; it is noise if you did not."""
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", UserWarning)
-            g = as_grid(grid, nlat=128, nlon=256)
-            truncate_sht(g, lmax=32)
-            truncate_sht(g, mmax=32)
 
 
 class TestShtLayerTruncationAgrees(unittest.TestCase):
     """The SHT layers must not derive a truncation of their own."""
-
-    def setUp(self):
-        # These classes exercise the default truncation, so they necessarily take the
-        # path that announces the v0.9.0 change, once per equiangular parameterization.
-        # It is noise here; test_changed_default_warns and
-        # test_unchanged_default_does_not_warn cover the announcement itself, and both
-        # override this filter through assertWarns / catch_warnings.
-        warnings.filterwarnings("ignore", message="Default SHT truncation changed", category=UserWarning)
-        self.addCleanup(warnings.resetwarnings)
 
     @parameterized.expand([[nlat, grid] for nlat in [32, 33] for grid in ["equiangular", "fejer1", "legendre-gauss", "lobatto"]])
     def test_layers_match_truncate_sht(self, nlat, grid, verbose=False):
@@ -356,9 +322,6 @@ class TestTruncateSupport(unittest.TestCase):
     The spatial counterpart of truncate_sht: the default comes from the grid, an
     explicit value wins, and the descriptor itself stays out of the decision.
     """
-
-    # this class exercises the changed default on purpose
-    warnings.filterwarnings("ignore", message="Default theta_cutoff changed", category=UserWarning)
 
     @parameterized.expand([(g, n) for g in regular_grid_types() for n in (16, 33, 64)])
     def test_default_is_one_node_spacing(self, grid, nlat):
@@ -409,32 +372,13 @@ class TestTruncateSupport(unittest.TestCase):
         with self.assertRaises(TypeError):
             truncate_support(g.shard(polar=(0, 2)))
 
-    def test_the_descriptor_does_not_warn(self):
-        """The fact is silent; only the policy announces a changed default."""
-        g = as_grid("lobatto", nlat=32, nlon=64)
+    @parameterized.expand([(g,) for g in regular_grid_types()] + [("healpix",)])
+    def test_the_default_is_silent(self, grid):
+        """The default support radius is no longer announced as changed, on any grid."""
+        g = HealpixGrid(nside=8) if grid == "healpix" else as_grid(grid, nlat=32, nlon=64)
         with warnings.catch_warnings():
             warnings.simplefilter("error", UserWarning)
-            g.max_node_spacing
-            g.max_latitude_spacing
-
-    def test_an_explicit_value_does_not_warn(self):
-        """Nothing defaulted, so there is no changed default to announce."""
-        g = as_grid("lobatto", nlat=32, nlon=64)
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", UserWarning)
-            truncate_support(g, theta_cutoff=0.3)
-
-    @parameterized.expand([("lobatto",), ("trapezoidal",), ("legendre-gauss",)])
-    def test_the_default_warns_on_non_uniform_grids(self, grid):
-        with self.assertWarns(UserWarning):
-            truncate_support(as_grid(grid, nlat=32, nlon=64))
-
-    @parameterized.expand([[grid] for grid in ("equiangular", "fejer1")])
-    def test_the_default_is_silent_on_unchanged_or_new_grids(self, grid):
-        """Equiangular is unchanged and Fejer-1 has no previous cutoff to announce."""
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", UserWarning)
-            truncate_support(as_grid(grid, nlat=32, nlon=64))
+            truncate_support(g)
 
     def test_a_grid_that_overrides_the_cutoff_is_obeyed(self):
         """
@@ -481,8 +425,6 @@ class TestTruncateSupport(unittest.TestCase):
 class TestLayersUseTruncateSupport(unittest.TestCase):
     """The layers must not reimplement the policy they delegate."""
 
-    warnings.filterwarnings("ignore", message="Default theta_cutoff changed", category=UserWarning)
-
     @parameterized.expand([(g,) for g in regular_grid_types()])
     def test_conv_default_comes_from_the_output_grid(self, grid):
         gi, go = as_grid(grid, nlat=32, nlon=64), as_grid(grid, nlat=16, nlon=32)
@@ -519,9 +461,6 @@ class TestTruncationOnHealpix(unittest.TestCase):
     spacing alone would collapse every stencil to a point.
     """
 
-    # this class exercises the changed default on purpose
-    warnings.filterwarnings("ignore", message="Default theta_cutoff changed", category=UserWarning)
-
     def test_the_support_radius_comes_from_the_descriptor(self):
         g = HealpixGrid(nside=8)
         self.assertEqual(truncate_support(g), truncate_support(g))
@@ -539,17 +478,29 @@ class TestTruncationOnHealpix(unittest.TestCase):
         with self.assertRaises(ValueError):
             truncate_support(g, theta_cutoff=-0.1)
 
-    def test_a_transform_is_refused_rather_than_silently_wrong(self):
+    def test_the_sht_default_is_twice_nside(self):
         """
-        The equal-area rule integrates a constant and nothing else, so there is no
-        honest default truncation to hand back.
+        HEALPix has no exact quadrature degree, so the default comes from where its
+        approximate analysis is well conditioned rather than from max_exact_degree.
         """
-        # a TypeError, from require_regular_grid: that guard is how every regular-only
-        # routine in the library refuses a grid it cannot serve, and naming the family in
-        # the message matters more than the exception class
-        with self.assertRaises(TypeError):
-            truncate_sht(HealpixGrid(nside=8))
+        for nside in (1, 4, 8):
+            with self.subTest(nside=nside):
+                g = HealpixGrid(nside=nside)
+                trunc = truncate_sht(g)
+                self.assertEqual((trunc.lmax, trunc.mmax, trunc.lmmax), (2 * nside, 2 * nside, None))
+                with self.assertRaises(NotImplementedError):
+                    g.max_exact_degree
 
+    def test_the_bounds_may_be_raised_to_three_nside(self):
+        g = HealpixGrid(nside=8)
+        trunc = truncate_sht(g, lmax=24)
+        self.assertEqual((trunc.lmax, trunc.mmax), (24, 24))
+        # lmax alone above max_azimuthal_order needs an explicit mmax, as on a regular grid
+        with self.assertRaises(ValueError):
+            truncate_sht(g, lmax=25)
+        self.assertEqual(truncate_sht(g, lmax=25, mmax=24).lmax, 25)
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_a_forward_transform_beyond_three_nside_warns(self):
+        g = HealpixGrid(nside=4)
+        with self.assertWarnsRegex(UserWarning, "max_recoverable_degree=12"):
+            th.RealSHT(g, lmax=13, mmax=12)

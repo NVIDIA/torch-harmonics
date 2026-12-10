@@ -33,68 +33,21 @@
 # contraction and its transpose as custom ops with autograd, and the autograd node that
 # fuses the contraction with the weight contraction. psi reaches them in the layouts
 # built by torch_harmonics.disco._psi_layouts; which ones a layer holds is its backend's
-# choice.
+# choice. On regular grids the nodes run the kernels of the backend's plan (disco_plan.py)
+# rather than particular ones.
 
-import functools
 from typing import Optional
 
 import torch
-from disco_helpers import (
-    kpacked_sm90_kernels_is_available,
-    kpacked_sm100_kernels_is_available,
-    kpacked_sm103_kernels_is_available,
-    optimized_kernels_is_available,
-)
+from disco_helpers import optimized_kernels_is_available
 
+from torch_harmonics._backend import _create_graph_requested
 from torch_harmonics.utils import check
 
 from .. import disco_kernels
-from .._disco_utils import _compute_dtype
-
-
-@functools.lru_cache(maxsize=None)
-def _kpacked_build_available() -> bool:
-    """Return True if this build contains any kpacked kernel at all.
-
-    Purely a build-time question: BUILD_KPACKED_SM90 / SM100 / SM103 come from whether
-    TORCH_CUDA_ARCH_LIST asked for 9.0a / 10.0a / 10.3a. If none is present no device
-    can ever run the kpacked path, so the (padded, and at high resolution large)
-    kpacked buffers need not be constructed.
-
-    Deliberately NOT a device check. Modules are normally built on CPU and moved
-    with .to(device) afterwards, so at construction time the runtime device is
-    unknown; keying on it would disable kpacked for the ordinary flow. The device is
-    checked when a backend is selected for it, see RegularKpackedBackend.available.
-    """
-    return any(available() for available in _KPACKED_BUILT_FOR.values())
-
-
-# The device each kpacked build flag enables, mirroring the arch targets in setup.py
-# (9.0a, 10.0a, 10.3a). These cubins are arch-CONDITIONAL, not forward compatible:
-# an sm_100a cubin will not load on sm_103 or sm_107. So each device needs its own
-# target -- one flag shared by 10.0 and 10.3 let a 10.0a-only build select kpacked
-# on a 10.3 GPU, where the driver falls back to a plain sm_100 image whose tcgen05
-# kernel is an empty stub and the forward silently returns zeros (#337). Likewise
-# Rubin reports 10.7 and must not be taken for a 10.0 device.
-_KPACKED_BUILT_FOR = {
-    (9, 0): kpacked_sm90_kernels_is_available,
-    (10, 0): kpacked_sm100_kernels_is_available,
-    (10, 3): kpacked_sm103_kernels_is_available,
-}
-
-
-def _kpacked_supported_on_device(device_index: int) -> bool:
-    """Return True if the kpacked kernel is supported on this CUDA device.
-
-    SM_90a (Hopper)  — WGMMA path in disco_cuda_fwd_dense_kpacked_sm90.cu.
-    SM_100a / SM_103a (Blackwell) — tcgen05 path in disco_cuda_fwd_dense_kpacked_sm100.cu.
-
-    Requires the exact (major, minor) to have been built; see the note on the table
-    above. A device outside those targets falls back to the arc kernels, which are
-    correct everywhere.
-    """
-    available = _KPACKED_BUILT_FOR.get(torch.cuda.get_device_capability(device_index))
-    return available is not None and available()
+from .._disco_utils import _compute_dtype, _weight_contraction, _weight_expansion, _weight_gradient
+from . import disco_arch
+from .disco_plan import call_slice
 
 
 def _kpacked_k_pad(kernel_size: int, n_align: int = 8) -> Optional[int]:
@@ -119,30 +72,16 @@ def _use_spatial_first_dgrad(out_per_group: int, in_per_group: int, kernel_size:
     return kernel_size > 1 and out_per_group * 2 <= in_per_group
 
 
-def _spatial_first_dgrad(grad_output_r, weight, row_lat, seg_off, seg, val_off, vals, split_ker, kernel_size, nlat_in, nlon_in, row_offsets):
+def _spatial_first_dgrad(grad_output_r, weight, plan, t, tc, nlat_in, nlon_in):
     """
-    Input gradient with the sparse transpose first, one scatter per basis function.
-
-    Basis function k's rows are ``row_offsets[k]:row_offsets[k + 1]``. Their arc and value
-    offsets are absolute, so each call reads slices of the same arrays and needs only
-    ``split_ker``, zeros, in place of row_ker for a K = 1 call. See build_split.
+    Input gradient with the sparse transpose first: the plan's per-basis-function scatter of
+    the output gradient, then the weight contraction.
     """
     B, G, Og, H, W = grad_output_r.shape
-    Cg = weight.shape[2]
     grad_small = grad_output_r.reshape(B, G * Og, 1, H, W).contiguous()
-
-    parts = []
-    for k in range(kernel_size):
-        r0, r1 = row_offsets[k], row_offsets[k + 1]
-        if r1 == r0:
-            parts.append(grad_output_r.new_zeros((B, G, Og, nlat_in, nlon_in)))
-            continue
-        part = disco_kernels.backward_regular.default(grad_small, split_ker[: r1 - r0], row_lat[r0:r1], seg_off[r0 : r1 + 1], seg, val_off[r0 : r1 + 1], vals, 1, nlat_in, nlon_in)
-        parts.append(part.reshape(B, G, Og, nlat_in, nlon_in))
-
-    grad_spatial = torch.stack(parts, dim=3)
-    grad_inp = torch.einsum("bgokxy,gock->bgcxy", grad_spatial, weight).contiguous()
-    return grad_inp.reshape(B, G * Cg, nlat_in, nlon_in)
+    # (B, G * Og, K, H, W) contracted over Og and K: the weight with its channel axes swapped
+    grad_spatial = plan.scatter_split(grad_small, t, tc, nlat_in, nlon_in)
+    return _weight_contraction(grad_spatial, weight.transpose(1, 2))
 
 
 def _register_autocast(qualname: str, device_types):
@@ -320,10 +259,13 @@ if optimized_kernels_is_available():
         _check_backward_inputs(inp, row_ker, row_lat, seg_off, seg, val_off, vals, kernel_size, nlat_out, nlon_out, vals_dtype_exact=True)
         return inp.new_empty((inp.shape[0], inp.shape[1], nlat_out, nlon_out))
 
-    @torch.library.register_fake("disco_kernels::forward_kpacked")
-    def _(inp: torch.Tensor, pack_idx: torch.Tensor, pack_val: torch.Tensor, pack_offset: torch.Tensor, kernel_size: int, nlat_out: int, nlon_out: int) -> torch.Tensor:
+    # the kpacked forward of each arch-specific extension this build has (see disco_arch)
+    def _kpacked_fake(inp: torch.Tensor, pack_idx: torch.Tensor, pack_val: torch.Tensor, pack_offset: torch.Tensor, kernel_size: int, nlat_out: int, nlon_out: int) -> torch.Tensor:
         _check_kpacked_inputs(inp, pack_idx, pack_val, pack_offset, kernel_size, nlat_out, nlon_out)
         return inp.new_empty((inp.shape[0], inp.shape[1], kernel_size, nlat_out, nlon_out))
+
+    for _qualname in disco_arch.loaded_kpacked_ops():
+        torch.library.register_fake(_qualname)(_kpacked_fake)
 
     # The contraction and its transpose, as custom ops with their own autograd: each is
     # the other's backward. The activation stays in its storage dtype, so fp16/bf16 reach
@@ -426,8 +368,9 @@ if optimized_kernels_is_available():
 
     _register_autocast("disco_kernels::_disco_s2_contraction_regular_optimized", ("cuda", "cpu"))
     _register_autocast("disco_kernels::_disco_s2_transpose_contraction_regular_optimized", ("cuda", "cpu"))
-    # the kpacked kernel exists on CUDA only
-    _register_autocast("disco_kernels::forward_kpacked", ("cuda",))
+    # the kpacked kernels exist on CUDA only
+    for _qualname in disco_arch.loaded_kpacked_ops():
+        _register_autocast(_qualname, ("cuda",))
 
 
 # The ragged counterparts, for a grid whose rings differ in length (HEALPix, or a regular
@@ -575,54 +518,73 @@ if optimized_kernels_is_available():
     _register_autocast("disco_kernels::_disco_s2_transpose_contraction_ragged_optimized", ("cuda", "cpu"))
 
 
-def _contract(inp, row_ker, row_lat, seg_off, seg, val_off, vals, pack_idx, pack_val, pack_offset, kernel_size, nlat_out, nlon_out):
-    """The raw forward contraction: tensor-core kpacked when its layout is given, the arc gather otherwise."""
-    inp = inp.contiguous()
-    if pack_idx is not None:
-        return disco_kernels.forward_kpacked.default(inp, pack_idx, pack_val, pack_offset, kernel_size, nlat_out, nlon_out)
-    itype = inp.dtype
-    out = disco_kernels.forward_regular.default(inp, row_ker, row_lat, seg_off, seg, val_off, vals.to(_compute_dtype(itype)), kernel_size, nlat_out, nlon_out)
-    return out.to(itype)
-
-
-class _DiscoKpackedFn(torch.autograd.Function):
+class _DiscoContractFn(torch.autograd.Function):
     """
-    Kpacked forward contraction, arc scatter backward.
+    The contraction through a plan: its gather forward, its scatter backward.
 
-    The backward stays on the scatter kernel: it is input-pixel-parallel with no cross-CTA
-    atomics, the right algorithm for overlapping support sets (the reason cuDNN uses an
-    implicit GEMM rather than col2im for strided convolutions).
+    For the activations a plan has kernels of its own for (see ``DiscoPlanS2.has_gather``
+    and ``has_scatter``), e.g. the tensor-core forward on fp16/bf16; whichever of the two the
+    plan does not have runs on the arc kernels, the plan's defaults. The scatter is the
+    right backward: input-pixel-parallel with no cross-CTA atomics, the algorithm for
+    overlapping support sets (the reason cuDNN uses an implicit GEMM rather than col2im for
+    strided convolutions).
+
+    The backward calls the raw kernels, which autograd cannot see. Under
+    ``create_graph=True`` it runs the transpose contraction op on the plan's arcs instead,
+    which has autograd, so double backward works.
     """
 
     @staticmethod
-    def forward(ctx, inp, pack_idx, pack_val, pack_offset, row_ker, row_lat, seg_off, seg, val_off, vals, kernel_size, nlat_out, nlon_out):
-        ctx.save_for_backward(row_ker, row_lat, seg_off, seg, val_off, vals)
-        ctx.kernel_size = kernel_size
+    def forward(ctx, inp, plan, layout, n_static, *tensors):
+        t, tc = tensors[:n_static], tensors[n_static:]
+        ctx.plan = plan
+        ctx.layout = layout
+        ctx.n_static = n_static
+        ctx.save_for_backward(*tensors)
         ctx.nlat_in = inp.shape[-2]
         ctx.nlon_in = inp.shape[-1]
-        return _contract(inp, None, None, None, None, None, None, pack_idx, pack_val, pack_offset, kernel_size, nlat_out, nlon_out)
+        return plan.gather(inp.contiguous(), t, call_slice(layout, tc, "gather"))
 
     @staticmethod
     def backward(ctx, grad_output):
+        tensors = ctx.saved_tensors
+        t, tc = tuple(tensors[: ctx.n_static]), tuple(tensors[ctx.n_static :])
+        plan = ctx.plan
         grad_input = None
         if ctx.needs_input_grad[0]:
-            # the transpose contraction op rather than the raw scatter kernel: the op has
-            # autograd, so this backward is itself differentiable (double backward works)
-            grad_input = _disco_s2_transpose_contraction_regular_optimized(grad_output, *ctx.saved_tensors, ctx.kernel_size, ctx.nlat_in, ctx.nlon_in)
-        # inp, pack_idx, pack_val, pack_offset, the six arc arrays, kernel_size, nlat_out, nlon_out
-        return (grad_input,) + (None,) * 12
+            if _create_graph_requested():
+                # create_graph=True: the transpose contraction op, which has autograd
+                grad_input = _disco_s2_transpose_contraction_regular_optimized(grad_output, *plan.arcs(t), plan.kernel_size, ctx.nlat_in, ctx.nlon_in)
+            else:
+                grad_input = plan.scatter(grad_output.contiguous(), t, call_slice(ctx.layout, tc, "scatter"), ctx.nlat_in, ctx.nlon_in).to(grad_output.dtype)
+        # inp, plan, layout, n_static, then the tensors
+        return (grad_input, None, None, None) + (None,) * len(tensors)
 
 
-def _disco_s2_contraction_kpacked(inp, kpacked, arcs, kernel_size, nlat_out, nlon_out):
-    """Kpacked forward through :class:`_DiscoKpackedFn`; ``kpacked`` is (pack_idx, pack_val, pack_offset), ``arcs`` the six arc arrays."""
-    return _DiscoKpackedFn.apply(inp, *kpacked, *arcs, kernel_size, nlat_out, nlon_out)
+def _needs_input_grad(inp: torch.Tensor) -> bool:
+    """Whether a node over ``inp`` will be asked for its gradient: what the backward's call state is bound for."""
+    return torch.is_grad_enabled() and inp.requires_grad
+
+
+def _disco_s2_contraction_planned(inp, plan, t):
+    """
+    The contraction of ``inp`` through ``plan`` (see :class:`_DiscoContractFn`).
+
+    ``t`` is the plan's static state. The call state is bound here, before the node: the
+    gather's over the input's planes, and, if the input's gradient will be needed, the
+    scatter's over the same planes.
+    """
+    bc = inp.shape[0] * inp.shape[1]
+    ops = (("gather", bc), ("scatter", bc)) if _needs_input_grad(inp) else (("gather", bc),)
+    layout, tc = plan.bind(ops, inp.dtype, inp.shape[-2:], t)
+    return _DiscoContractFn.apply(inp, plan, layout, len(t), *t, *tc)
 
 
 class _DiscoConvFn(torch.autograd.Function):
     """
     The DISCO contraction followed by the weight contraction, as one autograd node.
 
-    One node rather than the contraction op followed by an einsum, for what the node can
+    One node rather than the contraction op followed by a matmul, for what the node can
     do with both halves in view:
 
     * ``recompute=True`` saves the input instead of the K-expanded intermediate
@@ -630,106 +592,80 @@ class _DiscoConvFn(torch.autograd.Function):
       one extra contraction. This is the layer's ``fused=True``.
     * the input gradient can run the sparse transpose before the weight contraction
       (spatial-first, see :func:`_use_spatial_first_dgrad`), which it can only choose when
-      it sees the weight. ``split_ker`` and ``split_row_offsets`` (see build_split) are its
-      state, and it is considered exactly when they are passed.
+      it sees the weight. It is considered when the plan holds the per-basis-function row
+      ranges (``plan.has_split``).
 
-    The forward contraction is the kpacked tensor-core kernel when its layout is passed,
-    the arc gather otherwise; the backward is the arc scatter either way, and so is the
-    recompute.
+    The kernels are the plan's (see :mod:`.disco_plan`): its gather for the forward
+    contraction, and for the recompute, which so reproduces the saved intermediate exactly;
+    its scatter for the input gradient. The node receives the plan's static state and the
+    call state bound for this call (``layout`` says which operation's is where), and which
+    order the input gradient takes, decided when the call state was bound.
 
     The backward calls the raw kernels, which autograd cannot see. Under
-    ``create_graph=True`` it is built from the contraction ops and einsums instead (see
-    :func:`_conv_backward_differentiable`), so double backward works. That needs the input
-    itself, which is why it is saved even when the K-expanded intermediate is.
+    ``create_graph=True`` it is built from the contraction ops on the plan's arcs and matmuls
+    instead (see :func:`_conv_backward_differentiable`), so double backward works. That needs
+    the input itself, which is why it is saved even when the K-expanded intermediate is.
     """
 
     @staticmethod
-    def forward(
-        ctx,
-        inp,
-        weight,
-        row_ker,
-        row_lat,
-        seg_off,
-        seg,
-        val_off,
-        vals,
-        pack_idx,
-        pack_val,
-        pack_offset,
-        split_ker,
-        kernel_size,
-        nlat_out,
-        nlon_out,
-        groups,
-        groupsize,
-        recompute,
-        split_row_offsets,
-    ):
+    def forward(ctx, inp, weight, plan, groups, groupsize, recompute, spatial_first, layout, n_static, *tensors):
         itype = inp.dtype
-        x_expanded = _contract(inp, row_ker, row_lat, seg_off, seg, val_off, vals, pack_idx, pack_val, pack_offset, kernel_size, nlat_out, nlon_out)
+        t, tc = tensors[:n_static], tensors[n_static:]
+        x_expanded = plan.gather(inp.contiguous(), t, call_slice(layout, tc, "gather"))
 
         # the input as passed, not a contiguous copy made here: only the input carries its
         # graph into a create_graph backward. Saving it only keeps a reference.
-        ctx.save_for_backward(inp, None if recompute else x_expanded, weight, row_ker, row_lat, seg_off, seg, val_off, vals, split_ker)
+        ctx.save_for_backward(inp, None if recompute else x_expanded, weight, *tensors)
+        ctx.plan = plan
+        ctx.n_static = n_static
+        ctx.layout = layout
+        ctx.spatial_first = spatial_first
         ctx.recompute = recompute
-        ctx.kernel_size = kernel_size
         ctx.nlat_in = inp.shape[-2]
         ctx.nlon_in = inp.shape[-1]
-        ctx.nlat_out = nlat_out
-        ctx.nlon_out = nlon_out
         ctx.groups = groups
-        ctx.groupsize = groupsize
-        ctx.split_row_offsets = split_row_offsets
 
-        B, C, K, H, W = x_expanded.shape
-        x_expanded = x_expanded.reshape(B, groups, groupsize, K, H, W)
-        out = torch.einsum("bgckxy,gock->bgoxy", x_expanded, weight.to(itype)).contiguous()
-        return out.reshape(B, groups * weight.shape[1], H, W)
+        return _weight_contraction(x_expanded, weight.to(itype))
 
     @staticmethod
     def backward(ctx, grad_output):
-        inp, x_expanded, weight, row_ker, row_lat, seg_off, seg, val_off, vals, split_ker = ctx.saved_tensors
+        inp, x_expanded, weight, *tensors = ctx.saved_tensors
+        t, tc = tuple(tensors[: ctx.n_static]), tuple(tensors[ctx.n_static :])
+        plan, layout = ctx.plan, ctx.layout
 
         itype = grad_output.dtype
-        vals_c = vals.to(_compute_dtype(itype))
-
-        K = ctx.kernel_size
-        G, Cg = ctx.groups, ctx.groupsize
-        H, W = ctx.nlat_out, ctx.nlon_out
+        G = ctx.groups
+        H, W = plan.nlat_out, plan.nlon_out
         Og = weight.shape[1]
         B = grad_output.shape[0]
         grad_output_r = grad_output.reshape(B, G, Og, H, W)
 
-        # inp, weight, then the six arc arrays, the three kpacked ones, split_ker,
-        # kernel_size, nlat_out, nlon_out, groups, groupsize, recompute, split_row_offsets
-        nones = (None,) * 17
+        # inp, weight, plan, groups, groupsize, recompute, spatial_first, layout, n_static,
+        # then the tensors
+        nones = (None,) * (7 + len(tensors))
 
         # create_graph=True: the gradients must be differentiable themselves. Eager only, a
         # compiled backward rejects create_graph by itself.
-        if torch.is_grad_enabled() and not torch.compiler.is_compiling():
-            arcs = (row_ker, row_lat, seg_off, seg, val_off, vals)
-            return _conv_backward_differentiable(ctx, grad_output_r, inp, weight, arcs) + nones
+        if _create_graph_requested():
+            return _conv_backward_differentiable(ctx, grad_output_r, inp, weight, plan.arcs(t)) + nones
 
         grad_inp = None
         grad_weight = None
 
         if ctx.needs_input_grad[0]:
-            if split_ker is not None and _use_spatial_first_dgrad(Og, Cg, K):
-                grad_inp = _spatial_first_dgrad(
-                    grad_output_r, weight.to(itype), row_lat, seg_off, seg, val_off, vals_c, split_ker, K, ctx.nlat_in, ctx.nlon_in, ctx.split_row_offsets
-                )
+            if ctx.spatial_first:
+                grad_inp = _spatial_first_dgrad(grad_output_r, weight.to(itype), plan, t, call_slice(layout, tc, "scatter_split"), ctx.nlat_in, ctx.nlon_in)
             else:
-                grad_x_expanded = torch.einsum("bgoxy,gock->bgckxy", grad_output_r, weight.to(itype))
-                grad_x_expanded = grad_x_expanded.reshape(B, G * Cg, K, H, W).contiguous()
-                grad_inp = disco_kernels.backward_regular.default(grad_x_expanded, row_ker, row_lat, seg_off, seg, val_off, vals_c, K, ctx.nlat_in, ctx.nlon_in)
+                grad_x_expanded = _weight_expansion(grad_output, weight.to(itype))
+                grad_inp = plan.scatter(grad_x_expanded, t, call_slice(layout, tc, "scatter"), ctx.nlat_in, ctx.nlon_in)
             grad_inp = grad_inp.to(itype)
 
         if ctx.needs_input_grad[1]:
             if ctx.recompute:
-                x_expanded = disco_kernels.forward_regular.default(inp.contiguous(), row_ker, row_lat, seg_off, seg, val_off, vals_c, K, H, W)
-            x_expanded = x_expanded.to(itype).reshape(B, G, Cg, K, H, W)
-            grad_weight = torch.einsum("bgoxy,bgckxy->gock", grad_output_r, x_expanded)
+                # the forward's own contraction: the tensor-core kernel when the plan has it,
+                # not the arc gather, which is several times slower there
+                x_expanded = plan.gather(inp.contiguous(), t, call_slice(layout, tc, "gather"))
+            grad_weight = _weight_gradient(grad_output, x_expanded.to(itype), G)
 
         return (grad_inp, grad_weight) + nones
 
@@ -739,29 +675,29 @@ def _conv_backward_differentiable(ctx, grad_output_r, inp, weight, arcs):
     The backward of :class:`_DiscoConvFn` from ops autograd can see, for ``create_graph=True``.
 
     The contraction op and its transpose are each other's backward, so the gradients built
-    from them and the two einsums are differentiable to any order. The input gradient takes
+    from them and the weight matmuls are differentiable to any order. The input gradient takes
     the weight-first order and the recompute the arc kernels: the same values as the fast
     path, without its choices of kernel.
     """
     B, G, Og, H, W = grad_output_r.shape
-    K, Cg = ctx.kernel_size, ctx.groupsize
+    K = ctx.plan.kernel_size
     itype = grad_output_r.dtype
 
     grad_inp = None
     grad_weight = None
 
     if ctx.needs_input_grad[0]:
-        grad_x_expanded = torch.einsum("bgoxy,gock->bgckxy", grad_output_r, weight.to(itype)).reshape(B, G * Cg, K, H, W)
+        grad_x_expanded = _weight_expansion(grad_output_r.reshape(B, G * Og, H, W), weight.to(itype))
         grad_inp = _disco_s2_transpose_contraction_regular_optimized(grad_x_expanded, *arcs, K, ctx.nlat_in, ctx.nlon_in)
 
     if ctx.needs_input_grad[1]:
-        x_expanded = _disco_s2_contraction_regular_optimized(inp.to(itype), *arcs, K, H, W).reshape(B, G, Cg, K, H, W)
-        grad_weight = torch.einsum("bgoxy,bgckxy->gock", grad_output_r, x_expanded)
+        x_expanded = _disco_s2_contraction_regular_optimized(inp.to(itype), *arcs, K, H, W)
+        grad_weight = _weight_gradient(grad_output_r.reshape(B, G * Og, H, W), x_expanded, G)
 
     return grad_inp, grad_weight
 
 
-def _disco_s2_conv_optimized(inp, weight, arcs, kpacked, split, kernel_size, nlat_out, nlon_out, groups, groupsize, recompute=False):
+def _disco_s2_conv_optimized(inp, weight, plan, t, groups, groupsize, recompute=False):
     """
     Contraction plus weight contraction through :class:`_DiscoConvFn`.
 
@@ -771,25 +707,29 @@ def _disco_s2_conv_optimized(inp, weight, arcs, kpacked, split, kernel_size, nla
         ``(B, groups * groupsize, H_in, W_in)``.
     weight : torch.Tensor
         ``(groups, out_per_group, groupsize, kernel_size)``.
-    arcs : Tuple[torch.Tensor, ...]
-        ``(row_ker, row_lat, seg_off, seg, val_off, vals)``, always: the backward reads it.
-    kpacked : Optional[Tuple[torch.Tensor, ...]]
-        ``(pack_idx, pack_val, pack_offset)`` to run the forward on the tensor cores.
-    split : Optional[Tuple]
-        ``(split_ker, row_offsets)`` from build_split, to allow the spatial-first input
-        gradient.
+    plan : DiscoPlanS2
+        The kernels, see :mod:`.disco_plan`.
+    t : Tuple[torch.Tensor, ...]
+        The plan's static state, ``plan.state(layer)``. The call state is bound here, before
+        the node: the gather's over the input's planes, and, if the input's gradient will be
+        needed, the input gradient's -- the weight-first scatter's over the same planes or the
+        spatial-first scatter's over the output gradient's.
     recompute : bool
         Recompute the K-expanded intermediate in backward rather than saving it.
     """
-    pack_idx, pack_val, pack_offset = kpacked if kpacked is not None else (None, None, None)
-    split_ker, row_offsets = split if split is not None else (None, ())
-    return _DiscoConvFn.apply(inp, weight, *arcs, pack_idx, pack_val, pack_offset, split_ker, kernel_size, nlat_out, nlon_out, groups, groupsize, recompute, row_offsets)
+    B, C = inp.shape[0], inp.shape[1]
+    out_per_group = weight.shape[1]
+    spatial_first = plan.has_split and _use_spatial_first_dgrad(out_per_group, groupsize, plan.kernel_size)
+    ops = (("gather", B * C),)
+    if _needs_input_grad(inp):
+        ops += (("scatter_split", B * groups * out_per_group) if spatial_first else ("scatter", B * C),)
+    layout, tc = plan.bind(ops, inp.dtype, inp.shape[-2:], t)
+    return _DiscoConvFn.apply(inp, weight, plan, groups, groupsize, recompute, spatial_first, layout, len(t), *t, *tc)
 
 
 def _spatial_first_dgrad_ragged(grad_output_r, weight, row_pt, seg_off, seg, val_off, vals, ring_base, ring_size, split_ker, kernel_size, npoints_in, row_offsets):
     """The ragged counterpart of :func:`_spatial_first_dgrad`: one K = 1 scatter per basis function."""
     B, G, Og, N = grad_output_r.shape
-    Cg = weight.shape[2]
     grad_small = grad_output_r.reshape(B, G * Og, 1, N).contiguous()
 
     parts = []
@@ -803,9 +743,8 @@ def _spatial_first_dgrad_ragged(grad_output_r, weight, row_pt, seg_off, seg, val
         )
         parts.append(part.reshape(B, G, Og, npoints_in))
 
-    grad_spatial = torch.stack(parts, dim=3)
-    grad_inp = torch.einsum("bgokn,gock->bgcn", grad_spatial, weight).contiguous()
-    return grad_inp.reshape(B, G * Cg, npoints_in)
+    grad_spatial = torch.stack(parts, dim=3).reshape(B, G * Og, kernel_size, npoints_in)
+    return _weight_contraction(grad_spatial, weight.transpose(1, 2))
 
 
 class _DiscoRaggedConvFn(torch.autograd.Function):
@@ -818,7 +757,7 @@ class _DiscoRaggedConvFn(torch.autograd.Function):
     gather and the backward and the recompute the scatter and the gather.
 
     As there, the backward calls the raw kernels, and under ``create_graph=True`` it is
-    built from the ragged contraction ops and einsums instead (see
+    built from the ragged contraction ops and matmuls instead (see
     :func:`_ragged_conv_backward_differentiable`), so double backward works. The input is
     saved even when the K-expanded intermediate is, for that.
     """
@@ -861,10 +800,7 @@ class _DiscoRaggedConvFn(torch.autograd.Function):
         ctx.groupsize = groupsize
         ctx.split_row_offsets = split_row_offsets
 
-        B, C, K, N = x_expanded.shape
-        x_expanded = x_expanded.reshape(B, groups, groupsize, K, N)
-        out = torch.einsum("bgckn,gock->bgon", x_expanded, weight.to(itype)).contiguous()
-        return out.reshape(B, groups * weight.shape[1], N)
+        return _weight_contraction(x_expanded, weight.to(itype))
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -886,7 +822,7 @@ class _DiscoRaggedConvFn(torch.autograd.Function):
 
         # create_graph=True: the gradients must be differentiable themselves. Eager only, a
         # compiled backward rejects create_graph by itself.
-        if torch.is_grad_enabled() and not torch.compiler.is_compiling():
+        if _create_graph_requested():
             arcs = (row_ker, row_pt, seg_off, seg, val_off, vals, ring_base, ring_size)
             return _ragged_conv_backward_differentiable(ctx, grad_output_r, inp, weight, arcs) + nones
 
@@ -899,16 +835,14 @@ class _DiscoRaggedConvFn(torch.autograd.Function):
                     grad_output_r, weight.to(itype), row_pt, seg_off, seg, val_off, vals_c, ring_base, ring_size, split_ker, K, ctx.npoints_in, ctx.split_row_offsets
                 )
             else:
-                grad_x_expanded = torch.einsum("bgon,gock->bgckn", grad_output_r, weight.to(itype))
-                grad_x_expanded = grad_x_expanded.reshape(B, G * Cg, K, N).contiguous()
+                grad_x_expanded = _weight_expansion(grad_output, weight.to(itype))
                 grad_inp = disco_kernels.backward_ragged.default(grad_x_expanded, row_ker, row_pt, seg_off, seg, val_off, vals_c, ring_base, ring_size, K, ctx.npoints_in)
             grad_inp = grad_inp.to(itype)
 
         if ctx.needs_input_grad[1]:
             if ctx.recompute:
                 x_expanded = disco_kernels.forward_ragged.default(inp.contiguous(), row_ker, row_pt, seg_off, seg, val_off, vals_c, ring_base, ring_size, K, N)
-            x_expanded = x_expanded.to(itype).reshape(B, G, Cg, K, N)
-            grad_weight = torch.einsum("bgon,bgckn->gock", grad_output_r, x_expanded)
+            grad_weight = _weight_gradient(grad_output, x_expanded.to(itype), G)
 
         return (grad_inp, grad_weight) + nones
 
@@ -919,22 +853,22 @@ def _ragged_conv_backward_differentiable(ctx, grad_output_r, inp, weight, arcs):
 
     The ragged counterpart of :func:`_conv_backward_differentiable`: the ragged contraction
     op and its transpose are each other's backward, so the gradients built from them and
-    the two einsums are differentiable to any order.
+    the weight matmuls are differentiable to any order.
     """
     B, G, Og, N = grad_output_r.shape
-    K, Cg = ctx.kernel_size, ctx.groupsize
+    K = ctx.kernel_size
     itype = grad_output_r.dtype
 
     grad_inp = None
     grad_weight = None
 
     if ctx.needs_input_grad[0]:
-        grad_x_expanded = torch.einsum("bgon,gock->bgckn", grad_output_r, weight.to(itype)).reshape(B, G * Cg, K, N)
+        grad_x_expanded = _weight_expansion(grad_output_r.reshape(B, G * Og, N), weight.to(itype))
         grad_inp = _disco_s2_transpose_contraction_ragged_optimized(grad_x_expanded, *arcs, K, ctx.npoints_in)
 
     if ctx.needs_input_grad[1]:
-        x_expanded = _disco_s2_contraction_ragged_optimized(inp.to(itype), *arcs, K, N).reshape(B, G, Cg, K, N)
-        grad_weight = torch.einsum("bgon,bgckn->gock", grad_output_r, x_expanded)
+        x_expanded = _disco_s2_contraction_ragged_optimized(inp.to(itype), *arcs, K, N)
+        grad_weight = _weight_gradient(grad_output_r.reshape(B, G * Og, N), x_expanded, G)
 
     return grad_inp, grad_weight
 

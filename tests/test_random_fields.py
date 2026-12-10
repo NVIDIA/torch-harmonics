@@ -29,6 +29,7 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+import math
 import unittest
 
 import torch
@@ -41,6 +42,17 @@ from torch_harmonics.random_fields import GaussianRandomFieldS2
 _devices = [(torch.device("cpu"),)]
 if torch.cuda.is_available():
     _devices.append((torch.device("cuda"),))
+
+
+def _expected_sqrt_eig(lmax, mmax, alpha, tau, radius, sigma, dtype, device):
+    """sqrt(C_l) per (l, m): the Matérn shape normalized to the pointwise variance sigma^2, 1/sqrt(2) at m > 0."""
+    degrees = torch.arange(lmax, dtype=torch.float64, device=device)
+    shape = (degrees * (degrees + 1) / radius**2 + tau**2).pow(-alpha)
+    shape[0] = 0.0
+    power = sigma**2 * shape / (torch.sum((2 * degrees + 1) * shape) / (4 * math.pi))
+    expected = torch.tril(power.sqrt()[:, None].expand(-1, mmax))
+    expected[:, 1:] /= 2.0**0.5
+    return expected.unsqueeze(0).to(dtype)
 
 
 @parameterized_class(("device"), _devices)
@@ -92,10 +104,7 @@ class TestGaussianRandomFieldS2(unittest.TestCase):
         finally:
             torch.set_default_dtype(previous)
         self.assertEqual(field.sqrt_eig.dtype, dtype)
-        degrees = torch.arange(field.isht.lmax, device=self.device, dtype=torch.float64)
-        expected = (degrees * (degrees + 1) / radius**2 + tau**2).reciprocal()
-        expected[0] = 0.0
-        expected = torch.tril(expected[:, None].expand(-1, field.isht.mmax)).unsqueeze(0).to(dtype)
+        expected = _expected_sqrt_eig(field.isht.lmax, field.isht.mmax, 2.0, tau, radius, 1.0, dtype, self.device)
         tolerance = 1e-13 if dtype == torch.float64 else 2e-6
         torch.testing.assert_close(field.sqrt_eig, expected, rtol=tolerance, atol=0)
         xi = torch.ones((2, field.isht.lmax, field.isht.mmax), dtype=torch.complex128 if dtype == torch.float64 else torch.complex64, device=self.device)
@@ -108,12 +117,36 @@ class TestGaussianRandomFieldS2(unittest.TestCase):
         # the field's range rather than its own value
         self.assertTrue(compare_tensors("field", actual, reference, atol=0.0, rtol=tolerance, ulps=64))
 
+    @parameterized.expand(
+        [
+            ("legendre-gauss", dict(nlat=24, nlon=48)),
+            ("legendre-gauss", dict(nlat=24, nlon=72)),
+            ("equiangular", dict(nlat=33, nlon=66)),
+            ("lobatto", dict(nlat=25, nlon=50)),
+            ("fejer1", dict(nlat=24, nlon=48)),
+            ("healpix", dict(nside=8)),
+        ]
+    )
+    def test_variance_is_independent_of_position(self, grid, params):
+        # A power spectrum C_l is rotation invariant, so the pointwise variance cannot depend on
+        # position. It is exact: the field is linear in the noise, so one unit per noise component,
+        # squared and summed, is the variance. On HEALPix the rings differ in length.
+        grid = as_grid(grid, **params)
+        field = GaussianRandomFieldS2(grid, alpha=1.5, tau=3.0, sigma=1.0, dtype=torch.float64).to(self.device)
+        lmax, mmax = field.isht.lmax, field.isht.mmax
+        count = 2 * lmax * mmax
+        noise = torch.eye(count, dtype=torch.float64, device=self.device).reshape(count, lmax, mmax, 2)
+        samples = field(count, xi=torch.view_as_complex(noise))
+        self.assertEqual(samples.shape, (count, *grid.shape))
+        variance = samples.pow(2).sum(dim=0)
+        spread = (variance.max() - variance.min()) / variance.mean()
+        self.assertLess(float(spread), 1e-10)
+        # and it is sigma^2, the normalization's point
+        torch.testing.assert_close(variance.mean().item(), 1.0, rtol=1e-12, atol=0)
+
     def test_float32_spectrum_preserves_representable_amplitudes_after_wide_intermediates(self):
         field = GaussianRandomFieldS2(as_grid("equiangular", nlat=8, nlon=16), dtype=torch.float32, alpha=1.1, tau=1e20, sigma=1.0).to(self.device)
-        degree = torch.arange(field.isht.lmax, dtype=torch.float64, device=self.device)
-        expected = (degree * (degree + 1) + 1e40).pow(-0.55)
-        expected[0] = 0.0
-        expected = torch.tril(expected[:, None].expand(-1, field.isht.mmax)).unsqueeze(0).to(torch.float32)
+        expected = _expected_sqrt_eig(field.isht.lmax, field.isht.mmax, 1.1, 1e20, 1.0, 1.0, torch.float32, self.device)
 
         self.assertEqual(field.sqrt_eig.dtype, torch.float32)
         self.assertTrue(bool(torch.isfinite(field.sqrt_eig).all()))
@@ -137,9 +170,9 @@ class TestGaussianRandomFieldS2(unittest.TestCase):
 
     @parameterized.expand(
         [
-            [16, 2.0, 3.0, None, "equiangular"],
-            [16, 3.0, 2.0, None, "legendre-gauss"],
-            [16, 2.0, 3.0, None, "lobatto"],
+            [16, 2.0, 3.0, 1.0, "equiangular"],
+            [16, 3.0, 2.0, 1.0, "legendre-gauss"],
+            [16, 2.0, 3.0, 1.0, "lobatto"],
             [16, 2.0, 3.0, 1.0, "equiangular"],
         ],
         skip_on_empty=True,
@@ -157,9 +190,9 @@ class TestGaussianRandomFieldS2(unittest.TestCase):
 
     @parameterized.expand(
         [
-            [16, 2.0, 3.0, None, "equiangular"],
-            [16, 3.0, 2.0, None, "legendre-gauss"],
-            [16, 2.0, 3.0, None, "lobatto"],
+            [16, 2.0, 3.0, 1.0, "equiangular"],
+            [16, 3.0, 2.0, 1.0, "legendre-gauss"],
+            [16, 2.0, 3.0, 1.0, "lobatto"],
             [16, 2.0, 3.0, 1.0, "equiangular"],
         ],
         skip_on_empty=True,
@@ -180,8 +213,8 @@ class TestGaussianRandomFieldS2(unittest.TestCase):
 
     @parameterized.expand(
         [
-            [16, 2.0, 3.0, None, "equiangular"],
-            [16, 3.0, 2.0, None, "legendre-gauss"],
+            [16, 2.0, 3.0, 1.0, "equiangular"],
+            [16, 3.0, 2.0, 1.0, "legendre-gauss"],
         ],
         skip_on_empty=True,
     )
@@ -197,27 +230,37 @@ class TestGaussianRandomFieldS2(unittest.TestCase):
         expected = torch.zeros_like(u)
         self.assertTrue(compare_tensors("zero xi", u, expected, atol=1e-5, rtol=1e-5, verbose=verbose))
 
+    @parameterized.expand([[None], [0.0], [-1.0], [float("inf")]])
+    def test_sigma_must_be_a_positive_number(self, sigma):
+        """sigma is the pointwise standard deviation: anything but a positive number is refused."""
+        with self.assertRaisesRegex(ValueError, "positive number"):
+            GaussianRandomFieldS2(as_grid("equiangular", nlat=16, nlon=32), sigma=sigma)
+
     @parameterized.expand(
         [
-            [16, 0.5],
-            [16, 1.0],
-        ],
-        skip_on_empty=True,
+            [grid, params, alpha, tau, radius, sigma]
+            for grid, params in (("legendre-gauss", dict(nlat=24, nlon=48)), ("healpix", dict(nside=8)))
+            for alpha, tau, radius, sigma in ((2.0, 3.0, 1.0, 1.0), (0.5, 1.0, 2.0, 2.5), (4.0, 20.0, 1.0, 0.3), (3.0, 1e20, 1.0, 1.0))
+        ]
     )
-    def test_alpha_assertion(self, nlat, alpha, verbose=False):
-        """alpha <= 1 with sigma=None must raise ValueError."""
-        with self.assertRaises(ValueError):
-            GaussianRandomFieldS2(as_grid("equiangular", nlat=nlat, nlon=2 * nlat), alpha=alpha, sigma=None)
+    def test_variance_is_sigma_squared(self, grid, params, alpha, tau, radius, sigma):
+        """Exactly sigma^2 at every point, whatever alpha, tau and radius: one unit per noise component, squared and summed."""
+        field = GaussianRandomFieldS2(as_grid(grid, **params), alpha=alpha, tau=tau, radius=radius, sigma=sigma, dtype=torch.float64).to(self.device)
+        lmax, mmax = field.isht.lmax, field.isht.mmax
+        count = 2 * lmax * mmax
+        noise = torch.eye(count, dtype=torch.float64, device=self.device).reshape(count, lmax, mmax, 2)
+        variance = field(count, xi=torch.view_as_complex(noise)).pow(2).sum(dim=0)
+        torch.testing.assert_close(variance, torch.full_like(variance, sigma**2), rtol=1e-10, atol=0)
 
     @parameterized.expand(
         [
             [16, 2.0, 3.0, 0.5, "equiangular"],
-            [16, 0.5, 3.0, 2.0, "equiangular"],  # alpha <= 1 is allowed when sigma is explicit
+            [16, 0.5, 3.0, 2.0, "equiangular"],  # alpha <= 1 is allowed
         ],
         skip_on_empty=True,
     )
     def test_explicit_sigma(self, nlat, alpha, tau, sigma, grid, verbose=False):
-        """Providing sigma directly bypasses the alpha > 1 check and tau-based formula."""
+        """Any alpha, including alpha <= 1, with an explicit sigma samples finite fields."""
         field = GaussianRandomFieldS2(as_grid(grid, nlat=nlat, nlon=2 * nlat), alpha=alpha, tau=tau, sigma=sigma).to(self.device)
 
         set_seed(333)
@@ -291,7 +334,7 @@ class TestGaussianRandomFieldS2Probabilistic(unittest.TestCase):
         ]
     )
     def test_power_spectrum_ordering(self, nlat, alpha_rough, alpha_smooth, tau, grid, num_samples, verbose=False):
-        """Larger alpha suppresses high-degree modes → lower total variance (smoother field)."""
+        """Larger alpha moves the variance from high degrees to low ones: a smoother field, with smaller differences between neighbouring points."""
         field_rough = GaussianRandomFieldS2(as_grid(grid, nlat=nlat, nlon=2 * nlat), alpha=alpha_rough, tau=tau).to(self.device)
         field_smooth = GaussianRandomFieldS2(as_grid(grid, nlat=nlat, nlon=2 * nlat), alpha=alpha_smooth, tau=tau).to(self.device)
 
@@ -300,12 +343,6 @@ class TestGaussianRandomFieldS2Probabilistic(unittest.TestCase):
         set_seed(333)
         u_smooth = field_smooth(num_samples)
 
-        self.assertLess(
-            u_smooth.var().item(),
-            u_rough.var().item(),
-            "Larger alpha should produce a smoother (lower-variance) field",
-        )
-
-
-if __name__ == "__main__":
-    unittest.main()
+        roughness_rough = torch.diff(u_rough, dim=-1).pow(2).mean().item()
+        roughness_smooth = torch.diff(u_smooth, dim=-1).pow(2).mean().item()
+        self.assertLess(roughness_smooth, roughness_rough, "Larger alpha should produce a smoother field")

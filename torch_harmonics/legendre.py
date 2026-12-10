@@ -29,12 +29,18 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""Associated Legendre functions.
+
+:func:`legpoly` and :func:`dlegpoly` evaluate the normalized associated Legendre functions and
+the derivative tables of the vector SHT; cached grid-keyed variants feed the SHT tables.
+"""
+
 import math
 from typing import Optional
 
 import torch
 
-from torch_harmonics.cache import lru_cache
+from torch_harmonics.cache import shared_table
 from torch_harmonics.grid import GridS2, SpectralGrid
 
 
@@ -52,6 +58,18 @@ def _mask_spectral_block(table: torch.Tensor, truncation: SpectralGrid, mmin: in
     return table
 
 
+#: the normalizations of the associated Legendre functions and the SHTs: orthonormal, Schmidt
+#: semi-normalized, and 4π-normalized, by its descriptive name "four-pi" or by "unnorm"
+NORMS = ("ortho", "schmidt", "four-pi", "unnorm")
+
+
+def _validate_norm(norm: str) -> str:
+    """``norm`` if it is one of :data:`NORMS`; a ``ValueError`` naming them otherwise."""
+    if norm not in NORMS:
+        raise ValueError(f"norm must be one of {', '.join(repr(n) for n in NORMS)}, got {norm!r}")
+    return norm
+
+
 @torch.no_grad()
 def legpoly(
     mmax: int,
@@ -64,10 +82,11 @@ def legpoly(
     mmin: Optional[int] = 0,
     lmin: Optional[int] = 0,
 ) -> torch.Tensor:
-    """
-    Computes the values of (-1)^m c^l_m P^l_m(x) at the positions specified by x.
-    The resulting tensor has shape (mmax - mmin, lmax - lmin, len(x)). The Condon-Shortley
-    Phase (-1)^m can be turned off optionally.
+    r"""
+    Computes the values of :math:`(-1)^m c^l_m P^l_m(x)` at the positions specified by ``x``,
+    with :math:`x = \cos\theta` for colatitude :math:`\theta`.
+    The resulting tensor has shape ``(mmax - mmin, lmax - lmin, len(x))``. The Condon-Shortley
+    phase :math:`(-1)^m` can be turned off optionally.
 
     The three-term recurrence has a sequential dependence in degree ``l`` (each ``l``
     reads ``l-1`` and ``l-2``), but for fixed ``l`` all orders ``m`` are independent;
@@ -93,13 +112,18 @@ def legpoly(
     lmax : int
         Maximum degree of the spherical harmonics (exclusive)
     x : torch.Tensor
-        Tensor of positions at which to evaluate the Legendre polynomials
+        Positions :math:`x = \cos\theta \in [-1, 1]` at which to evaluate the Legendre polynomials
     norm : Optional[str]
-        Normalization of the Legendre polynomials
+        Normalization of the Legendre polynomials, by default ``"ortho"``: ``"ortho"`` for the
+        orthonormal spherical harmonics, ``"unnorm"`` scales them by :math:`\sqrt{4\pi}`
+        (:math:`1/\sqrt{4\pi}` if ``inverse``), and ``"schmidt"`` additionally divides by
+        :math:`\sqrt{2l + 1}` (multiplies if ``inverse``). ``"four-pi"`` is an alias for
+        ``"unnorm"``. Any other value raises a ``ValueError``.
     inverse : Optional[bool]
-        Whether to compute the inverse Legendre polynomials
+        Whether to compute the table of the synthesis (inverse SHT) rather than the analysis;
+        it differs only for ``norm`` other than ``"ortho"``, see above
     csphase : Optional[bool]
-        Whether to apply the Condon-Shortley phase (-1)^m
+        Whether to apply the Condon-Shortley phase :math:`(-1)^m`
     mmin : Optional[int]
         First order to store, by default 0
     lmin : Optional[int]
@@ -133,6 +157,7 @@ def legpoly(
     if nm == 0 or nl == 0:
         return out
 
+    _validate_norm(norm)
     norm_factor = 1.0 if norm == "ortho" else math.sqrt(4 * math.pi)
     norm_factor = 1.0 / norm_factor if inverse else norm_factor
 
@@ -189,7 +214,7 @@ def legpoly(
     return out
 
 
-@lru_cache(typed=True, copy=True)
+@shared_table
 @torch.no_grad()
 def _precompute_legpoly(
     mmax: int,
@@ -215,6 +240,10 @@ def _precompute_legpoly(
     A :class:`~torch_harmonics.grid.GridS2` hashes on its type and resolution, so layers that
     share a grid share the table. Use :func:`legpoly` directly to evaluate at nodes that
     are not a grid's colatitudes.
+
+    The table is shared with every caller passing the same arguments while any of them
+    holds it (see :func:`~torch_harmonics.cache.shared_table`), so it must not be modified
+    in place.
 
     Parameters
     ----------
@@ -269,10 +298,10 @@ def dlegpoly(
     lmin: Optional[int] = 0,
 ) -> torch.Tensor:
     r"""
-    Computes the values of the derivatives $\frac{d}{d \theta} P^m_l(\cos \theta)$ as well as
-    $\frac{1}{\sin \theta} P^m_l(\cos \theta)$ (with the implicit $-jm$ factor stripped),
-    needed for the vector spherical harmonics. The resulting tensor has shape
-    (2, mmax - mmin, lmax - lmin, len(t)).
+    Computes the values of the derivatives :math:`\frac{d}{d \theta} P^m_l(\cos \theta)` as well as
+    :math:`\frac{m}{\sin \theta} P^m_l(\cos \theta)` (the :math:`-jm` factor of the longitude
+    derivative with :math:`-j` stripped), needed for the vector spherical harmonics. The
+    resulting tensor has shape ``(2, mmax - mmin, lmax - lmin, len(t))``.
 
     There is no inter-iteration dependence here -- each entry depends only on values from the
     precomputed associated Legendre table -- so both ``m`` and ``l`` axes are vectorized at once.
@@ -288,13 +317,14 @@ def dlegpoly(
     lmax : int
         Maximum degree of the spherical harmonics (exclusive)
     t : torch.Tensor
-        Tensor of positions at which to evaluate the Legendre polynomials
+        Colatitudes :math:`\theta \in [0, \pi]` in radians at which to evaluate, unlike the
+        :math:`x = \cos\theta` of :func:`legpoly`
     norm : Optional[str]
-        Normalization of the Legendre polynomials
+        Normalization of the Legendre polynomials, see :func:`legpoly`
     inverse : Optional[bool]
-        Whether to compute the inverse Legendre polynomials
+        Whether to compute the table of the synthesis rather than the analysis, see :func:`legpoly`
     csphase : Optional[bool]
-        Whether to apply the Condon-Shortley phase (-1)^m
+        Whether to apply the Condon-Shortley phase :math:`(-1)^m`
     mmin : Optional[int]
         First order to store, by default 0
     lmin : Optional[int]
@@ -312,6 +342,7 @@ def dlegpoly(
 
     # halo of one order below and above; the degree halo is the extra column at lmax
     pmin = max(0, mmin - 1)
+    _validate_norm(norm)
     pct = legpoly(mmax + 1, lmax + 1, torch.cos(t), norm=norm, inverse=inverse, csphase=False, mmin=pmin, lmin=lmin)
 
     nm = mmax - mmin
@@ -374,7 +405,7 @@ def dlegpoly(
     return dpct
 
 
-@lru_cache(typed=True, copy=True)
+@shared_table
 @torch.no_grad()
 def _precompute_dlegpoly(
     mmax: int,

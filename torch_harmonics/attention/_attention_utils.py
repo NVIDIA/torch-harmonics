@@ -30,6 +30,10 @@
 #
 
 
+import math
+import numbers
+from typing import Optional, Union
+
 import torch
 
 from torch_harmonics.radial import fold_radius
@@ -44,8 +48,14 @@ def _reciprocal_or_zero(alpha_sum: torch.Tensor) -> torch.Tensor:
     cutoff is below the input spacing -- has an empty softmax sum. Every path, the
     references, the kernels and the distributed finalize, returns zero output and zero
     gradient for it instead of dividing by that zero.
+
+    The zero sums are replaced before the division, not only masked after it: the reciprocal
+    of a zero would give an infinite derivative, and the masked zero gradient times it a NaN
+    in the backward, which anomaly detection rejects even though no input receives it.
     """
-    return torch.where(alpha_sum > 0, alpha_sum.reciprocal(), torch.zeros_like(alpha_sum))
+    populated = alpha_sum > 0
+    safe = torch.where(populated, alpha_sum, torch.ones_like(alpha_sum))
+    return torch.where(populated, safe.reciprocal(), torch.zeros_like(alpha_sum))
 
 
 # Input validation. The shape contract is checked by torch_harmonics._field_contract,
@@ -170,3 +180,45 @@ def _setup_context_attention_ragged_backward(ctx, inputs, output):
     ctx.nh = nh
     ctx.npoints_out = npoints_out
     ctx.mark_non_differentiable(y_hi, alpha_sum, qdotk_max)
+
+
+def _resolve_scale(scale: Optional[Union[float, torch.Tensor]], head_dim: int) -> Union[float, torch.Tensor]:
+    """
+    The attention logit scale, ``1/sqrt(head_dim)`` by default.
+
+    A number is returned as a float. A tensor is returned as it is, so that an
+    ``nn.Parameter`` is registered and trained by the layer that stores it; it must
+    be 0-dimensional, since the two layers multiply it into queries of different
+    layouts and anything larger would broadcast differently in each.
+
+    Either way the value must be finite and positive. For a tensor this is checked
+    once, here: what training does to a parameter afterwards is the optimizer's
+    business. A meta tensor has no value to check.
+    """
+    if scale is None:
+        return 1.0 / math.sqrt(head_dim)
+    if isinstance(scale, torch.Tensor):
+        if scale.dim() != 0:
+            raise ValueError(f"a tensor scale must be 0-dimensional, got shape {tuple(scale.shape)}")
+        if not scale.is_meta:
+            value = float(scale.detach())
+            if not (math.isfinite(value) and value > 0):
+                raise ValueError(f"scale must be finite and positive, got a tensor holding {value}")
+        return scale
+    if isinstance(scale, bool) or not isinstance(scale, numbers.Real):
+        raise TypeError(f"scale must be a real number or a 0-dimensional tensor, got {type(scale).__name__}")
+    scale = float(scale)
+    if not (math.isfinite(scale) and scale > 0):
+        raise ValueError(f"scale must be finite and positive, got {scale}")
+    return scale
+
+
+def _drop_inert_key_bias(module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+    """
+    Drop the key bias of checkpoints that predate its removal without qk-norm.
+
+    Whatever its value, that bias never changed the output (see ``__init__``), so
+    dropping it is exact and keeps such checkpoints loadable with ``strict=True``.
+    """
+    if module.k_bias is None:
+        state_dict.pop(prefix + "k_bias", None)

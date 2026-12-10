@@ -132,24 +132,29 @@ def _predict_classes(logits: torch.Tensor) -> torch.Tensor:
 
 class BaseMetricS2(nn.Module):
     """
-    Base class for spherical metrics that properly handle spherical geometry.
+    Base class for multiclass segmentation metrics on the sphere.
 
-    This class provides the foundation for computing metrics on spherical data
-    by using quadrature weights to account for the non-uniform area distribution
-    on the sphere.
+    Predicted classes are the argmax of the logits. True/false positives/negatives are counted per sample and class as areas, i.e. weighted by the
+    normalized quadrature weights of ``grid``, which account for the non-uniform area of the grid cells.
 
     Parameters
     ----------
     grid : RegularGridS2
-        Descriptor of the grid the fields are sampled on. It carries the resolution as
-        well as the quadrature rule, so no separate shape argument is needed. Build one
-        with :func:`torch_harmonics.as_grid`.
+        Descriptor of the grid the fields are sampled on. It carries the resolution and the quadrature rule. Build one with :func:`torch_harmonics.as_grid`.
     weight : torch.Tensor, optional
-        Class weights for weighted averaging, by default None
+        Class weights of shape ``(num_classes,)``, by default None. With weights, classes are combined by a weighted sum instead of a mean; in ``"macro"`` mode
+        the weights should therefore sum to 1.
     ignore_index : int, optional
-        Index to ignore in computations, by default -100
+        Target value to ignore, by default -100. Ignored points are removed from all counts, including the true negatives. None disables masking.
     mode : str, optional
-        Averaging mode ("micro" or "macro"), by default "micro"
+        Averaging mode, ``"micro"`` or ``"macro"``, by default ``"micro"``. ``"micro"`` averages the counts over samples and classes before forming the score.
+        ``"macro"`` averages the counts over samples, forms the score per class, sets classes with an undefined score to 0 and then averages over classes.
+        In ``"micro"`` mode, a batch in which every point is ignored has an undefined score, NaN.
+
+    Raises
+    ------
+    ValueError
+        If ``mode`` is neither ``"micro"`` nor ``"macro"``.
     """
 
     @_rejects_legacy_signature(
@@ -160,6 +165,8 @@ class BaseMetricS2(nn.Module):
         super().__init__()
 
         self.ignore_index = ignore_index
+        if mode not in ("micro", "macro"):
+            raise ValueError(f"mode must be 'micro' or 'macro', got {mode!r}")
         self.mode = mode
 
         # area weights. The masks below index a flattened (nlat, nlon) field, so this
@@ -208,21 +215,26 @@ class IntersectionOverUnionS2(BaseMetricS2):
     """
     Intersection over Union (IoU) metric for spherical data.
 
-    Computes the IoU score for multiclass classification on the sphere,
-    properly weighted by quadrature weights to account for spherical geometry.
+    Computes ``tp / (tp + fp + fn)`` for multiclass segmentation on the sphere, with the counts weighted by the quadrature weights (see :class:`BaseMetricS2`).
 
     Parameters
     ----------
     grid : RegularGridS2
-        Descriptor of the grid the fields are sampled on. It carries the resolution as
-        well as the quadrature rule, so no separate shape argument is needed. Build one
-        with :func:`torch_harmonics.as_grid`.
+        Descriptor of the grid the fields are sampled on. It carries the resolution and the quadrature rule. Build one with :func:`torch_harmonics.as_grid`.
     weight : torch.Tensor, optional
-        Class weights for weighted averaging, by default None
+        Class weights of shape ``(num_classes,)``, by default None. With weights, classes are combined by a weighted sum instead of a mean; in ``"macro"`` mode
+        the weights should therefore sum to 1.
     ignore_index : int, optional
-        Index to ignore in computations, by default -100
+        Target value to ignore, by default -100. Ignored points are removed from all counts, including the true negatives. None disables masking.
     mode : str, optional
-        Averaging mode ("micro" or "macro"), by default "micro"
+        Averaging mode, ``"micro"`` or ``"macro"``, by default ``"micro"``. ``"micro"`` averages the counts over samples and classes before forming the score.
+        ``"macro"`` averages the counts over samples, forms the score per class, sets classes with an undefined score to 0 and then averages over classes.
+        In ``"micro"`` mode, a batch in which every point is ignored has an undefined score, NaN.
+
+    Raises
+    ------
+    ValueError
+        If ``mode`` is neither ``"micro"`` nor ``"macro"``.
     """
 
     @_rejects_legacy_signature(
@@ -233,6 +245,21 @@ class IntersectionOverUnionS2(BaseMetricS2):
         super().__init__(grid, weight, ignore_index, mode)
 
     def forward(self, pred: torch.Tensor, truth: torch.Tensor) -> torch.Tensor:
+        """
+        Compute the IoU score.
+
+        Parameters
+        ----------
+        pred : torch.Tensor
+            Logits of shape ``(batch, num_classes, nlat, nlon)``. The predicted class is the argmax over dimension 1.
+        truth : torch.Tensor
+            Integer class targets of shape ``(batch, nlat, nlon)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Scalar score, averaged over samples and classes according to ``mode``.
+        """
 
         tp, fp, fn, tn = self._forward(pred, truth)
 
@@ -256,21 +283,27 @@ class AccuracyS2(BaseMetricS2):
     """
     Accuracy metric for spherical data.
 
-    Computes the accuracy score for multiclass classification on the sphere,
-    properly weighted by quadrature weights to account for spherical geometry.
+    Computes ``(tp + tn) / (tp + fp + fn + tn)`` with the counts weighted by the quadrature weights (see :class:`BaseMetricS2`). The counts are one-vs-rest per
+    class, so the score is the (weighted) mean of the per-class binary accuracies, which is not the same as the fraction of correctly classified area.
 
     Parameters
     ----------
     grid : RegularGridS2
-        Descriptor of the grid the fields are sampled on. It carries the resolution as
-        well as the quadrature rule, so no separate shape argument is needed. Build one
-        with :func:`torch_harmonics.as_grid`.
+        Descriptor of the grid the fields are sampled on. It carries the resolution and the quadrature rule. Build one with :func:`torch_harmonics.as_grid`.
     weight : torch.Tensor, optional
-        Class weights for weighted averaging, by default None
+        Class weights of shape ``(num_classes,)``, by default None. With weights, classes are combined by a weighted sum instead of a mean; in ``"macro"`` mode
+        the weights should therefore sum to 1.
     ignore_index : int, optional
-        Index to ignore in computations, by default -100
+        Target value to ignore, by default -100. Ignored points are removed from all counts, including the true negatives. None disables masking.
     mode : str, optional
-        Averaging mode ("micro" or "macro"), by default "micro"
+        Averaging mode, ``"micro"`` or ``"macro"``, by default ``"micro"``. ``"micro"`` averages the counts over samples and classes before forming the score.
+        ``"macro"`` averages the counts over samples, forms the score per class, sets classes with an undefined score to 0 and then averages over classes.
+        In ``"micro"`` mode, a batch in which every point is ignored has an undefined score, NaN.
+
+    Raises
+    ------
+    ValueError
+        If ``mode`` is neither ``"micro"`` nor ``"macro"``.
     """
 
     @_rejects_legacy_signature(
@@ -281,6 +314,21 @@ class AccuracyS2(BaseMetricS2):
         super().__init__(grid, weight, ignore_index, mode)
 
     def forward(self, pred: torch.Tensor, truth: torch.Tensor) -> torch.Tensor:
+        """
+        Compute the accuracy.
+
+        Parameters
+        ----------
+        pred : torch.Tensor
+            Logits of shape ``(batch, num_classes, nlat, nlon)``. The predicted class is the argmax over dimension 1.
+        truth : torch.Tensor
+            Integer class targets of shape ``(batch, nlat, nlon)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Scalar score, averaged over samples and classes according to ``mode``.
+        """
 
         tp, fp, fn, tn = self._forward(pred, truth)
 

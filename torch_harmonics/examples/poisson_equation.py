@@ -43,16 +43,24 @@ from torch_harmonics.utils import recast_buffers_for
 
 class GreensOperator(nn.Module):
     """
-    Exact per-degree Green's operator for the radial Poisson equation. Solves the radial ODE that lap u = f reduces to under a spherical harmonic
-    transform.
+    Exact per-degree Green's operator for the radial Poisson equation.
+
+    Solves the radial ODE that ``lap u = f`` reduces to under a spherical harmonic transform,
+    with ``u -> 0`` at infinity and, on the exterior domain, ``u = 0`` at ``r = R``, by
+    applying the Green's kernel integrated with the radial volume weights.
 
     Parameters
-    -----------
+    ----------
     radial : RadialGrid
         Radial grid on the half-line (0, inf) or on the exterior domain [R, inf), whose
-        nodes and volume weights r^2 dr discretize the radial integral
+        nodes and volume weights r^2 dr discretize the radial integral.
     lmax : int
-        Number of spherical harmonic degrees
+        Number of spherical harmonic degrees.
+
+    Raises
+    ------
+    NotImplementedError
+        If the radial grid is on neither the half-line nor the exterior domain.
 
     References
     ----------
@@ -99,7 +107,20 @@ class GreensOperator(nn.Module):
         return -core * quad.reshape(1, 1, -1) / (2 * l + 1)
 
     def forward(self, fspec: torch.Tensor) -> torch.Tensor:
-        """Solve lap u = f in spectral space."""
+        """
+        Solve ``lap u = f`` in spectral space.
+
+        Parameters
+        ----------
+        fspec : torch.Tensor
+            Complex spectral coefficients of the source, shape ``(..., nr, lmax, mmax)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Complex spectral coefficients of the solution, shape ``(..., nr, lmax, mmax)``,
+            computed in the precision of ``fspec``.
+        """
 
         # apply the operator in the precision of the input. the kernel is assembled and kept
         # in float64 because it is built from exponentials over several decades in r, and
@@ -122,16 +143,24 @@ class RadialPoissonSolver(nn.Module):
     directions.
 
     Parameters
-    -----------
+    ----------
     grid : SphericalProductGrid
         Grid the fields live on, of shape (nr, nlat, nlon): a regular angular grid times a
         radial grid on the half-line (0, inf) or on the exterior domain [R, inf), e.g.
         ``SphericalProductGrid(as_grid("legendre-gauss", nlat=64, nlon=128), GeometricRadialGrid(256, 1e-1, 1e3))``.
-        On the exterior domain R is the radial grid's ``r_inner``.
+        On the exterior domain R is the radial grid's ``r_inner``, and the solution also
+        vanishes at r = R.
     lmax : int, optional
-        Maximum l mode, by default None
+        Number of spherical harmonic degrees, by default None, which uses the default of
+        :class:`~torch_harmonics.RealSHT` for the angular grid.
     mmax : int, optional
-        Maximum m mode, by default None
+        Number of spherical harmonic orders, by default None, which uses the default of
+        :class:`~torch_harmonics.RealSHT` for the angular grid.
+
+    Raises
+    ------
+    TypeError
+        If ``grid`` is not a :class:`~torch_harmonics.radial.SphericalProductGrid`.
 
     Notes
     -----
@@ -195,15 +224,51 @@ class RadialPoissonSolver(nn.Module):
         return super()._apply(fn, recurse)
 
     def grid2spec(self, ugrid):
-        """Convert spatial data to spectral coefficients."""
+        """
+        Convert spatial data to spectral coefficients, on every radial node alike.
+
+        Parameters
+        ----------
+        ugrid : torch.Tensor
+            Real field on the grid, shape ``(..., nr, nlat, nlon)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Complex spectral coefficients, shape ``(..., nr, lmax, mmax)``.
+        """
         return self.sht(ugrid)
 
     def spec2grid(self, uspec):
-        """Convert spectral coefficients to spatial data."""
+        """
+        Convert spectral coefficients to spatial data, on every radial node alike.
+
+        Parameters
+        ----------
+        uspec : torch.Tensor
+            Complex spectral coefficients, shape ``(..., nr, lmax, mmax)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Real field on the grid, shape ``(..., nr, nlat, nlon)``.
+        """
         return self.isht(uspec)
 
     def solve(self, f: torch.Tensor) -> torch.Tensor:
-        """Solve poisson equation lap u = f on the grid."""
+        """
+        Solve the Poisson equation ``lap u = f`` on the grid.
+
+        Parameters
+        ----------
+        f : torch.Tensor
+            Real source on the grid, shape ``(..., nr, nlat, nlon)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Real solution ``u`` on the grid, same shape as ``f``, computed in the precision of ``f``.
+        """
         return self.spec2grid(self.operator(self.grid2spec(f)))
 
     def _random_angular_spec(self, shape, l_src=8) -> torch.Tensor:
@@ -223,7 +288,26 @@ class RadialPoissonSolver(nn.Module):
         return aspec
 
     def ball_source(self, radius=1.0, value=1.0, dtype=None) -> torch.Tensor:
-        """Source for the Poisson equation on a ball of radius `radius` and value `value`, in `dtype`, by default the default dtype."""
+        """
+        Source that is constant on the radial nodes ``r <= radius`` and zero elsewhere.
+
+        On the half-line this is a ball centered at the origin, on the exterior domain a shell
+        between R and ``radius``.
+
+        Parameters
+        ----------
+        radius : float, optional
+            Outer radius of the support, in the units of the radial grid, by default 1.0.
+        value : float, optional
+            Value of the source on its support, by default 1.0.
+        dtype : torch.dtype, optional
+            Dtype of the source, by default None, which uses ``torch.get_default_dtype()``.
+
+        Returns
+        -------
+        torch.Tensor
+            Source on the grid, shape ``(nr, nlat, nlon)``.
+        """
         dtype = torch.get_default_dtype() if dtype is None else dtype
         f = torch.zeros(self.nr, self.nlat, self.nlon, dtype=dtype, device=self.r.device)
         f[self.r <= radius] = value
@@ -231,11 +315,38 @@ class RadialPoissonSolver(nn.Module):
 
     def random_bump_source(self, nblobs=4, l_src=8, margin=0.05, width=(0.03, 0.10), dtype=None) -> torch.Tensor:
         """
-        Random multi-scale source. A sum of nblobs terms, each a radial bump in x = log r times a random band-limited angular field.
+        Random multi-scale source.
+
+        A sum of ``nblobs`` terms, each a smooth compactly supported radial bump in
+        ``x = log(r)`` on the half-line, or ``x = log(r - R)`` on the exterior domain, times a
+        random angular field band-limited to degrees up to ``l_src``. Bump centers and half
+        widths are drawn uniformly at random.
 
         The source is generated in the precision of the solver's buffers and returned in
-        `dtype`, by default the default dtype, so the same draw gives the same source in
-        any precision, rounded.
+        ``dtype``, so the same draw gives the same source in any precision, rounded.
+
+        Parameters
+        ----------
+        nblobs : int, optional
+            Number of bumps, by default 4.
+        l_src : int, optional
+            Maximum degree of the angular fields, by default 8; capped at ``lmax - 1``.
+        margin : float, optional
+            Fraction of the range of ``x`` at either end that the bumps stay clear of, by default 0.05.
+        width : tuple of float, optional
+            Minimum and maximum half width of the bumps as fractions of the range of ``x``, by default (0.03, 0.10).
+        dtype : torch.dtype, optional
+            Dtype of the source, by default None, which uses ``torch.get_default_dtype()``.
+
+        Returns
+        -------
+        torch.Tensor
+            Real source on the grid, shape ``(nr, nlat, nlon)``.
+
+        Raises
+        ------
+        ValueError
+            If the radial grid has a gap in ``x`` wide enough to hold a bump of the minimum width without a node.
         """
 
         dtype = torch.get_default_dtype() if dtype is None else dtype
@@ -279,7 +390,40 @@ class RadialPoissonSolver(nn.Module):
         return self.spec2grid(fspec).to(dtype)
 
     def plot_sphere(self, data, ax, title="", cmap=None, vmin=None, vmax=None, projection="mollweide", colorbar=True):
-        """One radial level of a grid field, on the sphere. Supports the "mollweide" projection."""
+        """
+        Plot one radial level of a grid field on the sphere. Requires matplotlib.
+
+        Parameters
+        ----------
+        data : torch.Tensor
+            Real data on the angular grid, shape ``(nlat, nlon)``.
+        ax : matplotlib.axes.Axes
+            Axes to plot into, created with the matching projection, e.g. ``projection="mollweide"``.
+        title : str, optional
+            Axes title, by default "".
+        cmap : str, optional
+            Colormap name, by default None (the matplotlib default).
+        vmin : float, optional
+            Minimum value for color scaling, by default None.
+        vmax : float, optional
+            Maximum value for color scaling, by default None.
+        projection : str, optional
+            Map projection; only "mollweide" is supported, by default "mollweide".
+        colorbar : bool, optional
+            Whether to add a horizontal colorbar, by default True.
+
+        Returns
+        -------
+        matplotlib.collections.QuadMesh
+            The plotted mesh.
+
+        Raises
+        ------
+        ValueError
+            If ``data`` is not 2D.
+        NotImplementedError
+            If the projection is not supported.
+        """
 
         import matplotlib.pyplot as plt
         import numpy as np
@@ -306,7 +450,45 @@ class RadialPoissonSolver(nn.Module):
         return im
 
     def plot_meridional(self, data, ax, ilon=0, title="", cmap=None, vmin=None, vmax=None, projection="log", colorbar=True, rmax=None):
-        """Meridional slice of a grid field of shape (nr, nlat, nlon)."""
+        """
+        Plot a meridional slice of a grid field. Requires matplotlib.
+
+        Parameters
+        ----------
+        data : torch.Tensor
+            Real data on the grid, shape ``(nr, nlat, nlon)``.
+        ax : matplotlib.axes.Axes
+            Axes to plot into.
+        ilon : int, optional
+            Longitude index of the meridian, by default 0. The "polar" projection adds the
+            antipodal meridian at ``(ilon + nlon // 2) % nlon``.
+        title : str, optional
+            Axes title, by default "".
+        cmap : str, optional
+            Colormap name, by default None (the matplotlib default).
+        vmin : float, optional
+            Minimum value for color scaling, by default None.
+        vmax : float, optional
+            Maximum value for color scaling, by default None.
+        projection : str, optional
+            ``"log"`` for latitude against radius on a logarithmic axis (``(r - R) / R`` on the
+            exterior domain), or ``"polar"`` for the full meridional plane in Cartesian
+            coordinates with the north pole at the top, by default "log".
+        colorbar : bool, optional
+            Whether to add a colorbar, by default True.
+        rmax : float, optional
+            Largest radius to plot, by default None (all radial nodes).
+
+        Returns
+        -------
+        matplotlib.collections.QuadMesh
+            The plotted mesh.
+
+        Raises
+        ------
+        NotImplementedError
+            If the projection is not supported.
+        """
 
         import matplotlib.pyplot as plt
         import numpy as np

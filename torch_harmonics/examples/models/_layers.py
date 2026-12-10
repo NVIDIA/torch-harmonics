@@ -38,9 +38,25 @@ import torch.fft
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from torch_harmonics import InverseRealSHT
+from torch_harmonics import InverseRealSHT, RealSHT, SpectralConvS2
+from torch_harmonics.filter_basis import get_filter_basis
 from torch_harmonics.grid import require_regular_grid
 from torch_harmonics.utils import check
+
+
+def _compute_cutoff_radius(nlat, kernel_shape, basis_type):
+    """
+    The cutoff radius the example models give their DISCO filters: ``(n + 1) * factor * pi / (nlat - 1)``,
+    with ``n`` the number of radial functions, ``kernel_shape[0]``, or for ``"zernike"`` the integer
+    ``kernel_shape`` itself, and a factor per basis type.
+    """
+    # validate first: the library rejects an unknown or removed basis type with its own message,
+    # e.g. the replacement of "morlet", and a kernel_shape that does not suit the basis
+    get_filter_basis(kernel_shape, basis_type)
+    theta_cutoff_factor = {"piecewise linear": 0.5, "harmonic": 0.5, "fourier-bessel": 0.5, "zernike": math.sqrt(2.0)}
+    # "zernike" takes a single integer, the other bases (n_radial, n_angular)
+    n = kernel_shape[0] if isinstance(kernel_shape, (tuple, list)) else kernel_shape
+    return (n + 1) * theta_cutoff_factor[basis_type] * math.pi / float(nlat - 1)
 
 
 def _no_grad_trunc_normal_(tensor, mean, std, a, b):
@@ -80,25 +96,26 @@ def _no_grad_trunc_normal_(tensor, mean, std, a, b):
 
 
 def trunc_normal_(tensor, mean=0.0, std=1.0, a=-2.0, b=2.0):
-    r"""Fills the input Tensor with values drawn from a truncated
-    normal distribution. The values are effectively drawn from the
-    normal distribution :math:`\mathcal{N}(\text{mean}, \text{std}^2)`
-    with values outside :math:`[a, b]` redrawn until they are within
-    the bounds. The method used for generating the random values works
-    best when :math:`a \\leq \text{mean} \\leq b`.
+    r"""
+    Fill a tensor in place with values from a truncated normal distribution.
+
+    The values follow the normal distribution :math:`\mathcal{N}(\text{mean}, \text{std}^2)`
+    restricted to :math:`[a, b]`. They are drawn by inverse transform sampling and clamped to
+    :math:`[a, b]`; the method works best when :math:`a \leq \text{mean} \leq b`, and warns if
+    ``mean`` is more than two ``std`` outside of it.
 
     Parameters
     ----------
     tensor : torch.Tensor
-        an n-dimensional `torch.Tensor`
-    mean : float
-        the mean of the normal distribution
-    std : float
-        the standard deviation of the normal distribution
-    a : float
-        the minimum cutoff value, by default -2.0
-    b : float
-        the maximum cutoff value
+        Tensor to fill
+    mean : float, optional
+        Mean of the normal distribution, by default 0.0
+    std : float, optional
+        Standard deviation of the normal distribution, by default 1.0
+    a : float, optional
+        Lower cutoff, by default -2.0
+    b : float, optional
+        Upper cutoff, by default 2.0
 
     Returns
     -------
@@ -109,17 +126,17 @@ def trunc_normal_(tensor, mean=0.0, std=1.0, a=-2.0, b=2.0):
 
 
 def drop_path(x: torch.Tensor, drop_prob: float = 0.0, training: bool = False) -> torch.Tensor:
-    """Drop paths (Stochastic Depth) per sample (when applied in main path of residual blocks).
-    This is the same as the DropConnect impl I created for EfficientNet, etc networks, however,
-    the original name is misleading as 'Drop Connect' is a different form of dropout in a separate paper...
-    See discussion: https://github.com/tensorflow/tpu/issues/494#issuecomment-532968956 ... I've opted for
-    changing the layer and argument names to 'drop path' rather than mix DropConnect as a layer name and use
-    'survival rate' as the argument.
+    """
+    Drop paths (stochastic depth) per sample, when applied in the main path of residual blocks.
+
+    In training, each sample of the batch is zeroed with probability ``drop_prob`` and the others
+    are scaled by ``1 / (1 - drop_prob)``. Outside of training, or with ``drop_prob == 0``, ``x``
+    is returned unchanged.
 
     Parameters
     ----------
     x : torch.Tensor
-        Input tensor
+        Input tensor, with the batch in the first dimension
     drop_prob : float, optional
         Probability of dropping a path, by default 0.0
     training : bool, optional
@@ -128,7 +145,7 @@ def drop_path(x: torch.Tensor, drop_prob: float = 0.0, training: bool = False) -
     Returns
     -------
     torch.Tensor
-        Output tensor
+        Output tensor of the shape of ``x``
     """
     if drop_prob == 0.0 or not training:
         return x
@@ -142,23 +159,34 @@ def drop_path(x: torch.Tensor, drop_prob: float = 0.0, training: bool = False) -
 
 class DropPath(nn.Module):
     """
-    Drop paths (Stochastic Depth) per sample (when applied in main path of residual blocks).
+    Drop paths (stochastic depth) per sample, when applied in the main path of residual blocks.
 
-    This module implements stochastic depth regularization by randomly dropping
-    entire residual paths during training, which helps with regularization and
-    training of very deep networks.
+    Module form of :func:`drop_path`, active in training mode only.
 
     Parameters
     ----------
     drop_prob : float, optional
-        Probability of dropping a path, by default None
+        Probability of dropping a path, by default 0.0
     """
 
-    def __init__(self, drop_prob=None):
+    def __init__(self, drop_prob=0.0):
         super(DropPath, self).__init__()
         self.drop_prob = drop_prob
 
     def forward(self, x):
+        """
+        Apply drop path.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input tensor of shape ``(batch, ...)``
+
+        Returns
+        -------
+        torch.Tensor
+            Output tensor of the shape of ``x``
+        """
 
         return drop_path(x, self.drop_prob, self.training)
 
@@ -167,14 +195,14 @@ class PatchEmbed(nn.Module):
     """
     Patch embedding layer for vision transformers.
 
-    This module splits input images into patches and projects them to a
-    higher dimensional embedding space using convolutional layers.
+    Splits the input into non-overlapping patches and projects each to ``embed_dim`` channels with a
+    strided convolution.
 
     Parameters
     ----------
-    img_size : tuple, optional
+    img_size : tuple of int, optional
         Input image size (height, width), by default (224, 224)
-    patch_size : tuple, optional
+    patch_size : tuple of int, optional
         Patch size (height, width), by default (16, 16)
     in_chans : int, optional
         Number of input channels, by default 3
@@ -194,6 +222,19 @@ class PatchEmbed(nn.Module):
         self.proj.bias.is_shared_mp = ["spatial"]
 
     def forward(self, x):
+        """
+        Embed the patches.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input of shape ``(batch, in_chans, *img_size)``
+
+        Returns
+        -------
+        torch.Tensor
+            Patch embeddings of shape ``(batch, embed_dim, num_patches)``
+        """
 
         # gather input
         B, C, H, W = x.shape
@@ -206,81 +247,159 @@ class PatchEmbed(nn.Module):
 
 class MLP(nn.Module):
     """
-    Multi-layer perceptron with optional checkpointing.
+    Multi-layer perceptron of pointwise (1x1) convolutions, with optional checkpointing.
 
-    This module implements a feed-forward network with two linear layers
-    and an activation function, with optional dropout and gradient checkpointing.
+    ``num_layers`` convolutions with an activation after each but the last, and optional dropout
+    after each activation and after the last convolution.
 
     Parameters
     ----------
     in_features : int
-        Number of input features
+        Number of input channels
     hidden_features : int, optional
-        Number of hidden features, by default None (same as in_features)
+        Number of hidden channels, by default None (same as in_features)
     out_features : int, optional
-        Number of output features, by default None (same as in_features)
-    act_layer : nn.Module, optional
-        Activation layer, by default nn.ReLU
+        Number of output channels, by default None (same as in_features)
+    act_layer : type, optional
+        Activation layer class, by default ``nn.ReLU``
     output_bias : bool, optional
-        Whether to use bias in output layer, by default False
+        Whether the last convolution has a bias, by default False. The hidden ones always have one.
     drop_rate : float, optional
         Dropout rate, by default 0.0
     checkpointing : bool, optional
-        Whether to use gradient checkpointing, by default False
+        Whether to use gradient checkpointing, by default False. It applies only with ``num_layers > 1``
+        and gradients enabled.
     gain : float, optional
-        Gain factor for weight initialization, by default 1.0
+        Gain of the weight initialization of the last convolution, by default 1.0
+    num_layers : int, optional
+        Number of convolutions, by default 2
+
+    Raises
+    ------
+    ValueError
+        If ``num_layers < 1``.
     """
 
-    def __init__(self, in_features, hidden_features=None, out_features=None, act_layer=nn.ReLU, output_bias=False, drop_rate=0.0, checkpointing=False, gain=1.0):
-        super(MLP, self).__init__()
+    def __init__(self, in_features, hidden_features=None, out_features=None, act_layer=nn.ReLU, output_bias=False, drop_rate=0.0, checkpointing=False, gain=1.0, num_layers=2):
+        super().__init__()
+
+        if num_layers < 1:
+            raise ValueError(f"num_layers ({num_layers}) must be at least 1")
+
         self.checkpointing = checkpointing
+        self.num_layers = num_layers
         out_features = out_features or in_features
         hidden_features = hidden_features or in_features
 
-        # Fist dense layer
-        fc1 = nn.Conv2d(in_features, hidden_features, 1, bias=True)
-        # initialize the weights correctly
-        scale = math.sqrt(2.0 / in_features)
-        nn.init.normal_(fc1.weight, mean=0.0, std=scale)
-        if fc1.bias is not None:
-            nn.init.constant_(fc1.bias, 0.0)
+        layers = []
+        current = in_features
+        for _ in range(num_layers - 1):
+            fc = nn.Conv2d(current, hidden_features, 1, bias=True)
+            nn.init.normal_(fc.weight, mean=0.0, std=math.sqrt(2.0 / current))
+            nn.init.constant_(fc.bias, 0.0)
+            layers += [fc, act_layer()]
+            if drop_rate > 0.0:
+                layers.append(nn.Dropout2d(drop_rate))
+            current = hidden_features
 
-        # activation
-        act = act_layer()
-
-        # output layer
-        fc2 = nn.Conv2d(hidden_features, out_features, 1, bias=output_bias)
-        # gain factor for the output determines the scaling of the output init
-        scale = math.sqrt(gain / hidden_features)
-        nn.init.normal_(fc2.weight, mean=0.0, std=scale)
-        if fc2.bias is not None:
-            nn.init.constant_(fc2.bias, 0.0)
-
+        fc = nn.Conv2d(current, out_features, 1, bias=output_bias)
+        nn.init.normal_(fc.weight, mean=0.0, std=math.sqrt(gain / current))
+        if fc.bias is not None:
+            nn.init.constant_(fc.bias, 0.0)
+        layers.append(fc)
         if drop_rate > 0.0:
-            drop = nn.Dropout2d(drop_rate)
-            self.fwd = nn.Sequential(fc1, act, drop, fc2, drop)
-        else:
-            self.fwd = nn.Sequential(fc1, act, fc2)
+            layers.append(nn.Dropout2d(drop_rate))
+
+        self.fwd = nn.Sequential(*layers)
 
     @torch.compiler.disable
     def checkpoint_forward(self, x):
+        """
+        Apply the MLP with gradient checkpointing.
 
-        return checkpoint(self.fwd, x)
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input of shape ``(batch, in_features, height, width)``: the layers are 1x1 ``nn.Conv2d``
+
+        Returns
+        -------
+        torch.Tensor
+            Output of shape ``(batch, out_features, height, width)``
+        """
+
+        return checkpoint(self.fwd, x, use_reentrant=False)
 
     def forward(self, x):
+        """
+        Apply the MLP.
 
-        if self.checkpointing:
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input of shape ``(batch, in_features, height, width)``, e.g. ``(batch, in_features, nlat, nlon)``: the layers are 1x1 ``nn.Conv2d``
+
+        Returns
+        -------
+        torch.Tensor
+            Output of shape ``(batch, out_features, height, width)``
+        """
+
+        # a single layer stores no hidden activations, and without grad there is nothing to store
+        if self.checkpointing and self.num_layers > 1 and torch.is_grad_enabled():
             return self.checkpoint_forward(x)
         else:
             return self.fwd(x)
 
 
+class LayerScale(nn.Module):
+    """
+    Learned per-channel rescaling of a residual branch.
+
+    Multiplies each channel by its own learned scalar, initialized to a small
+    value so the branch starts out contributing almost nothing and the block
+    behaves like an identity at initialization. The network then learns how much
+    of each branch to admit, which is what makes very deep residual stacks train
+    stably.
+
+    Parameters
+    ----------
+    num_chans : int, optional
+        Number of channels, by default 3
+    init_value : float, optional
+        Initial value of the scale, by default 0.1
+    """
+
+    def __init__(self, num_chans=3, init_value=0.1):
+        super().__init__()
+
+        self.weight = nn.Parameter(init_value * torch.ones(num_chans))
+
+    def forward(self, x):
+        """
+        Scale the channels.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input of shape ``(batch, num_chans, ...)``
+
+        Returns
+        -------
+        torch.Tensor
+            Scaled tensor of the shape of ``x``
+        """
+
+        return x * self.weight.view(1, -1, *([1] * (x.ndim - 2)))
+
+
 class RealFFT2(nn.Module):
     """
-    Helper routine to wrap FFT similarly to the SHT.
+    Real 2D FFT with an interface similar to :class:`~torch_harmonics.RealSHT`.
 
-    This module provides a wrapper around PyTorch's real FFT2D that mimics
-    the interface of spherical harmonic transforms for consistency.
+    Computes the orthonormal ``rfft2`` over the last two dimensions and keeps ``mmax`` longitude
+    frequencies and ``lmax`` latitude frequencies, packed as the first ``(lmax + 1) // 2``
+    nonnegative ones followed by the last ``lmax // 2`` negative ones.
 
     Parameters
     ----------
@@ -289,9 +408,9 @@ class RealFFT2(nn.Module):
     nlon : int
         Number of longitude points
     lmax : int, optional
-        Maximum spherical harmonic degree, by default None (same as nlat)
+        Number of retained latitude frequencies, by default nlat
     mmax : int, optional
-        Maximum spherical harmonic order, by default None (nlon//2 + 1)
+        Number of retained longitude frequencies, by default nlon//2 + 1
     """
 
     def __init__(self, nlat, nlon, lmax=None, mmax=None):
@@ -303,18 +422,34 @@ class RealFFT2(nn.Module):
         self.mmax = mmax or self.nlon // 2 + 1
 
     def forward(self, x):
+        """
+        Apply the forward transform.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Real input of shape ``(..., nlat, nlon)``
+
+        Returns
+        -------
+        torch.Tensor
+            Complex coefficients of shape ``(..., lmax, mmax)``
+        """
 
         y = torch.fft.rfft2(x, dim=(-2, -1), norm="ortho")
-        y = torch.cat((y[..., : math.ceil(self.lmax / 2), : self.mmax], y[..., -math.floor(self.lmax / 2) :, : self.mmax]), dim=-2)
+        positive = (self.lmax + 1) // 2
+        negative_start = max(0, y.shape[-2] - self.lmax // 2)
+        y = torch.cat((y[..., :positive, : self.mmax], y[..., negative_start:, : self.mmax]), dim=-2)
         return y
 
 
 class InverseRealFFT2(nn.Module):
     """
-    Helper routine to wrap inverse FFT similarly to the SHT.
+    Inverse real 2D FFT with an interface similar to :class:`~torch_harmonics.InverseRealSHT`.
 
-    This module provides a wrapper around PyTorch's inverse real FFT2D that mimics
-    the interface of inverse spherical harmonic transforms for consistency.
+    The inverse of :class:`RealFFT2`, with the orthonormal ``irfft2``.
+    When the input has fewer than nlat rows, zeros are inserted between its
+    nonnegative and negative latitude frequencies, as packed by RealFFT2.
 
     Parameters
     ----------
@@ -323,9 +458,9 @@ class InverseRealFFT2(nn.Module):
     nlon : int
         Number of longitude points
     lmax : int, optional
-        Maximum spherical harmonic degree, by default None (same as nlat)
+        Number of retained latitude frequencies, by default nlat
     mmax : int, optional
-        Maximum spherical harmonic order, by default None (nlon//2 + 1)
+        Number of retained longitude frequencies, by default nlon//2 + 1
     """
 
     def __init__(self, nlat, nlon, lmax=None, mmax=None):
@@ -337,28 +472,44 @@ class InverseRealFFT2(nn.Module):
         self.mmax = mmax or self.nlon // 2 + 1
 
     def forward(self, x):
+        """
+        Apply the inverse transform.
 
+        Parameters
+        ----------
+        x : torch.Tensor
+            Complex coefficients of shape ``(..., lmax, mmax)``, packed as by :class:`RealFFT2`
+
+        Returns
+        -------
+        torch.Tensor
+            Real output of shape ``(..., nlat, nlon)``
+        """
+
+        if x.shape[-2] < self.nlat:
+            split = (x.shape[-2] + 1) // 2
+            zeros = x.new_zeros((*x.shape[:-2], self.nlat - x.shape[-2], x.shape[-1]))
+            x = torch.cat((x[..., :split, :], zeros, x[..., split:, :]), dim=-2)
         return torch.fft.irfft2(x, dim=(-2, -1), s=(self.nlat, self.nlon), norm="ortho")
 
 
 class LayerNorm(nn.Module):
     """
-    Wrapper class that moves the channel dimension to the end.
+    Layer normalization over the channel dimension of channel-first tensors.
 
-    This module provides a layer normalization that works with channel-first
-    tensors by temporarily transposing the channel dimension to the end,
-    applying normalization, and then transposing back.
+    Moves the channel dimension (``-3``) to the end, applies :class:`torch.nn.LayerNorm` over it,
+    and moves it back.
 
     Parameters
     ----------
     in_channels : int
         Number of input channels
     eps : float, optional
-        Epsilon for numerical stability, by default 1e-05
+        Value added to the variance for numerical stability, by default 1e-05
     elementwise_affine : bool, optional
         Whether to use learnable affine parameters, by default True
     bias : bool, optional
-        Whether to use bias, by default True
+        Whether the affine transformation has a bias, by default True
     device : torch.device, optional
         Device to place the module on, by default None
     dtype : torch.dtype, optional
@@ -370,94 +521,97 @@ class LayerNorm(nn.Module):
 
         self.channel_dim = -3
 
-        self.norm = nn.LayerNorm(normalized_shape=in_channels, eps=1e-6, elementwise_affine=elementwise_affine, bias=bias, device=device, dtype=dtype)
+        self.norm = nn.LayerNorm(normalized_shape=in_channels, eps=eps, elementwise_affine=elementwise_affine, bias=bias, device=device, dtype=dtype)
 
     def forward(self, x):
+        """
+        Apply the normalization.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input of shape ``(..., in_channels, nlat, nlon)``
+
+        Returns
+        -------
+        torch.Tensor
+            Normalized tensor of the shape of ``x``
+        """
 
         return self.norm(x.transpose(self.channel_dim, -1)).transpose(-1, self.channel_dim)
 
 
-class SpectralConvS2(nn.Module):
+def spectral_conv(grid_in, grid_out, in_channels, out_channels, lmax, mmax, gain=2.0, bias=False):
     """
-    Spectral Convolution according to Driscoll & Healy. Designed for convolutions on the two-sphere S2
-    using the Spherical Harmonic Transforms in torch-harmonics, but supports convolutions on the periodic
-    domain via the RealFFT2 and InverseRealFFT2 wrappers.
+    The library's :class:`~torch_harmonics.SpectralConvS2` with the initialization of the example blocks.
+
+    The library initializes its weights for unit gain. The blocks of the example models scale
+    every layer by the gain their activation and skip connections call for, as their MLPs and
+    skip convolutions do, so the spectral weights are scaled by ``sqrt(gain)`` here.
 
     Parameters
     ----------
-    forward_transform : nn.Module
-        Forward transform (SHT or FFT)
-    inverse_transform : nn.Module
-        Inverse transform (ISHT or IFFT)
-    in_channels : int
-        Number of input channels
-    out_channels : int
-        Number of output channels
+    grid_in, grid_out : RegularGridS2
+        Grids the convolution maps between.
+    in_channels, out_channels : int
+        Number of input and output channels.
+    lmax, mmax : int
+        Spectral truncation, as for :class:`~torch_harmonics.RealSHT`.
     gain : float, optional
-        Gain factor for weight initialization, by default 2.0
-    operator_type : str, optional
-        Type of spectral operator ("driscoll-healy", "diagonal", "block-diagonal"), by default "driscoll-healy"
-    lr_scale_exponent : int, optional
-        Learning rate scaling exponent, by default 0
+        Gain of the weight initialization, by default 2.0
     bias : bool, optional
-        Whether to use bias, by default False
+        Whether to learn the library layer's spectral bias, by default False
+
+    Returns
+    -------
+    SpectralConvS2
+        The convolution.
+    """
+    conv = SpectralConvS2(grid_in, grid_out, in_channels, out_channels, bias=bias, lmax=lmax, mmax=mmax)
+    with torch.no_grad():
+        conv.weight.mul_(math.sqrt(gain))
+    return conv
+
+
+class SpectralProjection(nn.Module):
+    """
+    Band-limited projection of a field from one grid onto another, ``ISHT(SHT(x))``.
+
+    The skip connections of a block that changes the grid take its input through this
+    projection, the same truncation as the block's spectral convolution. It runs outside
+    autocast and returns at least float32, so that a half-precision block keeps the
+    residual stream in float32.
+
+    Parameters
+    ----------
+    grid_in, grid_out : RegularGridS2
+        Grids the projection maps between.
+    lmax, mmax : int
+        Spectral truncation, as for :class:`~torch_harmonics.RealSHT`.
     """
 
-    def __init__(self, forward_transform, inverse_transform, in_channels, out_channels, gain=2.0, operator_type="driscoll-healy", lr_scale_exponent=0, bias=False):
+    def __init__(self, grid_in, grid_out, lmax, mmax):
         super().__init__()
-
-        self.forward_transform = forward_transform
-        self.inverse_transform = inverse_transform
-
-        self.modes_lat = self.inverse_transform.lmax
-        self.modes_lon = self.inverse_transform.mmax
-
-        self.scale_residual = (self.forward_transform.nlat != self.inverse_transform.nlat) or (self.forward_transform.nlon != self.inverse_transform.nlon)
-
-        # remember factorization details
-        self.operator_type = operator_type
-
-        weight_shape = [out_channels, in_channels]
-
-        if self.operator_type == "diagonal":
-            weight_shape += [self.modes_lat, self.modes_lon]
-            self.contract_func = "...ilm,oilm->...olm"
-        elif self.operator_type == "block-diagonal":
-            weight_shape += [self.modes_lat, self.modes_lon, self.modes_lon]
-            self.contract_func = "...ilm,oilnm->...oln"
-        elif self.operator_type == "driscoll-healy":
-            weight_shape += [self.modes_lat]
-            self.contract_func = "...ilm,oil->...olm"
-        else:
-            raise NotImplementedError(f"Unkonw operator type f{self.operator_type}")
-
-        # form weight tensors
-        scale = math.sqrt(gain / in_channels)
-        self.weight = nn.Parameter(scale * torch.randn(*weight_shape, dtype=torch.complex64))
-        if bias:
-            self.bias = nn.Parameter(torch.zeros(1, out_channels, 1, 1))
+        self.sht = RealSHT(grid_in, lmax=lmax, mmax=mmax)
+        self.isht = InverseRealSHT(grid_out, lmax=lmax, mmax=mmax)
 
     def forward(self, x):
+        """
+        Project ``x`` onto ``grid_out``.
 
-        dtype = x.dtype
-        x = x.float()
-        residual = x
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input of shape ``(..., *grid_in.shape)``
 
-        with torch.autocast(device_type="cuda", enabled=False):
-            x = self.forward_transform(x)
-            if self.scale_residual:
-                residual = self.inverse_transform(x)
-
-        x = torch.einsum(self.contract_func, x, self.weight)
-
-        with torch.autocast(device_type="cuda", enabled=False):
-            x = self.inverse_transform(x)
-
-        if hasattr(self, "bias"):
-            x = x + self.bias
-        x = x.type(dtype)
-
-        return x, residual
+        Returns
+        -------
+        torch.Tensor
+            Projection of shape ``(..., *grid_out.shape)``, in at least float32
+        """
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            x = x.to(torch.promote_types(x.dtype, torch.float32))
+            return self.isht(self.sht(x))
 
 
 class PositionEmbedding(nn.Module, metaclass=abc.ABCMeta):
@@ -484,16 +638,29 @@ class PositionEmbedding(nn.Module, metaclass=abc.ABCMeta):
         self.num_chans = num_chans
 
     def forward(self, x: torch.Tensor):
+        """
+        Add the position embedding.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input of shape ``(batch, num_chans, nlat, nlon)``
+
+        Returns
+        -------
+        torch.Tensor
+            ``x`` plus the embedding, broadcast over the batch
+        """
 
         return x + self.position_embeddings
 
 
 class SequencePositionEmbedding(PositionEmbedding):
     """
-    Standard sequence-based position embedding.
+    Sinusoidal position embedding of the flattened grid index.
 
-    This module implements sinusoidal position embeddings similar to those
-    used in the original Transformer paper, adapted for 2D spatial data.
+    As in the original Transformer, channel ``k`` of the embedding at flattened grid index ``p`` is
+    ``sin(p / 10000**(2k / num_chans))`` for even ``k`` and ``cos`` of it for odd ``k``.
 
     Parameters
     ----------
@@ -520,11 +687,11 @@ class SequencePositionEmbedding(PositionEmbedding):
 
 class SpectralPositionEmbedding(PositionEmbedding):
     """
-    Spectral position embeddings for spherical transformers.
+    Position embedding by spherical harmonics.
 
-    This module creates position embeddings in the spectral domain using
-    spherical harmonic functions, which are particularly suitable for
-    spherical data processing.
+    Channel ``i`` holds the real spherical harmonic of degree ``l = floor(sqrt(i))`` and order
+    ``m = i - l**2 - l`` (the sine part for negative ``m``), synthesized on the grid and scaled to a
+    maximum absolute value of 1. ``num_chans`` must therefore not exceed ``lmax**2``.
 
     Parameters
     ----------
@@ -572,10 +739,10 @@ class SpectralPositionEmbedding(PositionEmbedding):
 
 class LearnablePositionEmbedding(PositionEmbedding):
     """
-    Learnable position embeddings for spherical transformers.
+    Learnable position embedding, initialized to zero.
 
-    This module provides learnable position embeddings that can be either
-    latitude-only or full latitude-longitude embeddings.
+    The embedding either depends on latitude only, shape ``(1, num_chans, nlat, 1)``, or on
+    latitude and longitude, shape ``(1, num_chans, nlat, nlon)``.
 
     Parameters
     ----------
@@ -584,7 +751,7 @@ class LearnablePositionEmbedding(PositionEmbedding):
     num_chans : int, optional
         Number of channels, by default 1
     embed_type : str, optional
-        Embedding type ("lat" or "latlon"), by default "lat"
+        Embedding type, ``"lat"`` or ``"latlon"``, by default "lat"
     """
 
     def __init__(self, grid, num_chans=1, embed_type="lat"):

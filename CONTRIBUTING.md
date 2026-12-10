@@ -272,15 +272,18 @@ serial ones are correct. CI runs every `tests/test_distributed_*.py` file on CPU
 backend, on process grids from 1x1 to 4x2 (up to 8 ranks). CUDA and NCCL paths are skipped
 there, so run the tests on GPUs yourself when you change them.
 
-Each rank is a separate pytest process. Tests read `WORLD_RANK`, `GRID_H`, `GRID_W`,
-`MASTER_ADDR`, and `MASTER_PORT` from the environment; the world size is `GRID_H * GRID_W`
-(see `tests/testutils.py`). Set `WORLD_RANK` for every process: it defaults to 0, and `RANK`
-is not read in its place. To run one file on a 2x2 grid on CPU the way CI does:
+Each rank is a separate pytest process. Tests read the rank from `WORLD_RANK`, or from `RANK`
+as torchrun sets it, the polar x azimuth grid from `GRID_POLAR` and `GRID_AZIMUTH` (the earlier
+names `GRID_H` and `GRID_W` still work), and `MASTER_ADDR` and `MASTER_PORT` from the environment;
+the world size is `GRID_POLAR * GRID_AZIMUTH` (see `world_rank`, `process_grid` and
+`setup_distributed_context` in `tests/testutils.py`). If `WORLD_SIZE` is set, it must equal
+`GRID_POLAR * GRID_AZIMUTH`. Set the rank for every process: it defaults to 0. To run one file on a 2x2
+grid on CPU the way CI does:
 
 ```bash
-export CUDA_VISIBLE_DEVICES="" GRID_H=2 GRID_W=2 MASTER_ADDR=localhost MASTER_PORT=29501
+export CUDA_VISIBLE_DEVICES="" GRID_POLAR=2 GRID_AZIMUTH=2 MASTER_ADDR=localhost MASTER_PORT=29501
 pids=()
-for r in $(seq 0 $((GRID_H * GRID_W - 1))); do
+for r in $(seq 0 $((GRID_POLAR * GRID_AZIMUTH - 1))); do
   WORLD_RANK=$r python3 -m pytest -q tests/test_distributed_sht.py > rank$r.log 2>&1 &
   pids+=($!)
 done
@@ -295,7 +298,17 @@ Leaving out `CUDA_VISIBLE_DEVICES=""` runs the tests on GPUs with NCCL whenever 
 available. That needs one visible GPU per rank, since ranks are assigned to GPUs round-robin
 and NCCL does not support several ranks on one GPU.
 
-`tests/run_tests.sh -d --grid_size_lat 2 --grid_size_lon 2` launches the same through `mpirun`
+Alternatively, launch with `torchrun`, one process per grid cell:
+
+```bash
+GRID_POLAR=2 GRID_AZIMUTH=2 torchrun --nproc-per-node 4 --master-addr 127.0.0.1 --master-port 29500 \
+  -m pytest tests/test_distributed_sht.py
+```
+
+Pass `--master-addr` and `--master-port` explicitly: on hosts whose hostname does not resolve,
+torchrun's default rendezvous never starts the workers.
+
+`tests/run_tests.sh -d --grid_size_polar 2 --grid_size_azimuth 2` launches the same through `mpirun`
 (Open MPI), but covers only the SHT, convolution, and resample suites. If you change distributed
 routines, run the tests for several combinations of grid sizes.
 
@@ -335,6 +348,19 @@ Run the float64/CPU reference error check (slower, opt-in):
 ```bash
 python benchmarks/run.py --check-outputs --name disco_s2_opt_1deg
 ```
+
+For changes to the distributed layers or their communication, run the distributed benchmarks
+on every rank, once per process-grid decomposition you care about, and merge the launches into
+one CSV with `--update`. Each entry runs in every communication mode it has, and the times are
+the slowest rank's:
+
+```bash
+torchrun --nproc_per_node=4 benchmarks/run_distributed.py --grid_size_polar 4 --save-csv dist.csv
+torchrun --nproc_per_node=4 benchmarks/run_distributed.py --grid_size_polar 2 --grid_size_azimuth 2 --save-csv dist.csv --update
+```
+
+New distributed entries go in their own module (see `benchmarks/dist_sht.py`), registered with
+`dist_bench.register` and imported by `run_distributed.py`.
 
 ## Code style and pre-commit
 
@@ -452,8 +478,8 @@ notebooks/          # Exploratory notebooks (not run in CI)
   - **Downsample / self-attention:** `nlon_in % nlon_out == 0`
   - **Upsample:** `nlon_out % nlon_in == 0`
 - On ragged grids such as `HealpixGrid` no ratio is required; the direction follows the point
-  counts. `DistributedNeighborhoodAttentionS2` accepts regular grids only and supports both
-  directions.
+  counts. `DistributedNeighborhoodAttentionS2` accepts both, with HEALPix decomposed along
+  latitude only, and supports both directions.
 - After editing attention C++ or CUDA sources, rebuild and run `tests/test_attention.py` and
   `tests/test_attention_layout.py`, covering regular and ragged grids and upsampling.
 

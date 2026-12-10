@@ -20,6 +20,7 @@ walkthrough.
    is_initialized
    is_distributed_polar
    is_distributed_azimuth
+   is_distributed_spatial
 ```
 
 ## Process group accessors
@@ -37,6 +38,31 @@ walkthrough.
    azimuth_group
    azimuth_group_rank
    azimuth_group_size
+   spatial_group
+   spatial_group_rank
+   spatial_group_size
+   spatial_rank_grid
+```
+
+## Parameters
+
+Parameters that several spatial ranks share have to start alike on them, which
+`broadcast_parameters` ensures once after the model is built. Each rank's backward
+pass leaves only its own points' contribution in a parameter's gradient, which
+`reduce_parameter_gradients` completes before every optimizer step. Frameworks that
+reduce the gradients themselves, in a communication hook for example, can read the rule
+of each parameter from `gradient_reduction`.
+
+```{eval-rst}
+.. currentmodule:: torch_harmonics.distributed
+
+.. autosummary::
+   :toctree: generated
+   :nosignatures:
+
+   broadcast_parameters
+   gradient_reduction
+   reduce_parameter_gradients
 ```
 
 ## Data partitioning

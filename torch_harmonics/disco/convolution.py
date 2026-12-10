@@ -29,9 +29,14 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""
+Discrete-continuous (DISCO) convolutions on the 2-sphere: :class:`DiscreteContinuousConvS2`,
+its transpose :class:`DiscreteContinuousConvTransposeS2`, their common base class and the
+precomputation of the sparse filter tensor psi.
+"""
+
 import abc
 import math
-import warnings
 from typing import Optional, Tuple, Union
 
 import torch
@@ -40,7 +45,7 @@ from disco_helpers import optimized_kernels_is_available
 
 from torch_harmonics._backend import BackendSelectionMixin
 from torch_harmonics._field_contract import check_field
-from torch_harmonics.cache import lru_cache
+from torch_harmonics.cache import shared_table
 from torch_harmonics.filter_basis import FilterBasis, get_filter_basis
 from torch_harmonics.grid import GridS2, RegularGridS2, _rejects_legacy_signature, require_grid, require_regular_grid
 from torch_harmonics.neighborhood import _row_chunks, precompute_neighborhood_csr_s2
@@ -48,9 +53,12 @@ from torch_harmonics.quadrature import THETA_CUTOFF_EPS, effective_theta_cutoff,
 from torch_harmonics.radial import fold_radius, split_radial_pair, unfold_radius
 from torch_harmonics.truncation import truncate_support
 
-from ._disco_utils import _get_psi, _get_psi_ragged
+from ._disco_utils import _get_psi, _get_psi_ragged, _weight_expansion
 from .backends import BACKENDS
 from .optimized.disco_optimized import _use_spatial_first_dgrad
+
+# basis_norm_mode aliases removed in v1.0.0, with the mode each was an alias of
+_REMOVED_NORM_MODES = {"individual": "nodal", "area ratio": "geometric"}
 
 
 def _normalize_psi_vals(
@@ -101,8 +109,6 @@ def _normalize_psi_vals(
         theta_cutoff; unused by other modes.
     basis_norm_mode : str
         Normalization mode, one of ["none", "nodal", "modal", "mean", "support", "geometric"].
-        The legacy names "individual" and "area ratio" are accepted as deprecated aliases
-        for "nodal" and "geometric" respectively; each emits a DeprecationWarning.
     merge_quadrature : bool
         If True, multiplies values by quadrature weights.
     isotropic_mask : Optional[Sequence[bool]]
@@ -123,20 +129,8 @@ def _normalize_psi_vals(
         If basis_norm_mode is not one of the supported modes.
     """
 
-    if basis_norm_mode == "individual":
-        warnings.warn(
-            'basis_norm_mode="individual" is deprecated, use "nodal" instead.',
-            DeprecationWarning,
-            stacklevel=3,
-        )
-        basis_norm_mode = "nodal"
-    elif basis_norm_mode == "area ratio":
-        warnings.warn(
-            'basis_norm_mode="area ratio" is deprecated, use "geometric" instead.',
-            DeprecationWarning,
-            stacklevel=3,
-        )
-        basis_norm_mode = "geometric"
+    if basis_norm_mode in _REMOVED_NORM_MODES:
+        raise ValueError(f'basis_norm_mode="{basis_norm_mode}" was removed in v1.0.0; use "{_REMOVED_NORM_MODES[basis_norm_mode]}", which it was an alias of.')
 
     # group id per nonzero: (ikernel, igroup) -> flat index in [0, kernel_size * ngroups)
     n_groups = kernel_size * ngroups
@@ -185,7 +179,8 @@ def _normalize_psi_vals(
         support_scale_per_nz = support.view(-1)[gid]
         psi_vals = psi_vals / support_scale_per_nz.clamp(min=eps)
     elif basis_norm_mode == "geometric":
-        geometric_scale = (1.0 - math.cos(theta_cutoff)) / 2.0 / 2.0
+        # Express the cap area as a fraction of the sphere to match the quadrature weights.
+        geometric_scale = (1.0 - math.cos(theta_cutoff)) / 2.0
         psi_vals = psi_vals / max(geometric_scale, eps)
     elif basis_norm_mode == "none":
         pass
@@ -248,8 +243,6 @@ def _normalize_convolution_tensor_s2(
         If True, applies normalization in transpose direction.
     basis_norm_mode : str
         Normalization mode, one of ["none", "nodal", "modal", "mean", "support", "geometric"].
-        The legacy names "individual" and "area ratio" are accepted as deprecated aliases
-        for "nodal" and "geometric" respectively; each emits a DeprecationWarning.
     merge_quadrature : bool
         If True, multiplies values by quadrature weights.
     isotropic_mask : Optional[Sequence[bool]]
@@ -308,7 +301,7 @@ def _normalize_convolution_tensor_s2(
     return psi_vals
 
 
-@lru_cache(typed=True, copy=True)
+@shared_table
 def _precompute_convolution_tensor_s2(
     grid_in: RegularGridS2,
     grid_out: RegularGridS2,
@@ -455,9 +448,13 @@ def _precompute_convolution_tensor_s2(
         out_vals.append(vals)
         out_roff[t + 1] = out_roff[t] + iidx.shape[0]
 
-    # concatenate the indices and values
-    out_idx = torch.cat(out_idx, dim=-1)
-    out_vals = torch.cat(out_vals, dim=-1)
+    # If every latitude band was empty, the convolution has no entries.
+    if out_idx:
+        out_idx = torch.cat(out_idx, dim=-1)
+        out_vals = torch.cat(out_vals, dim=-1)
+    else:
+        out_idx = torch.empty((3, 0), dtype=torch.int64, device=lons_in.device)
+        out_vals = lons_in.new_empty(0)
 
     out_vals = _normalize_convolution_tensor_s2(
         out_idx,
@@ -484,7 +481,7 @@ def _precompute_convolution_tensor_s2(
 _PAIR_BUDGET = 1 << 20
 
 
-@lru_cache(typed=True, copy=True)
+@shared_table
 def _precompute_convolution_tensor_s2_ragged(
     grid_in: GridS2,
     grid_out: GridS2,
@@ -653,6 +650,19 @@ def _setup_grids(layer: "DiscreteContinuousConv", grid_in: GridS2, grid_out: Gri
     layer.npoints_in = layer.grid_in.npoints
     layer.npoints_out = layer.grid_out.npoints
 
+    # the block of the problem this layer computes, which the ragged backends read: the
+    # whole of it here; a distributed layer narrows it to its rank's band, see
+    # DistributedDiscreteContinuousConvS2. _field_* are what the fields are laid out as.
+    layer._field_in, layer._field_out = layer.grid_in, layer.grid_out
+    layer.npoints_out_local = layer.npoints_out
+
+    # the block of psi the layer computes, which _psi_coo cuts psi to: all of it here. A
+    # row is a latitude of _psi_row_grid, or a point on a ragged layer; a column is a flat
+    # index into _psi_col_grid, either way.
+    layer._psi_rows = (0, layer._psi_row_grid.npoints if layer.ragged else layer._psi_row_grid.nlat)
+    layer._psi_cols = (0, layer._psi_col_grid.npoints)
+    layer._psi_col_ring_range = (0, layer._psi_col_grid.nrings)
+
     # nlat/nlon exist only on a regular grid; keep them where they are defined so that a
     # consumer reaching for them on a ragged side fails rather than silently taking the
     # widest ring for a stride
@@ -678,8 +688,8 @@ def _to_flat(layer: "DiscreteContinuousConv", x: torch.Tensor) -> torch.Tensor:
 def _from_flat(layer: "DiscreteContinuousConv", x: torch.Tensor) -> torch.Tensor:
     """Inverse of :func:`_to_flat`, on the output grid."""
     if layer.ragged and not layer.ragged_out:
-        # restore the two spatial axes of a regular output grid
-        x = x.unflatten(-1, (layer.nlat_out, layer.nlon_out))
+        # restore the two spatial axes of a regular output grid, or of its shard
+        x = x.unflatten(-1, tuple(layer._field_out.shape))
     return x
 
 
@@ -707,11 +717,6 @@ class DiscreteContinuousConv(BackendSelectionMixin, nn.Module, metaclass=abc.ABC
         Whether to use bias
     optimized_kernel : Optional[bool]
         Whether to use the optimized kernel (if available)
-
-    Returns
-    -------
-    torch.Tensor
-        Output tensor
     """
 
     #: The implementations this layer chooses from, in order; see
@@ -721,8 +726,7 @@ class DiscreteContinuousConv(BackendSelectionMixin, nn.Module, metaclass=abc.ABC
     #: whether psi is applied in the scatter direction
     transpose = False
 
-    #: whether psi is keyed per point rather than per latitude, see DiscreteContinuousConvS2;
-    #: only the serial layers can be, the distributed ones shard regular grids
+    #: whether psi is keyed per point rather than per latitude, see DiscreteContinuousConvS2
     ragged = False
 
     #: whether the layer contracts through the fused node with the spatial-first input
@@ -771,6 +775,10 @@ class DiscreteContinuousConv(BackendSelectionMixin, nn.Module, metaclass=abc.ABC
         self._backend_state = ()
         self.backend = None
 
+        # the shared host psi the backend state was prepared from, held while the layer lives
+        # so that a move to another device derives that device's state without recomputing it
+        self._held_tables = None
+
     @property
     def kernel_size(self):
         return self.filter_basis.kernel_size
@@ -786,21 +794,105 @@ class DiscreteContinuousConv(BackendSelectionMixin, nn.Module, metaclass=abc.ABC
         """
         return self.weight.device
 
-    @abc.abstractmethod
+    @property
+    def dtype(self) -> torch.dtype:
+        """Dtype of the module's parameters."""
+        return self.weight.dtype
+
+    def _shard_key(self) -> tuple:
+        """What identifies this layer's block of psi beyond its grids and support: nothing on a serial layer."""
+        return ()
+
+    def _backend_state_key(self):
+        # everything the backends' prepare reads: psi, through the grids, support, basis and
+        # normalization; the extents the layouts are built for; and on a distributed layer
+        # the shard. The class tells forward and transpose apart. See
+        # BackendSelectionMixin._backend_state_key.
+        return (
+            type(self),
+            self.grid_in,
+            self.grid_out,
+            self.filter_basis,
+            self.theta_cutoff,
+            self.basis_norm_mode,
+            self._needs_split,
+            getattr(self, "_psi_nlon", None),
+            getattr(self, "_contract_shape", None),
+            self._shard_key(),
+        )
+
+    @property
+    def _psi_row_grid(self) -> GridS2:
+        """The grid psi is keyed by: the output grid of the forward, the input grid of the transpose."""
+        return self.grid_in if self.transpose else self.grid_out
+
+    @property
+    def _psi_col_grid(self) -> GridS2:
+        """The grid psi's columns index: the input grid of the forward, the output grid of the transpose."""
+        return self.grid_out if self.transpose else self.grid_in
+
+    def _global_psi(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        The whole psi, ``(idx, vals)`` with ``idx`` holding ``(ker, row, column)``.
+
+        The transpose's is the forward convolution's from grid_out to grid_in, normalized in
+        the transpose direction. It is held on the layer, see :func:`~torch_harmonics.cache.shared_table`.
+        """
+        precompute = _precompute_convolution_tensor_s2_ragged if self.ragged else _precompute_convolution_tensor_s2
+        self._held_tables = precompute(
+            self._psi_col_grid,
+            self._psi_row_grid,
+            self.filter_basis,
+            theta_cutoff=self.theta_cutoff,
+            transpose_normalization=self.transpose,
+            basis_norm_mode=self.basis_norm_mode,
+            merge_quadrature=True,
+        )
+        return self._held_tables[:2]
+
     def _psi_coo(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        The psi entries ``(ker_idx, row_idx, col_idx, vals)``, as fresh tensors.
+        The psi entries ``(ker_idx, row_idx, col_idx, vals)`` of the layer's block.
 
-        A row is a latitude of the grid psi is keyed by and a column a flat index
-        ``ring * _psi_nlon + lon`` into the other grid. On a ragged layer a row is a point
-        of the grid psi is keyed by and a column a flat index into ``_psi_col_grid``.
+        The block is the global row range ``_psi_rows`` and column range ``_psi_cols``; the
+        entries are rebased so that both start at 0. On a serial layer it is all of psi; a
+        distributed layer narrows it to its rank's share. Normalization is unaffected: it is
+        applied to the whole psi, and wherever a layer keeps a row, its column range holds
+        every column of that row. A column range may start below 0, as the zero-padded
+        regular halo does at the north pole, which only shifts the indices.
+
+        A row is a latitude of ``_psi_row_grid`` and a column a flat index
+        ``ring * _psi_nlon + lon`` into ``_psi_col_grid``; on a ragged layer a row is a point
+        of ``_psi_row_grid`` and a column a flat index into ``_psi_col_grid``.
         """
-        raise NotImplementedError
+        idx, vals = self._global_psi()
+        (r0, r1), (c0, c1) = self._psi_rows, self._psi_cols
+        keep = (idx[1] >= r0) & (idx[1] < r1) & (idx[2] >= c0) & (idx[2] < c1)
+        idx, vals = idx[:, keep], vals[keep]
+        return idx[0].contiguous(), (idx[1] - r0).contiguous(), (idx[2] - c0).contiguous(), vals.contiguous()
 
-    @abc.abstractmethod
+    def _psi_col_rings(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        ``(ring_base, ring_size)`` of the rings psi's columns cover, for the ragged backends.
+
+        The rings ``_psi_col_ring_range`` of ``_psi_col_grid``, rebased so that the first
+        starts at 0: all of them on a serial layer, the rank's band on a distributed one.
+        """
+        offsets = self._psi_col_grid.lon_offsets.to(torch.int64)
+        lo, hi = self._psi_col_ring_range
+        return (offsets[lo:hi] - offsets[lo]).contiguous(), self._psi_col_grid.nlon_per_lat[lo:hi].to(torch.int64).contiguous()
+
     def _reference_psi(self, ker_idx, row_idx, col_idx, vals) -> torch.Tensor:
-        """The sparse psi the torch reference contracts with."""
-        raise NotImplementedError
+        """The sparse psi the torch reference contracts with, over the layer's block."""
+        (r0, r1), (c0, c1) = self._psi_rows, self._psi_cols
+        idx = torch.stack([ker_idx, row_idx, col_idx], dim=0)
+        if self.ragged:
+            psi = _get_psi_ragged(self.kernel_size, idx, vals, r1 - r0, c1 - c0, transposed=self.transpose)
+        elif self.transpose:
+            psi = _get_psi(self.kernel_size, idx, vals, self.nlat_in, self.nlon_in, self.nlat_out, self.nlon_out, r1 - r0, (c1 - c0) // self.nlon_out, semi_transposed=True)
+        else:
+            psi = _get_psi(self.kernel_size, idx, vals, self.nlat_in, self.nlon_in, self.nlat_out, self.nlon_out, (c1 - c0) // self.nlon_in, r1 - r0)
+        return psi
 
     def _weight_r(self) -> torch.Tensor:
         """The weight as ``(groups, out_per_group, groupsize, kernel_size)``."""
@@ -859,21 +951,29 @@ class DiscreteContinuousConvS2(DiscreteContinuousConv):
     kernel_shape : Union[int, Tuple[int], Tuple[int, int]]
         Shape of the kernel
     basis_type : Optional[str]
-        Type of the basis functions
+        Filter basis, one of ``"piecewise linear"`` (default), ``"harmonic"``, ``"zernike"``
+        or ``"fourier-bessel"``, see :func:`~torch_harmonics.filter_basis.get_filter_basis`.
     basis_norm_mode : Optional[str]
-        Mode for basis normalization
+        Normalization of the basis functions, one of ``"nodal"`` (default), ``"modal"``,
+        ``"mean"``, ``"support"``, ``"geometric"`` or ``"none"``.
     groups : Optional[int]
         Number of groups
     bias : Optional[bool]
         Whether to use bias
     theta_cutoff : Optional[float]
-        Theta cutoff for the filter basis functions
+        Angular radius of the filter support, in radians. If None (default), one node spacing
+        of ``grid_out``, see :func:`torch_harmonics.truncate_support`.
     optimized_kernel : Optional[bool]
         Whether to use the optimized kernel (if available)
     fused : Optional[bool]
         When True, recomputes the K-expanded intermediate ``(B, C, K, H, W)`` in backward
         instead of storing it: K times less activation memory for one extra sparse
         contraction. Has no effect with the torch reference.
+
+    Raises
+    ------
+    ValueError
+        On a pair of regular grids, if ``nlon_in`` is not an integer multiple of ``nlon_out``.
 
     References
     ----------
@@ -916,7 +1016,6 @@ class DiscreteContinuousConvS2(DiscreteContinuousConv):
         self.theta_cutoff = truncate_support(self.grid_out, theta_cutoff)
 
         # psi is keyed by output latitude -- output point if ragged -- and its columns index the input grid
-        self._psi_col_grid = self.grid_in
         if not self.ragged:
             self._psi_nlon = self.nlon_in
             self._contract_shape = (self.nlat_out, self.nlon_out)
@@ -927,25 +1026,6 @@ class DiscreteContinuousConvS2(DiscreteContinuousConv):
     def extra_repr(self):
         radial = "" if self.radial is None else f",\nradial={self.radial!r}"
         return f"grid_in={self.grid_in!r},\ngrid_out={self.grid_out!r}{radial},\nin_channels={self.groupsize * self.groups}, out_channels={self.weight.shape[0]}, filter_basis={self.filter_basis}, kernel_shape={self.kernel_shape}, theta_cutoff={self.theta_cutoff}, groups={self.groups}"
-
-    def _psi_coo(self):
-        precompute = _precompute_convolution_tensor_s2_ragged if self.ragged else _precompute_convolution_tensor_s2
-        idx, vals = precompute(
-            self.grid_in,
-            self.grid_out,
-            self.filter_basis,
-            theta_cutoff=self.theta_cutoff,
-            transpose_normalization=False,
-            basis_norm_mode=self.basis_norm_mode,
-            merge_quadrature=True,
-        )[:2]
-        return idx[0].contiguous(), idx[1].contiguous(), idx[2].contiguous(), vals.contiguous()
-
-    def _reference_psi(self, ker_idx, row_idx, col_idx, vals):
-        idx = torch.stack([ker_idx, row_idx, col_idx], dim=0)
-        if self.ragged:
-            return _get_psi_ragged(self.kernel_size, idx, vals, self.npoints_out, self.npoints_in)
-        return _get_psi(self.kernel_size, idx, vals, self.nlat_in, self.nlon_in, self.nlat_out, self.nlon_out)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -1019,17 +1099,25 @@ class DiscreteContinuousConvTransposeS2(DiscreteContinuousConv):
     kernel_shape : Union[int, Tuple[int], Tuple[int, int]]
         Shape of the kernel
     basis_type : Optional[str]
-        Type of the basis functions
+        Filter basis, one of ``"piecewise linear"`` (default), ``"harmonic"``, ``"zernike"``
+        or ``"fourier-bessel"``, see :func:`~torch_harmonics.filter_basis.get_filter_basis`.
     basis_norm_mode : Optional[str]
-        Mode for basis normalization
+        Normalization of the basis functions, one of ``"nodal"`` (default), ``"modal"``,
+        ``"mean"``, ``"support"``, ``"geometric"`` or ``"none"``.
     groups : Optional[int]
         Number of groups
     bias : Optional[bool]
         Whether to use bias
     theta_cutoff : Optional[float]
-        Theta cutoff for the filter basis functions
+        Angular radius of the filter support, in radians. If None (default), one node spacing
+        of ``grid_in``, see :func:`torch_harmonics.truncate_support`.
     optimized_kernel : Optional[bool]
         Whether to use the optimized kernel (if available)
+
+    Raises
+    ------
+    ValueError
+        On a pair of regular grids, if ``nlon_out`` is not an integer multiple of ``nlon_in``.
 
     References
     ----------
@@ -1073,7 +1161,6 @@ class DiscreteContinuousConvTransposeS2(DiscreteContinuousConv):
         # psi is that of the forward convolution from grid_out to grid_in, so it is keyed
         # by *input* latitude -- input point if ragged -- and its columns index the output
         # grid it scatters onto
-        self._psi_col_grid = self.grid_out
         if not self.ragged:
             self._psi_nlon = self.nlon_out
             self._contract_shape = (self.nlat_out, self.nlon_out)
@@ -1083,26 +1170,6 @@ class DiscreteContinuousConvTransposeS2(DiscreteContinuousConv):
     def extra_repr(self):
         radial = "" if self.radial is None else f",\nradial={self.radial!r}"
         return f"grid_in={self.grid_in!r},\ngrid_out={self.grid_out!r}{radial},\nin_channels={self.groupsize * self.groups}, out_channels={self.weight.shape[0]}, filter_basis={self.filter_basis}, kernel_shape={self.kernel_shape}, theta_cutoff={self.theta_cutoff}, groups={self.groups}"
-
-    def _psi_coo(self):
-        # switch in_shape and out_shape since we want the transpose convolution
-        precompute = _precompute_convolution_tensor_s2_ragged if self.ragged else _precompute_convolution_tensor_s2
-        idx, vals = precompute(
-            self.grid_out,
-            self.grid_in,
-            self.filter_basis,
-            theta_cutoff=self.theta_cutoff,
-            transpose_normalization=True,
-            basis_norm_mode=self.basis_norm_mode,
-            merge_quadrature=True,
-        )[:2]
-        return idx[0].contiguous(), idx[1].contiguous(), idx[2].contiguous(), vals.contiguous()
-
-    def _reference_psi(self, ker_idx, row_idx, col_idx, vals):
-        idx = torch.stack([ker_idx, row_idx, col_idx], dim=0)
-        if self.ragged:
-            return _get_psi_ragged(self.kernel_size, idx, vals, self.npoints_in, self.npoints_out, transposed=True)
-        return _get_psi(self.kernel_size, idx, vals, self.nlat_in, self.nlon_in, self.nlat_out, self.nlon_out, semi_transposed=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -1129,14 +1196,9 @@ class DiscreteContinuousConvTransposeS2(DiscreteContinuousConv):
 
         x = _to_flat(self, x)
 
-        # extract shape; one spatial axis on a ragged layer, two on a regular one
-        B = x.shape[0]
-        spatial = x.shape[2:]
-        x = x.reshape(B, self.groups, self.groupsize, *spatial)
-
-        # do weight multiplication
-        x = torch.einsum("bgc...,gock->bgok...", x, self._weight_r()).contiguous()
-        x = x.reshape(B, self.weight.shape[0], self.kernel_size, *spatial)
+        # do weight multiplication, (B, in_channels, *spatial) -> (B, out_channels, K, *spatial):
+        # the adjoint of the forward layer's contraction, with the weight's channel axes swapped
+        x = _weight_expansion(x, self._weight_r().transpose(1, 2))
 
         # the backend is fixed before tracing, see torch_harmonics._backend
         out = self.backend.transpose(self, x)

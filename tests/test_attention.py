@@ -29,6 +29,7 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+import contextlib
 import math
 import unittest
 import warnings
@@ -43,9 +44,9 @@ from parameterized import parameterized, parameterized_class
 from test_neighborhood import _brute_force_neighborhood
 from testutils import (
     _ProductGridAsRagged,
+    amp_ulps,
     build_psi_segments,
     compare_tensors,
-    disable_tf32,
     expand_psi_segments,
     maybe_autocast,
     param_grad_ulps,
@@ -53,10 +54,12 @@ from testutils import (
     set_seed,
 )
 from torch.library import opcheck
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from torch_harmonics import AttentionS2, HealpixGrid, NeighborhoodAttentionS2, as_grid
 from torch_harmonics.attention import backends as attention_backends
 from torch_harmonics.attention import cuda_kernels_is_available, optimized_kernels_is_available
+from torch_harmonics.attention import global_attention as global_attention_module
 from torch_harmonics.attention._layout import to_nhwc
 from torch_harmonics.attention.backends import RaggedOptimizedBackend, RaggedReferenceBackend, RegularOptimizedBackend, RegularReferenceBackend, _point_weights
 from torch_harmonics.attention.kernels_torch.attention_ragged_torch import _neighborhood_s2_attention_ragged_torch
@@ -70,6 +73,7 @@ from torch_harmonics.attention.kernels_torch.attention_regular_torch import (
     _neighborhood_s2_attention_upsample_bwd_dv_torch,
     _neighborhood_s2_attention_upsample_fwd_torch,
 )
+from torch_harmonics.attention.optimized import attention_optimized
 
 # None on a build without the kernels, where the tests that use it are skipped
 from torch_harmonics.attention.optimized.attention_optimized import _neighborhood_s2_attention_ragged_optimized
@@ -91,7 +95,6 @@ class TestNeighborhoodAttentionRegularS2(unittest.TestCase):
     """Test the neighborhood attention module (CPU/CUDA if available)."""
 
     def setUp(self):
-        disable_tf32()
         torch.manual_seed(333)
         if self.device.type == "cuda":
             torch.cuda.manual_seed(333)
@@ -794,6 +797,36 @@ class TestNeighborhoodAttentionRegularS2(unittest.TestCase):
         self.assertTrue(compare_tensors("eval disables SDPA dropout", out_a, out_b, atol=0.0, rtol=0.0, verbose=verbose))
 
     @parameterized.expand(
+        [[grid, dtype] for grid in ["equiangular", "legendre-gauss", "lobatto"] for dtype in [torch.float16, torch.bfloat16]],
+        skip_on_empty=True,
+    )
+    def test_attention_mask_survives_autocast(self, grid, dtype):
+        """Autocast casts the log-weight mask to fp16/bf16 along with the query, and the
+        softmax then sees the quadrature weights exp(mask) as they survived that rounding.
+        Unshifted, the log weights sit near log(4 pi / npoints), -8 to -9 on this 1-degree
+        grid, where bf16 rounds them in steps of 1/32 to 1/16 and fp16 in steps of 1/256 to
+        1/128. Weighted by the quadrature weights themselves, since that is how a weight's
+        error enters the attention integral, that is a quadrature error of 1.8-2.1 ULPs of
+        the autocast dtype, measured on all three grids at 1 and 0.25 degrees. Shifted to a
+        maximum of 0 it is 0.05-0.06 ULPs; the bound of 0.5 sits well clear of both.
+
+        Checked on the mask rather than through the layer's output: there the rounding of
+        q, k, v and the output to the autocast dtype is ~1 ULP on its own and hides the
+        mask's share (measured: 1.5-2.9 ULPs unshifted against 0.8-1.9 shifted)."""
+        g = as_grid(grid, nlat=181, nlon=360)
+        model = AttentionS2(grid_in=g, grid_out=g, in_channels=4, num_heads=1).to(self.device)
+        mask = model.log_point_weights.reshape(-1)
+        self.assertEqual(mask.max().item(), 0.0)
+
+        weights = g.point_weights(torch.float64).to(self.device)
+        weights = weights / weights.sum()
+        survived = torch.exp(mask.to(dtype).double())
+        survived = survived / survived.sum()
+        weighted_rel_err = (survived - weights).abs().sum().item()
+        ulps = weighted_rel_err / torch.finfo(dtype).eps
+        self.assertLess(ulps, 0.5, f"{grid}, {dtype}: quadrature error {ulps:.2f} ULPs")
+
+    @parameterized.expand(
         [
             # Format: [batch_size, channels_in, channels_out, shape, grid, atol, rtol]
             [2, 4, 4, (4, 8), "equiangular", 1e-5, 1e-4],
@@ -1125,7 +1158,7 @@ class TestNeighborhoodAttentionRegularS2(unittest.TestCase):
         Only the local CUDA kernels are exercised — the ring exchange itself (NCCL P2P) is not
         tested here. With az_size = polar_size = 1 a single ring step covers the full longitude
         and the serial scatter psi coincides with the local psi built by
-        RingUpsampleBackend.prepare (lat_lo_out = lon_lo_out = 0, no halo padding), so we can call
+        the ring backend's _scatter_arcs (lat_lo_out = lon_lo_out = 0, no halo padding), so we can call
         the kernels in single-rank mode (lon_lo_kx=0, lat_halo_start=0).
 
         opcheck only verifies the op contract (schema, fake tensors, AOT dispatch); the input
@@ -1330,7 +1363,7 @@ class TestCrossDeviceExecution(unittest.TestCase):
             qd, kd = (t.to(device).requires_grad_(True) for t in (q, kv))
             out = module(qd, kd, kd)
             out.square().sum().backward()
-            return out.detach().cpu(), qd.grad.cpu(), kd.grad.cpu()
+            return (out.detach().cpu(), qd.grad.cpu(), kd.grad.cpu()) + tuple(p.grad.cpu() for p in module.parameters())
 
         # other suites may have moved the current device, so pin it here
         with torch.cuda.device(cur):
@@ -1339,7 +1372,8 @@ class TestCrossDeviceExecution(unittest.TestCase):
             torch.cuda.synchronize(other)
             # the guard restores the current device when the op returns
             self.assertEqual(torch.cuda.current_device(), cur.index)
-        for label, g, e in zip(("output", "grad q", "grad kv"), got, expected):
+        labels = ["output", "grad q", "grad kv"] + [f"parameter grad {n}" for n, _ in ref.named_parameters()]
+        for label, g, e in zip(labels, got, expected):
             with self.subTest(what=label):
                 self.assertTrue(compare_tensors(f"{name} {label}", g, e, atol=1e-5, rtol=1e-4))
 
@@ -1353,7 +1387,6 @@ class TestKeyBias(unittest.TestCase):
     """
 
     def setUp(self):
-        disable_tf32()
         set_seed(333)
 
     _cases = [
@@ -1412,7 +1445,6 @@ class TestScale(unittest.TestCase):
     """
 
     def setUp(self):
-        disable_tf32()
         set_seed(333)
 
     _grids = [
@@ -1529,7 +1561,6 @@ class TestEmptyNeighborhood(unittest.TestCase):
     """
 
     def setUp(self):
-        disable_tf32()
         set_seed(333)
 
     @parameterized.expand(
@@ -1975,7 +2006,6 @@ class TestNeighborhoodAttentionRaggedS2(unittest.TestCase):
     """NeighborhoodAttentionS2 on HEALPix, against a dense masked-softmax oracle."""
 
     def setUp(self):
-        disable_tf32()
         set_seed(333)
 
     def _build(self, nside_in, nside_out, channels, out_channels, heads, use_qknorm, bias, theta_cutoff=None):
@@ -2138,6 +2168,15 @@ class TestNeighborhoodAttentionRaggedS2(unittest.TestCase):
         out_ref = _dense_masked_attention(model, inputs_ref["q"], inputs_ref["k"], inputs_ref["v"], unmasked)
 
         self.assertTrue(compare_tensors("output", out, out_ref, atol=atol, rtol=rtol))
+
+        # and every gradient, from the same upstream gradient
+        grad = torch.randn_like(out)
+        grads_ref = torch.autograd.grad(out_ref, list(inputs_ref.values()) + list(model.parameters()), grad_outputs=grad, retain_graph=True)
+        grads = torch.autograd.grad(out, list(inputs.values()) + list(model.parameters()), grad_outputs=grad)
+        names = list(inputs.keys()) + [name for name, _ in model.named_parameters()]
+        pg_ulps = param_grad_ulps(batch * grid.npoints, torch.float32)
+        for name, got, expected in zip(names, grads, grads_ref):
+            self.assertTrue(compare_tensors(f"grad {name}", got, expected, atol=atol, rtol=rtol, ulps=0 if name in inputs else pg_ulps), f"grad {name}")
 
     def test_the_quadrature_weights_integrate_to_the_sphere(self):
         """A constant field must integrate to the sphere's area, at every resolution."""
@@ -2452,7 +2491,6 @@ class TestAttentionS2RingGrids(unittest.TestCase):
     """
 
     def setUp(self):
-        disable_tf32()
         set_seed(333)
 
     @parameterized.expand(
@@ -2609,7 +2647,6 @@ class TestAttentionS2RingGrids(unittest.TestCase):
             raise unittest.SkipTest("FlashAttention is a CUDA kernel")
         if torch.cuda.get_device_capability(self.device) < (8, 0):
             raise unittest.SkipTest("FlashAttention needs sm_80 or newer")
-        from torch.nn.attention import SDPBackend, sdpa_kernel
 
         def run(grid):
             # fp16 and a head dim of 8: what the flash kernel accepts
@@ -2625,11 +2662,23 @@ class TestAttentionS2RingGrids(unittest.TestCase):
             run(as_grid("equiangular", nlat=8, nlon=16))
 
     def test_self_attention_on_healpix(self):
-        """One tensor bound to all three inputs takes the aliased path; it must agree with passing it three times."""
+        """One tensor bound to all three inputs takes the aliased path; it must agree with passing it three times, gradients included."""
         grid = HealpixGrid(nside=4)
         model = AttentionS2(grid_in=grid, grid_out=grid, in_channels=8, num_heads=2).to(self.device)
-        x = torch.randn(2, 8, grid.npoints, device=self.device)
-        self.assertTrue(compare_tensors("self attention", model(x), model(x, x.clone(), x.clone()), atol=1e-6, rtol=1e-5))
+        x = torch.randn(2, 8, grid.npoints, device=self.device, requires_grad=True)
+        copies = [x.detach().clone().requires_grad_() for _ in range(3)]
+        out, out_ref = model(x), model(*copies)
+        self.assertTrue(compare_tensors("output", out, out_ref, atol=1e-6, rtol=1e-5), "output")
+
+        # the aliased input's gradient is the sum of the three
+        grad = torch.randn_like(out)
+        params = list(model.parameters())
+        grads = torch.autograd.grad(out, [x] + params, grad_outputs=grad)
+        grads_ref = torch.autograd.grad(out_ref, copies + params, grad_outputs=grad)
+        self.assertTrue(compare_tensors("input grad", grads[0], sum(grads_ref[:3]), atol=1e-6, rtol=1e-5), "input grad")
+        pg_ulps = param_grad_ulps(2 * grid.npoints, torch.float32)
+        for (name, _), got, expected in zip(model.named_parameters(), grads[1:], grads_ref[3:]):
+            self.assertTrue(compare_tensors(f"parameter grad {name}", got, expected, atol=1e-6, rtol=1e-5, ulps=pg_ulps), f"parameter grad {name}")
 
     def test_ragged_shape_errors(self):
         """A ragged side takes (batch, channels, npoints); a regular-shaped tensor there is rejected, and vice versa."""
@@ -2643,6 +2692,195 @@ class TestAttentionS2RingGrids(unittest.TestCase):
             model(q, q, q)  # key/value carry the output grid's shape
         with self.assertRaises(RuntimeError):
             model(k, k, k)  # query carries the input grid's shape
+
+
+# the SDPA backend ops, forward and backward, as the profiler names them
+_SDPA_OPS = {
+    "aten::_scaled_dot_product_cudnn_attention": "cudnn",
+    "aten::_scaled_dot_product_flash_attention": "flash",
+    "aten::_scaled_dot_product_efficient_attention": "efficient",
+    "aten::_scaled_dot_product_attention_math": "math",
+}
+
+
+def _sdpa_kernels(fn):
+    """The SDPA backends ``fn`` ran, as ``(forward, backward)`` sets of names from ``_SDPA_OPS``."""
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+        fn()
+    names = {event.name for event in prof.events()}
+    forward = {kind for op, kind in _SDPA_OPS.items() if op in names}
+    backward = {kind for op, kind in _SDPA_OPS.items() if op + "_backward" in names}
+    return forward, backward
+
+
+class TestAttentionS2SdpaDispatch(unittest.TestCase):
+    """
+    With a log-weight mask, AttentionS2 asks SDPA for cuDNN's fused attention ahead of the
+    memory-efficient kernel SDPA would otherwise pick, and falls back to it wherever cuDNN
+    cannot run. Which kernel ran is read off the profiler, forward and backward.
+    """
+
+    def setUp(self):
+        if not torch.cuda.is_available():
+            raise unittest.SkipTest("the dispatch is to CUDA kernels")
+        self.device = torch.device("cuda", torch.cuda.current_device())
+        if not global_attention_module._SDPA_HAS_SET_PRIORITY:
+            raise unittest.SkipTest("this PyTorch's sdpa_kernel cannot set a priority, so the layer leaves SDPA's dispatch alone")
+        # whether cuDNN attention runs here at all (it needs sm_80 and cuDNN 9) is SDPA's to
+        # decide; ask it with a masked call of the layer's shape rather than duplicating its checks
+        q = torch.randn(1, 1, 8, 16, device=self.device, dtype=torch.bfloat16)
+        try:
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                F.scaled_dot_product_attention(q, q, q, attn_mask=torch.zeros(1, 1, 1, 8, device=self.device, dtype=torch.bfloat16))
+        except RuntimeError:
+            raise unittest.SkipTest("cuDNN attention is not available on this device")
+
+    def _model(self, grid=None, **kwargs):
+        set_seed(333)
+        grid = as_grid("equiangular", nlat=16, nlon=32) if grid is None else grid
+        kwargs = {"in_channels": 32, "num_heads": 2, **kwargs}
+        return AttentionS2(grid_in=grid, grid_out=grid, **kwargs).to(self.device)
+
+    def _run(self, model, dtype, autocast=True):
+        grid = model.grid_in
+        x = torch.randn(2, model.in_channels, *grid.shape, device=self.device, requires_grad=True)
+        if not autocast:
+            x = x.detach().to(dtype).requires_grad_()
+        with maybe_autocast(self.device.type, dtype if autocast else torch.float32):
+            out = model(x)
+        out.float().square().sum().backward()
+
+    @parameterized.expand(
+        [
+            # [name, layer kwargs, dtype, autocast, train, expected backend]
+            ["autocast bf16", {}, torch.bfloat16, True, False, "cudnn"],
+            ["autocast fp16", {}, torch.float16, True, False, "cudnn"],
+            ["half layer", {}, torch.float16, False, False, "cudnn"],
+            ["head dim 128", dict(in_channels=128, num_heads=1), torch.bfloat16, True, False, "cudnn"],
+            ["dropout, in eval", dict(drop_rate=0.1), torch.bfloat16, True, False, "cudnn"],
+            # cuDNN attention is fp16/bf16 only and has no dropout: the memory-efficient kernel, as before
+            ["fp32", {}, torch.float32, False, False, "efficient"],
+            ["dropout, training", dict(drop_rate=0.1), torch.bfloat16, True, True, "efficient"],
+        ],
+        skip_on_empty=True,
+    )
+    def test_masked_dispatch(self, name, kwargs, dtype, autocast, train, expected):
+        """The masked call runs ``expected`` forward and backward, and leaves SDPA's flags and priority as it found them."""
+        model = self._model(**kwargs)
+        if not autocast:
+            model = model.to(dtype)
+        model.train(train)
+        flags = global_attention_module._enabled_sdpa_backends()
+        priority = torch._C._get_sdp_priority_order()
+
+        forward, backward = _sdpa_kernels(lambda: self._run(model, dtype, autocast))
+
+        self.assertEqual((forward, backward), ({expected}, {expected}), name)
+        self.assertEqual(global_attention_module._enabled_sdpa_backends(), flags, f"{name}: enabled backends changed")
+        self.assertEqual(torch._C._get_sdp_priority_order(), priority, f"{name}: priority order changed")
+
+    def test_unmasked_keeps_default_dispatch(self):
+        """
+        On an equal-area grid there is no mask, and SDPA's own choice stands: the layer does
+        not reorder anything, since without a mask FlashAttention, which SDPA tries first, is
+        eligible and beats cuDNN (2.2x on GB10 at head dim 32).
+        """
+        model = self._model(grid=HealpixGrid(nside=4))
+        self.assertIsNone(model.log_point_weights)
+        with mock.patch.object(global_attention_module, "_masked_sdpa_dispatch", side_effect=AssertionError("dispatch reordered without a mask")):
+            self._run(model, torch.bfloat16)
+
+    def test_caller_restriction_holds(self):
+        """The layer reorders the backends it is allowed and never enables one the caller disabled."""
+        model = self._model()
+        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+            forward, backward = _sdpa_kernels(lambda: self._run(model, torch.bfloat16))
+            self.assertEqual(global_attention_module._enabled_sdpa_backends(), (SDPBackend.EFFICIENT_ATTENTION,))
+        self.assertEqual((forward, backward), ({"efficient"}, {"efficient"}))
+
+        # nothing to fall back to: the call fails rather than quietly taking cuDNN
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION), self.assertRaises(RuntimeError):
+            self._run(model, torch.bfloat16)
+
+    def test_without_set_priority_dispatch_is_untouched(self):
+        """Where sdpa_kernel cannot set a priority, the layer leaves SDPA's default dispatch alone."""
+        model = self._model()
+        with mock.patch.object(global_attention_module, "_SDPA_HAS_SET_PRIORITY", False):
+            forward, backward = _sdpa_kernels(lambda: self._run(model, torch.bfloat16))
+        self.assertEqual((forward, backward), ({"efficient"}, {"efficient"}))
+
+    @parameterized.expand(
+        [
+            [grid_kind, dtype, kwargs]
+            for grid_kind in ["equiangular", "legendre-gauss"]
+            for dtype in [torch.float16, torch.bfloat16]
+            for kwargs in [{}, dict(k_channels=16, out_channels=48, use_qknorm=True)]
+        ],
+        skip_on_empty=True,
+    )
+    def test_cudnn_matches_memory_efficient(self, grid_kind, dtype, kwargs, verbose=False):
+        """
+        cuDNN and the memory-efficient kernel compute the same masked attention under the same
+        autocast, so they agree to the autocast convention, amp_ulps, on the output and on the
+        input and parameter gradients. Encoding onto a different output grid, so the query and
+        key lengths differ.
+        """
+        grid_in = as_grid(grid_kind, nlat=16, nlon=32)
+        grid_out = as_grid(grid_kind, nlat=12, nlon=24)
+        set_seed(333)
+        model = AttentionS2(grid_in=grid_in, grid_out=grid_out, in_channels=32, num_heads=2, **kwargs).to(self.device)
+        q = torch.randn(2, 32, *grid_out.shape, device=self.device)
+        kv = torch.randn(2, 32, *grid_in.shape, device=self.device)
+        ograd = torch.randn(2, model.out_channels, *grid_out.shape, device=self.device)
+
+        def run():
+            inputs = [t.clone().requires_grad_() for t in (q, kv, kv)]
+            model.zero_grad()
+            with maybe_autocast(self.device.type, dtype):
+                out = model(*inputs)
+            out.backward(ograd.to(out.dtype))
+            return out, [t.grad for t in inputs], {n: p.grad.clone() for n, p in model.named_parameters()}
+
+        forward, _ = _sdpa_kernels(run)
+        self.assertEqual(forward, {"cudnn"})
+        out, input_grads, param_grads = run()
+        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+            out_ref, input_grads_ref, param_grads_ref = run()
+
+        ulps = amp_ulps(dtype)
+        self.assertTrue(compare_tensors("output", out, out_ref, atol=0, rtol=0, ulps=ulps, eps_dtype=dtype, verbose=verbose))
+        for name, grad, grad_ref in zip(("q", "k", "v"), input_grads, input_grads_ref):
+            self.assertTrue(compare_tensors(f"input grad {name}", grad, grad_ref, atol=0, rtol=0, ulps=ulps, eps_dtype=dtype, verbose=verbose))
+        pg_ulps = param_grad_ulps(2 * max(grid_in.npoints, grid_out.npoints), dtype)
+        for name, grad in param_grads.items():
+            self.assertTrue(compare_tensors(f"parameter grad {name}", grad, param_grads_ref[name], atol=0, rtol=0, ulps=pg_ulps, eps_dtype=dtype, verbose=verbose))
+
+    @requires_torch_compile
+    def test_compiled_dispatch(self):
+        """
+        Under torch.compile the backend flags are read when the graph is traced, which is also
+        when the compiled graph settles on its SDPA kernel: cuDNN, or the caller's restriction
+        if the graph is traced inside one.
+
+        ``fullgraph=True``, so that the dispatch context is part of the graph: reading the
+        flags is not traceable (dynamo rejects a torch.* call returning a bool), and a graph
+        break there would still show the expected kernel to the profiler, run eagerly.
+        """
+        model = self._model()
+        x = torch.randn(2, 32, 16, 32, device=self.device)
+
+        def run(compiled):
+            with maybe_autocast(self.device.type, torch.bfloat16):
+                compiled(x).float().sum().backward()
+
+        forward, backward = _sdpa_kernels(lambda: run(torch.compile(model, dynamic=False, fullgraph=True)))
+        self.assertEqual((forward, backward), ({"cudnn"}, {"cudnn"}))
+
+        # a second trace of the same module, which would otherwise reuse the first graph
+        torch._dynamo.reset()
+        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+            forward, backward = _sdpa_kernels(lambda: run(torch.compile(model, dynamic=False, fullgraph=True)))
+        self.assertEqual((forward, backward), ({"efficient"}, {"efficient"}))
 
 
 @parameterized_class(("device"), _devices)
@@ -2661,7 +2899,6 @@ class TestMixedGridNeighborhoodAttentionS2(unittest.TestCase):
     """
 
     def setUp(self):
-        disable_tf32()
         set_seed(333)
 
     @parameterized.expand(
@@ -2779,7 +3016,6 @@ class TestRaggedForwardCudaKernel(unittest.TestCase):
 
     def setUp(self):
         set_seed(333)
-        disable_tf32()
         self.device = torch.device("cuda")
 
     def _run_both(self, nside, batch, num_heads, channels, dtype, q_scale=1.0):
@@ -2911,7 +3147,6 @@ class TestRaggedBackwardCudaKernel(unittest.TestCase):
 
     def setUp(self):
         set_seed(444)
-        disable_tf32()
         self.device = torch.device("cuda")
 
     def _grads_from_both(self, nside, batch, num_heads, channels, dtype, q_scale=1.0):
@@ -3103,5 +3338,325 @@ class TestRaggedBackwardCudaKernel(unittest.TestCase):
                 self.assertEqual(touched, npix, f"{name}: only {touched} of {npix} input points received a gradient")
 
 
-if __name__ == "__main__":
-    unittest.main()
+# Double backward: grids for each direction the attention layer takes, as
+# (name, grid_in, grid_out). The latitude-only upsample is computed as a gather on the regular
+# path and as a scatter on the ragged one (see test_regular_and_ragged_paths_agree), so it is the
+# case where the two organizations of the sum differ most.
+_DOUBLE_BACKWARD_GRIDS = [
+    ("same", lambda: as_grid("equiangular", nlat=8, nlon=16), lambda: as_grid("equiangular", nlat=8, nlon=16)),
+    ("downsample", lambda: as_grid("equiangular", nlat=8, nlon=16), lambda: as_grid("equiangular", nlat=4, nlon=8)),
+    ("upsample", lambda: as_grid("equiangular", nlat=4, nlon=8), lambda: as_grid("equiangular", nlat=8, nlon=16)),
+    ("latitude upsample", lambda: as_grid("equiangular", nlat=4, nlon=16), lambda: as_grid("equiangular", nlat=8, nlon=16)),
+    ("healpix", lambda: HealpixGrid(nside=2), lambda: HealpixGrid(nside=2)),
+]
+
+# Error budgets in ULPs of the largest reference entry, for second-order gradients w.r.t. q, k and
+# v against the float64 ragged reference, measured on CPU at batch 2 over every grid and layer
+# variant: float32, on the optimized path and the references alike (measured: 7.4), and the
+# references in float64 (measured: 6.4). Parameter gradients are sums over batch and points and take param_grad_ulps, as in the
+# other attention tests, 64 on these grids (measured: 25.8); under autocast see
+# _double_backward_amp_ulps.
+_DOUBLE_BACKWARD_ULPS = 32
+_DOUBLE_BACKWARD_F64_ULPS = 64
+# with QK norm the normalization makes float32 less well conditioned (measured: 12.8, optimized;
+# 9.7, reference)
+_DOUBLE_BACKWARD_QKNORM_ULPS = 64
+# first-order gradients of the create_graph path, and of the compiled layer, against the eager
+# kernels', all in float32 (measured: 3.6 and 2.2)
+_FIRST_ORDER_ULPS = 16
+
+
+def _double_backward_amp_ulps(budget):
+    """
+    A budget under autocast against the float64 reference: four times amp_ulps or param_grad_ulps.
+
+    Those are calibrated for two autocast runs, which round the same operands to the autocast
+    dtype and differ by about one rounding (amp_ulps: measured up to 0.83). The float64 reference
+    rounds none, so the rounding of the operands itself counts, and it shows already at first
+    order: the first-order gradients under autocast differ from the float64 reference by up to
+    2.2 ULPs for q, k and v and 5.2 for the parameters, whose sums gather more of it (measured on
+    CPU, batch 2, every double-backward grid, fp16 and bf16). The second order adds no more
+    (measured: 2.3 and 3.5). The distributed test compares two autocast runs and keeps amp_ulps.
+    """
+    return 4.0 * budget
+
+
+# Layer variants of the second-order comparison, as layer arguments over in_channels=4 and
+# num_heads=2. QK norm takes 8 channels per head, which keeps float32 well conditioned. "kv channels"
+# gives queries and keys, values and the output three different widths (4, 8 and 6), so that
+# the pair backward cannot mix up their channel axes.
+_DOUBLE_BACKWARD_VARIANTS = {
+    "plain": {},
+    "qknorm": dict(in_channels=16, use_qknorm=True),
+    "kv channels": dict(k_channels=8, out_channels=6),
+}
+
+
+@contextlib.contextmanager
+def _record_pair_backward_dtypes():
+    """
+    Record the dtypes the create_graph path computes in and returns, as ``(inputs, gradients)`` per call,
+    and the dtypes the optimized ops are called with.
+
+    The autograd engine casts whatever a backward returns to its input's dtype, so a dtype seen at
+    the op boundary says nothing; what can go wrong is the precision the path computes in.
+    """
+    calls, op_inputs = [], set()
+    from torch_harmonics.attention.kernels_torch import attention_pairs_torch
+
+    def wrap_op(op):
+        def recorded(kw, vw, qw, *args):
+            op_inputs.update(t.dtype for t in (kw, vw, qw))
+            return op(kw, vw, qw, *args)
+
+        return recorded
+
+    def wrap(fn):
+        def recorded(kx, vx, qy, dy, *args, **kwargs):
+            grads = fn(kx, vx, qy, dy, *args, **kwargs)
+            calls.append(({t.dtype for t in (kx, vx, qy, dy)}, {g.dtype for g in grads if g is not None}))
+            return grads
+
+        return recorded
+
+    with contextlib.ExitStack() as stack:
+        for module in (attention_pairs_torch, attention_optimized):
+            stack.enter_context(mock.patch.object(module, "_attention_backward_pairs", wrap(getattr(module, "_attention_backward_pairs"))))
+        for name in ("_neighborhood_s2_attention_regular_optimized", "_neighborhood_s2_attention_ragged_optimized"):
+            stack.enter_context(mock.patch.object(attention_backends, name, wrap_op(getattr(attention_backends, name))))
+        yield calls, op_inputs
+
+
+def _as_ragged(grid):
+    """The same geometry routed down the ragged path; HEALPix already takes it."""
+    if grid.is_regular:
+        return _ProductGridAsRagged(nlat=grid.nlat, nlon=grid.nlon)
+    return grid
+
+
+@parameterized_class(("device"), _devices)
+class TestNeighborhoodAttentionDoubleBackward(unittest.TestCase):
+    """Second-order gradients through NeighborhoodAttentionS2 on every serial backend.
+
+    The oracle is the ragged torch reference in float64, on the same geometry: its backward is
+    made of differentiable torch ops, so a gradient taken with create_graph=True is correct to
+    any order. The loss mixes all output points with a matrix before a tanh, so the Hessian is
+    not diagonal, and the penalty is the squared norm of the gradients w.r.t. q, k, v and every
+    parameter, differentiated once more.
+    """
+
+    def setUp(self):
+        set_seed(333)
+
+    def _layers(self, grid_in, grid_out, optimized_kernel, dtype, **layer_kwargs):
+        """The layer under test and its float64 ragged-reference twin with identical parameters."""
+        kwargs = dict(in_channels=4, num_heads=2, use_qknorm=False)
+        kwargs.update(layer_kwargs)
+        layer = NeighborhoodAttentionS2(grid_in=grid_in, grid_out=grid_out, optimized_kernel=optimized_kernel, **kwargs).to(self.device, dtype)
+        oracle = NeighborhoodAttentionS2(grid_in=_as_ragged(grid_in), grid_out=_as_ragged(grid_out), optimized_kernel=False, **kwargs).to(self.device, torch.float64)
+        oracle.load_state_dict({name: p.to(torch.float64) for name, p in layer.state_dict().items()})
+        self.assertEqual(oracle.backend.name, "ragged-reference")
+        return layer, oracle
+
+    def _penalty_grads(self, layer, q, k, v, mix, autocast_dtype=None):
+        """d/d(q, k, v, params) of sum |dL/d(q, k, v, params)|^2, with L = sum tanh(out @ mix)."""
+        params = list(layer.parameters())
+        inputs = [q, k, v] + params
+        with maybe_autocast(self.device.type, autocast_dtype):
+            out = layer(q, k, v)
+        loss = torch.tanh(out.flatten(2).to(mix.dtype) @ mix).sum()
+        grads = torch.autograd.grad(loss, inputs, create_graph=True)
+        penalty = sum((g * g).sum() for g in grads)
+        return torch.autograd.grad(penalty, inputs)
+
+    def _inputs(self, layer, grid_in, grid_out, dtype, channels=4, batch=2):
+        """q on the output grid and k, v on the input grid, shaped as the layer expects.
+
+        A batch of two, so that a mix-up of batch and heads, which the backwards fold together,
+        shows up.
+        """
+        q = torch.randn(batch, channels, *grid_out.shape, device=self.device, dtype=dtype)
+        k = torch.randn(batch, channels, *grid_in.shape, device=self.device, dtype=dtype)
+        v = torch.randn(batch, channels, *grid_in.shape, device=self.device, dtype=dtype)
+        n = math.prod(grid_out.shape)
+        mix = torch.randn(n, n, device=self.device, dtype=torch.float64) / n**0.5
+        return q, k, v, mix
+
+    def _oracle_grads(self, oracle, q, k, v, mix):
+        """The oracle's second-order gradients, reshaped to the layer's input shapes."""
+        flat = [t.detach().flatten(2).to(torch.float64).requires_grad_(True) for t in (q, k, v)]
+        grads = self._penalty_grads(oracle, *flat, mix)
+        return [g.reshape(t.shape) for g, t in zip(grads[:3], (q, k, v))] + list(grads[3:])
+
+    def _param_ulps(self, q, grid_in, grid_out, dtype):
+        """param_grad_ulps for the batch and grids, as the other attention tests take it."""
+        return param_grad_ulps(q.shape[0] * max(grid_in.npoints, grid_out.npoints), dtype)
+
+    def _check(self, name, got, expected, ulps, verbose):
+        ok = compare_tensors(name, got.to(torch.float64), expected, atol=0.0, rtol=0.0, ulps=ulps, eps_dtype=got.dtype, verbose=verbose)
+        self.assertTrue(ok, f"{name}: second-order gradient differs from the ragged reference")
+
+    @parameterized.expand(
+        [
+            [name, gi, go, optimized, dtype, variant]
+            for name, gi, go in _DOUBLE_BACKWARD_GRIDS
+            # the optimized kernels compute in float32; the references in float32 and float64
+            for optimized, dtype in ((True, torch.float32), (False, torch.float32), (False, torch.float64))
+            for variant in _DOUBLE_BACKWARD_VARIANTS
+        ],
+        skip_on_empty=True,
+    )
+    def test_second_order_matches_ragged_reference(self, name, grid_in, grid_out, optimized_kernel, dtype, variant, verbose=False):
+        """Second-order gradients w.r.t. q, k, v and the parameters equal the ragged reference's, for each backend, dtype and layer variant."""
+        if optimized_kernel and not optimized_kernels_is_available():
+            raise unittest.SkipTest("optimized kernels are not available")
+        grid_in, grid_out = grid_in(), grid_out()
+        layer_kwargs = _DOUBLE_BACKWARD_VARIANTS[variant]
+        layer, oracle = self._layers(grid_in, grid_out, optimized_kernel, dtype, **layer_kwargs)
+        self.assertEqual(layer.backend.reference, not optimized_kernel, f"{layer.backend.name} is not the backend asked for")
+        q, k, v, mix = self._inputs(layer, grid_in, grid_out, dtype, channels=layer.in_channels)
+        if dtype == torch.float64:
+            ulps = _DOUBLE_BACKWARD_F64_ULPS
+        else:
+            ulps = _DOUBLE_BACKWARD_QKNORM_ULPS if layer_kwargs.get("use_qknorm") else _DOUBLE_BACKWARD_ULPS
+
+        got = self._penalty_grads(layer, *(t.clone().requires_grad_(True) for t in (q, k, v)), mix)
+        expected = self._oracle_grads(oracle, q, k, v, mix)
+
+        pg_ulps = self._param_ulps(q, grid_in, grid_out, dtype)
+        names = ["q", "k", "v"] + [n for n, _ in layer.named_parameters()]
+        for i, (n, g, e) in enumerate(zip(names, got, expected)):
+            with self.subTest(backend=layer.backend.name, gradient=n):
+                self._check(n, g, e, ulps if i < 3 else pg_ulps, verbose)
+
+    @parameterized.expand([[name, gi, go] for name, gi, go in _DOUBLE_BACKWARD_GRIDS], skip_on_empty=True)
+    def test_create_graph_keeps_first_order(self, name, grid_in, grid_out, verbose=False):
+        """The create_graph backward gives the same first-order gradients as the plain one."""
+        if not optimized_kernels_is_available():
+            raise unittest.SkipTest("optimized kernels are not available")
+        grid_in, grid_out = grid_in(), grid_out()
+        layer, _ = self._layers(grid_in, grid_out, True, torch.float32)
+        q, k, v, _ = self._inputs(layer, grid_in, grid_out, torch.float32)
+        inputs = [t.clone().requires_grad_(True) for t in (q, k, v)]
+        out = layer(*inputs)
+        grad = torch.randn_like(out)
+        plain = torch.autograd.grad(out, inputs, grad)
+        graphed = torch.autograd.grad(layer(*inputs), inputs, grad, create_graph=True)
+        for n, g, p in zip("qkv", graphed, plain):
+            with self.subTest(gradient=n):
+                self.assertTrue(compare_tensors(f"{n} grad", g.detach(), p, atol=0.0, rtol=0.0, ulps=_FIRST_ORDER_ULPS, verbose=verbose))
+
+    @parameterized.expand([[name, gi, go] for name, gi, go in _DOUBLE_BACKWARD_GRIDS], skip_on_empty=True)
+    def test_gradgradcheck_reference(self, name, grid_in, grid_out, verbose=False):
+        """gradgradcheck in float64 on the reference backend the layer selects for float64."""
+        grid_in, grid_out = grid_in(), grid_out()
+        layer = NeighborhoodAttentionS2(grid_in=grid_in, grid_out=grid_out, in_channels=2, num_heads=1).to(self.device, torch.float64)
+        self.assertTrue(layer.backend.reference)
+        q = torch.randn(2, 2, *grid_out.shape, device=self.device, dtype=torch.float64, requires_grad=True)
+        k = torch.randn(2, 2, *grid_in.shape, device=self.device, dtype=torch.float64, requires_grad=True)
+        v = torch.randn(2, 2, *grid_in.shape, device=self.device, dtype=torch.float64, requires_grad=True)
+        # fast_mode: the references loop over points in Python, and the full Jacobian would
+        # re-run them once per input entry
+        self.assertTrue(torch.autograd.gradgradcheck(layer, (q, k, v), fast_mode=True, nondet_tol=1e-12))
+
+    @parameterized.expand(
+        [[name, gi, go, dt] for name, gi, go in _DOUBLE_BACKWARD_GRIDS for dt in (torch.float16, torch.bfloat16)],
+        skip_on_empty=True,
+    )
+    def test_second_order_under_autocast(self, name, grid_in, grid_out, autocast_dtype, verbose=False):
+        """Under maybe_autocast the second-order gradients keep the inputs' dtype and match the reference."""
+        if not optimized_kernels_is_available():
+            raise unittest.SkipTest("optimized kernels are not available")
+        grid_in, grid_out = grid_in(), grid_out()
+        layer, oracle = self._layers(grid_in, grid_out, True, torch.float32)
+        q, k, v, mix = self._inputs(layer, grid_in, grid_out, torch.float32)
+
+        with _record_pair_backward_dtypes() as (calls, op_inputs):
+            got = self._penalty_grads(layer, *(t.clone().requires_grad_(True) for t in (q, k, v)), mix, autocast_dtype=autocast_dtype)
+        expected = self._oracle_grads(oracle, q, k, v, mix)
+
+        # the op runs in the autocast dtype, but the differentiable backward computes in float32
+        self.assertEqual(op_inputs, {autocast_dtype}, f"the op ran in {op_inputs}, not the autocast dtype")
+        self.assertTrue(calls, "create_graph did not reach the differentiable backward")
+        for inputs, grads in calls:
+            self.assertEqual(inputs, {torch.float32}, f"the differentiable backward computed in {inputs}, not float32")
+            self.assertEqual(grads, {torch.float32}, f"the differentiable backward returned {grads}, not float32")
+
+        ulps = _double_backward_amp_ulps(amp_ulps(autocast_dtype))
+        pg_ulps = _double_backward_amp_ulps(self._param_ulps(q, grid_in, grid_out, autocast_dtype))
+        names = ["q", "k", "v"] + [n for n, _ in layer.named_parameters()]
+        for i, (n, g, e) in enumerate(zip(names, got, expected)):
+            with self.subTest(gradient=n):
+                self.assertTrue(torch.isfinite(g).all(), f"{n}: non-finite second-order gradient under autocast")
+                ok = compare_tensors(n, g.to(torch.float64), e, atol=0.0, rtol=0.0, ulps=ulps if i < 3 else pg_ulps, eps_dtype=autocast_dtype, verbose=verbose)
+                self.assertTrue(ok, f"{n}: second-order gradient under autocast differs from the ragged reference")
+
+    @parameterized.expand(
+        [
+            # name, grid_in, grid_out, cutoff in units of the input node spacing
+            ["healpix", lambda: HealpixGrid(nside=2), lambda: HealpixGrid(nside=8), 0.38],
+            ["regular upsample", lambda: as_grid("equiangular", nlat=4, nlon=8), lambda: as_grid("equiangular", nlat=16, nlon=32), 0.25],
+        ],
+        skip_on_empty=True,
+    )
+    def test_second_order_with_empty_neighbourhoods(self, name, grid_in, grid_out, cutoff, verbose=False):
+        """Output points without neighbours give finite second-order gradients equal to the ragged reference's (see TestEmptyNeighborhood)."""
+        if not optimized_kernels_is_available():
+            raise unittest.SkipTest("optimized kernels are not available")
+        grid_in, grid_out = grid_in(), grid_out()
+        layer, oracle = self._layers(grid_in, grid_out, True, torch.float32, theta_cutoff=cutoff * grid_in.max_node_spacing)
+        # empty rows next to rows with several neighbours: with one neighbour the softmax is constant
+        # and its second-order gradients vanish, which would leave nothing to compare
+        _, roff_idx = precompute_neighborhood_csr_s2(grid_in, grid_out, layer.theta_cutoff)
+        counts = roff_idx[1:] - roff_idx[:-1]
+        self.assertTrue(bool((counts == 0).any()) and bool((counts >= 2).any()), f"{name}: {int((counts == 0).sum())} empty, {int((counts >= 2).sum())} multi-neighbour rows")
+        q, k, v, mix = self._inputs(layer, grid_in, grid_out, torch.float32)
+
+        # anomaly detection rejects a NaN in any intermediate gradient, also one masked out later
+        with torch.autograd.detect_anomaly():
+            got = self._penalty_grads(layer, *(t.clone().requires_grad_(True) for t in (q, k, v)), mix)
+        expected = self._oracle_grads(oracle, q, k, v, mix)
+
+        pg_ulps = self._param_ulps(q, grid_in, grid_out, torch.float32)
+        names = ["q", "k", "v"] + [n for n, _ in layer.named_parameters()]
+        for i, (n, g, e) in enumerate(zip(names, got, expected)):
+            with self.subTest(gradient=n):
+                self.assertTrue(torch.isfinite(g).all(), f"{n}: non-finite second-order gradient")
+                self._check(n, g, e, _DOUBLE_BACKWARD_ULPS if i < 3 else pg_ulps, verbose)
+
+    @parameterized.expand([[name, gi, go] for name, gi, go in _DOUBLE_BACKWARD_GRIDS if name in ("same", "healpix")], skip_on_empty=True)
+    @requires_torch_compile
+    def test_compiled_first_order_keeps_the_kernels(self, name, grid_in, grid_out, verbose=False):
+        """Compiled first order never reaches the pair path and gives the eager gradients; eager create_graph does reach it."""
+        if not optimized_kernels_is_available():
+            raise unittest.SkipTest("optimized kernels are not available")
+        grid_in, grid_out = grid_in(), grid_out()
+        layer, _ = self._layers(grid_in, grid_out, True, torch.float32)
+        q, k, v, _ = self._inputs(layer, grid_in, grid_out, torch.float32)
+        inputs = [t.clone().requires_grad_(True) for t in (q, k, v)]
+
+        calls = []
+
+        def counted(fn):
+            def wrapper(*args, **kwargs):
+                calls.append(fn.__name__)
+                return fn(*args, **kwargs)
+
+            return wrapper
+
+        with contextlib.ExitStack() as stack:
+            for fn in ("_attention_backward_pairs", "_regular_attention_backward_pairs"):
+                stack.enter_context(mock.patch.object(attention_optimized, fn, counted(getattr(attention_optimized, fn))))
+
+            out = layer(*inputs)
+            grad = torch.randn_like(out)
+            eager = torch.autograd.grad(out, inputs, grad)
+            compiled = torch.autograd.grad(torch.compile(layer, backend="aot_eager", dynamic=False)(*inputs), inputs, grad)
+            self.assertEqual(calls, [], "first order went through the pair path")
+
+            torch.autograd.grad(layer(*inputs), inputs, grad, create_graph=True)
+            self.assertTrue(calls, "create_graph did not reach the pair path, so the check above proves nothing")
+
+        for n, c, e in zip("qkv", compiled, eager):
+            with self.subTest(gradient=n):
+                self.assertTrue(compare_tensors(f"{n} grad", c, e, atol=0.0, rtol=0.0, ulps=_FIRST_ORDER_ULPS, verbose=verbose))

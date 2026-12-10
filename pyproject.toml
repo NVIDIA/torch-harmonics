@@ -31,7 +31,7 @@ license = { file = "LICENSE.txt" }
 requires-python = ">=3.11"
 
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -69,6 +69,10 @@ dev = [
     "coverage>=6.5.0",
     "parameterized",
     "scipy>=1.9.0",
+    # independent reference for the HEALPix SHT tests (tests/test_sht.py). An exact
+    # pin rather than a commit: PyPI rejects direct URL dependencies in extras, and a released
+    # version is immutable on PyPI, so the reference cannot move under us either way.
+    "healpy==1.20.1",
     "pre-commit>=4.0.0",
     "black>=24.0.0",
     "ruff>=0.4.0",

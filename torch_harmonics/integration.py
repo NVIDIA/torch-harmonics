@@ -29,6 +29,12 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""Integration of fields over the sphere.
+
+:class:`QuadratureS2` integrates over :math:`S^2` with a grid's quadrature weights, and
+:class:`QuadratureVolume` over the volume of a spherical product grid.
+"""
+
 # Integration of scalar fields over the sphere.
 #
 # This module sits above torch_harmonics.grid: it consumes a grid descriptor rather
@@ -125,7 +131,7 @@ class QuadratureS2(nn.Module):
     >>> grid = th.as_grid("legendre-gauss", nlat=128, nlon=256)
     >>> quad = th.QuadratureS2(grid)
     >>> ones = torch.ones(1, 1, grid.nlat, grid.nlon)
-    >>> round(quad(ones).item(), 5)  # ≈ 4π; the weights buffer is float32
+    >>> round(quad(ones).item(), 5)  # ≈ 4π; float64 weights, cast to float32 for this input
     12.56637
 
     Compute the spherical mean of a field:
@@ -198,7 +204,9 @@ class QuadratureS2(nn.Module):
         Returns
         -------
         torch.Tensor
-            Integral of shape ``(...)`` (the input with its spatial axes reduced).
+            Integral of shape ``(...)`` (the input with its spatial axes reduced); on a
+            :class:`~torch_harmonics.radial.SphericalProductGrid`, ``(..., nr)``, one integral
+            per shell.
         """
         # the weights broadcast against x, so a size-1 spatial axis would integrate silently
         check_field(x, self.grid, radial=self.radial)

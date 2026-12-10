@@ -109,7 +109,7 @@ class Stanford2D3DSDownloader:
         Base URL for downloading the dataset, by default DEFAULT_BASE_URL
     local_dir : str, optional
         Local directory to store downloaded files, by default "data"
-    checksums : dict, optional
+    checksums : dict of str to str, optional
         Mapping of filename to expected SHA-256 checksum, by default DEFAULT_TAR_FILE_CHECKSUMS.
         Pass a custom mapping when downloading from a mirror, or None to disable verification.
     max_workers : int, optional
@@ -126,13 +126,7 @@ class Stanford2D3DSDownloader:
     Archives already present in ``local_dir`` are verified and extracted rather than
     downloaded again, so they can also be fetched by other means first, e.g. with
     ``curl -Z --parallel-max 4 -C - -O -L <base_url>/area_{1,2,3,4,5a,5b,6}_no_xyz.tar``.
-
-    Returns
-    -------
-    data_folders : list
-        List of extracted directory names
-    class_labels : list
-        List of semantic class labels
+    Use :meth:`prepare_dataset` to download and convert in one step.
 
     References
     ----------
@@ -292,18 +286,21 @@ class Stanford2D3DSDownloader:
 
     def download_dataset(self, file_extracted_directory_pairs=DEFAULT_TAR_FILE_PAIRS):
         """
-        Download and extract the complete dataset.
+        Download, verify and extract the dataset archives, and fetch the semantic label list.
+
+        Archives whose extracted folder already exists in ``local_dir`` are skipped. Each archive is deleted after extraction.
 
         Parameters
         ----------
-        file_extracted_directory_pairs : list, optional
-            List of (filename, extracted_folder_name) pairs, by default DEFAULT_TAR_FILE_PAIRS
+        file_extracted_directory_pairs : list of tuple of str, optional
+            List of ``(tar_filename, extracted_folder_name)`` pairs, by default DEFAULT_TAR_FILE_PAIRS
 
         Returns
         -------
-        tuple
-            (data_folders, class_labels) where data_folders is a list of extracted directory names
-            and class_labels is the semantic label mapping
+        data_folders : list of str
+            Names of the extracted directories, relative to ``local_dir``, in the order of ``file_extracted_directory_pairs``
+        class_labels : list of str
+            Semantic labels from the dataset's ``semantic_labels.json``, indexed by the RGB-encoded label id
         """
         from concurrent.futures import ThreadPoolExecutor
 
@@ -391,12 +388,16 @@ class Stanford2D3DSDownloader:
         """
         Convert the downloaded dataset to HDF5 format for efficient loading.
 
+        The file holds the RGB panoramas ``rgb`` (float32, ``(N, C, H, W)`` with values in ``[0, 1]``, ``C = 3`` if the alpha channel is removed), the class indices ``semantic``
+        (int64, ``(N, H, W)``), the depth ``depth`` (float32, ``(N, H, W)``, raw 16-bit values divided by 65536), the sorted class names ``class_labels``, the source
+        file paths, quadrature-weighted statistics of RGB and depth, and the area-weighted class histogram averaged over samples.
+
         Parameters
         ----------
-        data_folders : list
-            List of extracted data folder names
-        class_labels : list
-            List of semantic class labels
+        data_folders : list of str
+            Extracted data folder names, relative to ``local_dir``
+        class_labels : list of str
+            Semantic labels as returned by :meth:`download_dataset`. Labels are reduced to their class name (the part before the first ``"_"``).
         rgb_path : str, optional
             Relative path to RGB images within each data folder, by default "pano/rgb"
         semantic_path : str, optional
@@ -404,18 +405,23 @@ class Stanford2D3DSDownloader:
         depth_path : str, optional
             Relative path to depth images within each data folder, by default "pano/depth"
         output_filename : str, optional
-            Suffix for semantic label files, by default "semantic"
+            Suffix of the semantic label files, which are named ``<prefix>_<output_filename>.png``, by default "semantic"
         dataset_file : str, optional
-            Output HDF5 filename, by default "stanford_2d3ds_dataset.h5"
+            Output HDF5 filename, created in ``local_dir``, by default "stanford_2d3ds_dataset.h5"
         downsampling_factor : int, optional
-            Factor by which to downsample images, by default 16
+            Factor by which height and width are divided (integer division), by default 16
         remove_alpha_channel : bool, optional
-            Whether to remove alpha channel from RGB images, by default True
+            Whether to composite the RGB images onto a white background and drop the alpha channel, by default True
 
         Returns
         -------
         str
             Path to the created HDF5 dataset file
+
+        Raises
+        ------
+        ValueError
+            If no complete (rgb, semantic, depth) sample is found.
         """
         converted_dataset_path = os.path.join(self.local_dir, dataset_file)
 
@@ -534,7 +540,7 @@ class Stanford2D3DSDownloader:
                 tmp_max = np.max(r_data, axis=(1, 2))
                 # mean/var
                 tmp_mean = np.sum(r_data * quad_weights[np.newaxis, :, :], axis=(1, 2))
-                tmp_m2 = np.sum(np.square(r_data - tmp_mean[:, np.newaxis, np.newaxis]) * quad_weights[np.newaxis, :, :])
+                tmp_m2 = np.sum(np.square(r_data - tmp_mean[:, np.newaxis, np.newaxis]) * quad_weights[np.newaxis, :, :], axis=(1, 2))
                 if count == 0:
                     # min/max
                     min_vals = tmp_min
@@ -545,7 +551,7 @@ class Stanford2D3DSDownloader:
                 else:
                     # min/max
                     min_vals = np.minimum(min_vals, tmp_min)
-                    max_vals = np.minimum(max_vals, tmp_max)
+                    max_vals = np.maximum(max_vals, tmp_max)
                     # mean/var
                     delta = tmp_mean - mean_vals
                     mean_vals += delta / float(count + 1)
@@ -572,9 +578,10 @@ class Stanford2D3DSDownloader:
 
                 if downsampling_factor != 1:
                     dep = dep.resize(size=(img_shape[1], img_shape[0]), resample=Image.NEAREST)
-                dep_data = np.array(dep)
+                # the depth as stored, the raw 16-bit values divided by 65536; the statistics below are of it
+                dep_data = np.array(dep) / 65536.0
 
-                depth_data[count, ...] = dep_data[...] / 65536.0
+                depth_data[count, ...] = dep_data[...]
 
                 # compute stats -> depth
                 # min/max
@@ -590,7 +597,7 @@ class Stanford2D3DSDownloader:
                     m2_vals_depth = tmp_m2_depth
                 else:
                     min_vals_depth = np.minimum(min_vals_depth, tmp_min_depth)
-                    max_vals_depth = np.minimum(max_vals_depth, tmp_max_depth)
+                    max_vals_depth = np.maximum(max_vals_depth, tmp_max_depth)
                     delta = tmp_mean_depth - mean_vals_depth
                     mean_vals_depth += delta / float(count + 1)
                     m2_vals_depth += tmp_m2_depth + delta * delta * float(count / (count + 1))
@@ -620,6 +627,30 @@ class Stanford2D3DSDownloader:
         return converted_dataset_path
 
     def prepare_dataset(self, file_extracted_directory_pairs=DEFAULT_TAR_FILE_PAIRS, dataset_file: str = "stanford_2d3ds_dataset.h5", downsampling_factor: int = 16):
+        """
+        Download and convert the dataset, unless the HDF5 file already exists.
+
+        Runs :meth:`download_dataset` followed by :meth:`convert_dataset`. If ``local_dir/dataset_file`` exists, nothing is downloaded or converted.
+
+        Parameters
+        ----------
+        file_extracted_directory_pairs : list of tuple of str, optional
+            List of ``(tar_filename, extracted_folder_name)`` pairs, by default DEFAULT_TAR_FILE_PAIRS
+        dataset_file : str, optional
+            HDF5 filename in ``local_dir``, by default "stanford_2d3ds_dataset.h5"
+        downsampling_factor : int, optional
+            Factor by which height and width are divided, by default 16
+
+        Returns
+        -------
+        str
+            Path to the HDF5 dataset file
+
+        Raises
+        ------
+        ImportError
+            If the download is needed and ``requests`` (part of the ``2d3ds`` extras) is not installed.
+        """
 
         converted_dataset_path = os.path.join(self.local_dir, dataset_file)
         if os.path.exists(converted_dataset_path):
@@ -645,19 +676,18 @@ class StanfordSegmentationDataset(Dataset):
     """
     Spherical segmentation dataset from :cite:`Armeni2017`.
 
+    Reads the HDF5 file written by :meth:`Stanford2D3DSDownloader.convert_dataset`. Each item is a pair ``(rgb, semantic)`` of numpy arrays: the RGB input of shape
+    ``input_shape`` and the integer class indices of shape ``target_shape``. Class indices outside ``[0, num_classes)`` are set to -100. With :meth:`set_return_index`, items
+    are ``(rgb, semantic, index)``.
+
     Parameters
     ----------
     dataset_file : str
         Path to the HDF5 dataset file
     ignore_alpha_channel : bool, optional
-        Whether to ignore the alpha channel in the RGB images, by default True
+        Whether to return only the first three (RGB) input channels, by default True
     exclude_polar_fraction : float, optional
-        Fraction of polar points to exclude, by default 0.0
-
-    Returns
-    -------
-    StanfordSegmentationDataset
-        Dataset object
+        Fraction of latitude rows at each pole whose targets are set to -100 (ignored), by default 0
 
     References
     ----------
@@ -708,26 +738,56 @@ class StanfordSegmentationDataset(Dataset):
 
     @property
     def target_shape(self):
+        """tuple of int: Shape ``(nlat, nlon)`` of a target."""
         return self.img_seg
 
     @property
     def input_shape(self):
+        """tuple of int: Shape ``(channels, nlat, nlon)`` of an input."""
         return self.img_rgb
 
     def set_return_index(self, return_index: bool):
+        """
+        Set whether items include their index, ``(rgb, semantic, index)`` instead of ``(rgb, semantic)``.
+
+        Parameters
+        ----------
+        return_index : bool
+            New value of the attribute
+        """
         self.return_index = return_index
 
     def get_img_filepath(self, idx: int):
+        """
+        Return the source path of the RGB image of a sample.
+
+        Parameters
+        ----------
+        idx : int
+            Sample index
+
+        Returns
+        -------
+        bytes or str
+            Path as recorded in the HDF5 file at conversion time
+        """
         return self.img_filepath[idx]
 
     def get_tar_filepath(self, idx: int):
-        return self.tar_filepath[idx]
+        """
+        Return the source path of the semantic label image of a sample.
 
-    def _id_to_class(self, class_id):
-        if class_id > self.num_classes:
-            print("WARNING: ID > number of classes!")
-            return None
-        return self.segmentation_classes[class_id]
+        Parameters
+        ----------
+        idx : int
+            Sample index
+
+        Returns
+        -------
+        bytes or str
+            Path as recorded in the HDF5 file at conversion time
+        """
+        return self.tar_filepath[idx]
 
     def _mask_invalid(self, tar):
         return np.where(tar >= self.num_classes, -100, tar)
@@ -743,6 +803,7 @@ class StanfordSegmentationDataset(Dataset):
         self.semantic = self.h5file["semantic"]
 
     def reset(self):
+        """Close the HDF5 file, if open. It is reopened on the next item access, e.g. in a new worker process."""
         self.rgb = None
         self.semantic = None
         if self.h5file is not None:
@@ -767,16 +828,41 @@ class StanfordSegmentationDataset(Dataset):
                 sem[0:hcut, :] = -100
                 sem[-hcut:, :] = -100
 
+        if self.return_index:
+            return rgb, sem, idx
         return rgb, sem
 
 
 class StanfordDatasetSubset(Subset):
+    """
+    Subset of a Stanford 2D-3D-S dataset that can also return the sample index.
+
+    Items are ``(input, target)``, or ``(input, target, index)`` if ``return_index`` is set, where ``index`` is the index into the underlying dataset.
+
+    Parameters
+    ----------
+    dataset : torch.utils.data.Dataset
+        Underlying dataset, e.g. :class:`StanfordSegmentationDataset` or :class:`StanfordDepthDataset`
+    indices : sequence of int
+        Indices of the underlying dataset that make up the subset
+    return_index : bool, optional
+        Whether items include the index into the underlying dataset, by default False
+    """
+
     def __init__(self, dataset, indices, return_index=False):
         super().__init__(dataset, indices)
         self.return_index = return_index
         self.dataset = dataset
 
     def set_return_index(self, value):
+        """
+        Set whether items include the index into the underlying dataset.
+
+        Parameters
+        ----------
+        value : bool
+            New value of ``return_index``
+        """
         self.return_index = value
 
     def __getitem__(self, index):
@@ -792,18 +878,21 @@ class StanfordDatasetSubset(Subset):
 
 class StanfordDepthDataset(Dataset):
     """
-    Spherical segmentation dataset from :cite:`Armeni2017`.
+    Spherical depth estimation dataset from :cite:`Armeni2017`.
+
+    Reads the HDF5 file written by :meth:`Stanford2D3DSDownloader.convert_dataset`. Each item is a pair ``(rgb, depth)`` of numpy arrays: the RGB input of shape
+    ``input_shape`` and the depth of shape ``target_shape``. Invalid depth, i.e. points at the maximum depth value of the sample, is set to 0.
 
     Parameters
     ----------
     dataset_file : str
         Path to the HDF5 dataset file
     ignore_alpha_channel : bool, optional
-        Whether to ignore the alpha channel in the RGB images, by default True
+        Whether to return only the first three (RGB) input channels, by default True
     log_depth : bool, optional
-        Whether to log the depth values, by default False
+        Whether to return ``log(1 + depth)`` instead of the depth, by default False
     exclude_polar_fraction : float, optional
-        Fraction of polar points to exclude, by default 0.0
+        Fraction of latitude rows at each pole whose depth is set to 0 (invalid), by default 0.0
 
     References
     ----------
@@ -842,10 +931,12 @@ class StanfordDepthDataset(Dataset):
 
     @property
     def target_shape(self):
+        """tuple of int: Shape ``(nlat, nlon)`` of a target."""
         return self.img_depth
 
     @property
     def input_shape(self):
+        """tuple of int: Shape ``(channels, nlat, nlon)`` of an input."""
         return self.img_rgb
 
     def __len__(self):
@@ -859,6 +950,7 @@ class StanfordDepthDataset(Dataset):
         self.depth = self.h5file["depth"]
 
     def reset(self):
+        """Close the HDF5 file, if open. It is reopened on the next item access, e.g. in a new worker process."""
         self.rgb = None
         self.depth = None
         if self.h5file is not None:
@@ -895,8 +987,24 @@ class StanfordDepthDataset(Dataset):
 
 def compute_stats_s2(dataset: Dataset, normalize_target: bool = False):
     """
-    Compute stats using parallel welford reduction and quadrature on the sphere.
-    The parallel welford reduction follows this article (parallel algorithm): https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance
+    Compute per-channel means and standard deviations of a dataset on the sphere.
+
+    Per-sample means and variances are integrated with the normalized quadrature weights of an equiangular grid matching the input resolution and combined
+    across samples with the parallel Welford algorithm (https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance).
+
+    Parameters
+    ----------
+    dataset : torch.utils.data.Dataset
+        Dataset whose items are ``(inp, tar)`` with ``inp`` of shape ``(channels, nlat, nlon)``, e.g. :class:`StanfordSegmentationDataset`.
+    normalize_target : bool, optional
+        Whether to compute statistics of the target as well, by default False. Target points equal to 0 are treated as invalid and excluded, as in
+        :class:`StanfordDepthDataset`.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        ``(inp_means, inp_stds)`` of shape ``(channels,)``, float32. With ``normalize_target``, followed by ``(tar_means, tar_stds)``, of shape ``(1,)`` for a
+        target of shape ``(nlat, nlon)``.
     """
 
     nexamples = len(dataset)

@@ -29,11 +29,10 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
-import math
 import warnings
 from typing import Optional
 
-from torch_harmonics.grid import PointSetS2, RegularGridS2, SpectralGrid, require_point_set, require_regular_grid
+from torch_harmonics.grid import GridS2, PointSetS2, RegularGridS2, SpectralGrid, require_grid, require_point_set
 
 
 def _warn_if_not_spectrally_accurate(grid: RegularGridS2) -> None:
@@ -61,9 +60,9 @@ def _warn_if_not_spectrally_accurate(grid: RegularGridS2) -> None:
     )
 
 
-def truncate_sht(grid: RegularGridS2, lmax: Optional[int] = None, mmax: Optional[int] = None, lmmax: Optional[int] = None) -> SpectralGrid:
+def truncate_sht(grid: GridS2, lmax: Optional[int] = None, mmax: Optional[int] = None, lmmax: Optional[int] = None) -> SpectralGrid:
     r"""
-    Resolve the three non-inclusive spectral bounds of a regular-grid SHT.
+    Resolve the three non-inclusive spectral bounds of an SHT.
 
     The default latitude bound follows the quadrature table below. The
     trapezoidal grid uses the equiangular default, although its quadrature is
@@ -97,9 +96,20 @@ def truncate_sht(grid: RegularGridS2, lmax: Optional[int] = None, mmax: Optional
          - No
          - :math:`N_\theta` for odd and :math:`N_\theta - 1` for even
          - :math:`\lceil N_\theta / 2 \rceil`
+       * - ``"healpix"``
+         - No
+         - none (analysis is approximate)
+         - :math:`2 N_{side}`
 
     On the trapezoidal grid, only the constant mode (``lmax=1``) is recovered
     exactly. Its default bound does not guarantee accurate SHT round trips.
+
+    HEALPix has no exact quadrature degree, so its default is
+    :attr:`~torch_harmonics.healpix.HealpixGrid.default_sht_degree`, where its
+    approximate analysis is well conditioned, and both bounds may be raised to
+    :math:`3 N_{side}`. Its rings differ in length, so the longitudinal bounds below,
+    stated for :math:`N_\lambda` longitudes, do not apply to it; it declares
+    :attr:`~torch_harmonics.healpix.HealpixGrid.max_azimuthal_order` itself.
 
     The default longitudinal truncation is the largest order whose complex
     coefficient the uniform longitude grid determines:
@@ -120,16 +130,19 @@ def truncate_sht(grid: RegularGridS2, lmax: Optional[int] = None, mmax: Optional
     :math:`l-m` bandwidth unrestricted; ``lmmax=mmax`` gives the classical
     rhomboidal case when ``lmax`` does not clip it.
 
-    The default bounds use :attr:`~torch_harmonics.grid.PointSetS2.max_exact_degree`
-    and :attr:`~torch_harmonics.grid.RegularGridS2.max_azimuthal_order`.
+    The default bounds use :attr:`~torch_harmonics.grid.PointSetS2.default_sht_degree`
+    (:attr:`~torch_harmonics.grid.PointSetS2.max_exact_degree` on every grid with an exact
+    quadrature) and :attr:`~torch_harmonics.grid.RegularGridS2.max_azimuthal_order`.
     Forward transforms validate degree against ``max_recoverable_degree``;
     inverse transforms use the same resolved bounds but can synthesize higher
     degrees when both bounds are explicit.
 
     Parameters
     ----------
-    grid : RegularGridS2
-        Descriptor of the spatial grid the transform operates on.
+    grid : GridS2
+        Descriptor of the spatial grid the transform operates on: a
+        :class:`~torch_harmonics.grid.RegularGridS2` or a
+        :class:`~torch_harmonics.healpix.HealpixGrid`.
     lmax : int, optional
         User-defined maximum spherical harmonic degree (non-inclusive).
         If neither degree nor order is specified, it follows the table above.
@@ -168,7 +181,7 @@ def truncate_sht(grid: RegularGridS2, lmax: Optional[int] = None, mmax: Optional
 
     # a shard has no spectral bounds of its own; say so with the migration message
     # rather than letting an AttributeError surface from deeper in
-    grid = require_regular_grid(grid)
+    grid = require_grid(grid)
 
     if lmax is not None:
         lmax = SpectralGrid._normalize_bound("lmax", lmax, 0, "non-negative")
@@ -178,13 +191,7 @@ def truncate_sht(grid: RegularGridS2, lmax: Optional[int] = None, mmax: Optional
         lmmax = SpectralGrid._normalize_bound("lmmax", lmmax, 1, "positive")
 
     if lmax is None and mmax is None:
-        if grid.grid_type in ("equiangular", "trapezoidal"):
-            warnings.warn(
-                "Default SHT truncation changed in v0.9.0: equiangular/trapezoidal grids now truncate to (nlat+1)//2. " "Specify lmax explicitly to override.",
-                UserWarning,
-                stacklevel=2,
-            )
-        lmax = min(grid.max_exact_degree, grid.max_azimuthal_order)
+        lmax = min(grid.default_sht_degree, grid.max_azimuthal_order)
         mmax = lmax
     elif lmax is None:
         lmax = mmax
@@ -199,7 +206,35 @@ def truncate_sht(grid: RegularGridS2, lmax: Optional[int] = None, mmax: Optional
     return SpectralGrid(lmax, mmax, lmmax)
 
 
-def _validate_forward_sht_degree(grid: RegularGridS2, lmax: int) -> None:
+def _truncate_spectral_conv(grid_in: GridS2, grid_out: GridS2, lmax: Optional[int] = None, mmax: Optional[int] = None, lmmax: Optional[int] = None) -> SpectralGrid:
+    r"""
+    Resolve the spectral support shared by the forward and inverse SHT of a spectral convolution.
+
+    With neither ``lmax`` nor ``mmax`` given, the support is triangular and as large as both
+    grids allow: :math:`l_{\max} = m_{\max}` is the smallest of the default degree and order
+    bounds of ``grid_in`` and ``grid_out``. Otherwise the bounds resolve as in
+    :func:`truncate_sht`, and are checked against both grids. ``lmmax`` is passed through in
+    either case.
+
+    The forward transform still validates ``lmax`` against the recoverable degree of
+    ``grid_in`` when it is built. Unlike a transform, a convolution needs at least one
+    mode, so ``lmax = 0`` or ``mmax = 0`` is rejected.
+    """
+    if lmax is None and mmax is None:
+        trunc_in = truncate_sht(grid_in)
+        trunc_out = truncate_sht(grid_out)
+        lmax = min(trunc_in.lmax, trunc_in.mmax, trunc_out.lmax, trunc_out.mmax)
+        return SpectralGrid(lmax, lmax, lmmax)
+
+    trunc = truncate_sht(grid_in, lmax, mmax, lmmax)
+    # an explicit bound resolves the same on either grid; this only adds the output grid's checks
+    truncate_sht(grid_out, lmax, mmax, lmmax)
+    if trunc.lmax == 0 or trunc.mmax == 0:
+        raise ValueError(f"a spectral convolution needs at least one mode, got lmax={trunc.lmax}, mmax={trunc.mmax}")
+    return trunc
+
+
+def _validate_forward_sht_degree(grid: GridS2, lmax: int) -> None:
     """Validate latitude recovery for forward SHT analysis."""
     max_degree = grid.max_recoverable_degree
     if lmax <= max_degree:
@@ -208,54 +243,9 @@ def _validate_forward_sht_degree(grid: RegularGridS2, lmax: int) -> None:
     message = f"forward SHT lmax={lmax} exceeds grid '{grid.grid_type}' max_recoverable_degree={max_degree}"
     if grid.grid_type in ("legendre-gauss", "lobatto"):
         raise ValueError(message)
-    if grid.grid_type in ("equiangular", "fejer1"):
+    if grid.grid_type in ("equiangular", "fejer1", "healpix"):
         warnings.warn(message, UserWarning, stacklevel=3)
     # Trapezoidal transforms already emit their quadrature warning at construction.
-
-
-def _warn_if_default_moved(grid: PointSetS2) -> None:
-    r"""
-    Announce that the default support radius differs from the pre-v1.0.0 heuristic.
-
-    Lives here rather than in :func:`torch_harmonics.quadrature.compute_theta_cutoff`
-    because it is policy, not a fact about the nodes: the descriptor property stays
-    silent, and only the routine that *chose* to default announces it. That split is
-    pinned by ``test_the_descriptor_does_not_warn``.
-
-    Only an existing latitude/longitude grid can have moved. The newly introduced
-    Fejer-1 grid has no prior default to preserve; a ragged grid likewise has no
-    ``pi / (nlat - 1)`` past to differ from.
-    """
-    if not isinstance(grid, RegularGridS2):
-        return
-    if grid.grid_type == "fejer1":
-        return
-
-    spacing = grid.max_node_spacing
-
-    # compare the numbers rather than trusting is_uniform_in_theta, so that a grid
-    # family which sets that flag wrongly is caught here too
-    legacy = math.pi / float(grid.nlat - 1)
-    if abs(spacing - legacy) <= 1e-9 * legacy:
-        return
-
-    # two independent reasons the default can have moved, and a grid can hit both
-    reasons = []
-    if abs(grid.max_latitude_spacing - legacy) > 1e-9 * legacy:
-        reasons.append(f"its nodes are not uniform in theta, so the latitudinal spacing is {grid.max_latitude_spacing:.6f} rather than pi/(nlat-1)")
-    if grid.max_longitude_spacing > grid.max_latitude_spacing:
-        reasons.append(
-            f"its in-ring spacing ({grid.max_longitude_spacing:.6f}) exceeds its latitudinal spacing ({grid.max_latitude_spacing:.6f}), and the support has to reach the coarser neighbour"
-        )
-
-    consequence = "the previous value under-covered the grid" if spacing > legacy else "the previous value was wider than the grid warrants"
-    warnings.warn(
-        f"Default theta_cutoff changed in v1.0.0: on the '{grid.grid_type}' grid at nlat={grid.nlat}, nlon={grid.nlon} it is now "
-        f"one node spacing ({spacing:.6f}) rather than pi/(nlat-1) ({legacy:.6f}), because " + " and ".join(reasons) + f". {consequence}. "
-        "Specify theta_cutoff explicitly to override.",
-        UserWarning,
-        stacklevel=4,
-    )
 
 
 def truncate_support(grid: PointSetS2, theta_cutoff: Optional[float] = None, scale: Optional[float] = 1.0) -> float:
@@ -293,16 +283,6 @@ def truncate_support(grid: PointSetS2, theta_cutoff: Optional[float] = None, sca
         If the resulting radius is not positive, whether it came from an explicit
         *theta_cutoff* or from a non-positive *scale* applied to the default.
 
-    Warns
-    -----
-    UserWarning
-        On a latitude-longitude grid whose default differs from the
-        ``pi / (nlat - 1)`` heuristic used before v1.0.0. That happens when its
-        nodes are not uniform in :math:`\theta`, or when its in-ring spacing
-        exceeds its latitudinal one -- on an equiangular grid, when ``nlon`` is
-        below about ``2 * (nlat - 1)``. Ragged grids had no earlier default and do
-        not warn.
-
     See Also
     --------
     truncate_sht : The spectral counterpart.
@@ -327,7 +307,6 @@ def truncate_support(grid: PointSetS2, theta_cutoff: Optional[float] = None, sca
         # anything with nlon < 2 nlat, and on HEALPix by a factor of ~1.8.
         radius = scale * grid.max_node_spacing
         origin = f"scale={scale} times the grid spacing"
-        _warn_if_default_moved(grid)
     else:
         radius = theta_cutoff
         origin = f"theta_cutoff={theta_cutoff}"

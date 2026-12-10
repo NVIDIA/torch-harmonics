@@ -19,8 +19,10 @@ are arranged:
 | `GridS2`        | isolatitude rings, equispaced in longitude | an FFT in longitude (hence a fast SHT), ragged grids (HEALPix) |
 | `RegularGridS2` | every ring the same length                 | a dense `(nlat, nlon)` layout and a 2D decomposition           |
 
-Today `QuadratureS2` accepts any `PointSetS2`, `AttentionS2` and
-`NeighborhoodAttentionS2` any `GridS2`, and all other layers a `RegularGridS2`.
+`QuadratureS2` accepts any `PointSetS2`. The attention layers, the DISCO
+convolutions and `ResampleS2` accept any `GridS2`, and the SHTs and the layers
+built on them, `SpectralConvS2` and `GaussianRandomFieldS2`, a `RegularGridS2` or a
+`HealpixGrid`. Only the example models and solvers require a `RegularGridS2`.
 `SpectralGrid` is separate from this spatial hierarchy: it describes the
 coefficient support of an SHT.
 
@@ -56,6 +58,8 @@ coefficient support of an SHT.
    :nosignatures:
 
    HealpixGrid
+   HealpixGridShardS2
+   healpix_ring_weights
 ```
 
 ### Radial and volumetric grids
@@ -94,7 +98,7 @@ takes to build the descriptor the layers are given:
 
 | Grid string        | Quadrature rule | Nodes                                            | Key properties                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | ------------------ | --------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `"equiangular"`    | Clenshaw–Curtis | Equally spaced in $\theta$ (including poles)     | Default grid. Exact through degree $N-1$ for even $N$ and $N$ for odd $N$. Native direct-analysis bound `(N+1)//2`; folded analysis can recover degrees through $N-2$.                                                                                                                                                                                                                                                                                     |
+| `"equiangular"`    | Clenshaw–Curtis | Equally spaced in $\theta$ (including poles)     | Exact through degree $N-1$ for even $N$ and $N$ for odd $N$. Native direct-analysis bound `(N+1)//2`; folded analysis can recover degrees through $N-2$.                                                                                                                                                                                                                                                                                                   |
 | `"fejer1"`         | Fejér first     | Equally spaced in $\theta$ (poles excluded)      | Exact through degree $N-1$ for even $N$ and $N$ for odd $N$. Native direct-analysis bound `(N+1)//2`; folded analysis can recover degrees through $N-1$.                                                                                                                                                                                                                                                                                                   |
 | `"legendre-gauss"` | Gauss–Legendre  | Roots of $P_N(\cos\theta)$                       | Exact for polynomials up to degree $2N-1$. Optimal accuracy per node, but nodes are non-uniform.                                                                                                                                                                                                                                                                                                                                                           |
 | `"lobatto"`        | Gauss–Lobatto   | Roots of $P'_{N-1}(\cos\theta)$, plus endpoints  | Exact for polynomials up to degree $2N-3$. Includes both poles, useful when pole values are needed.                                                                                                                                                                                                                                                                                                                                                        |
@@ -108,8 +112,10 @@ for the latitude limits and construction costs.
 
 Both `"equiangular"` and `"fejer1"` have uniform spacing in $\theta$:
 $\pi/(N_\theta-1)$ and $\pi/N_\theta$, respectively. Other grids have
-non-uniform latitude spacing. Use `compute_latitude_spacing` or
-`compute_theta_cutoff` to obtain the spacing for each grid. The gap is largest for
+non-uniform latitude spacing. A descriptor gives its spacing as
+`grid.max_latitude_spacing`, and the default support of the localized operators
+as `truncate_support(grid)`; the string-based `compute_latitude_spacing` and
+`compute_theta_cutoff` remain for code without a descriptor. The gap is largest for
 `"trapezoidal"`, whose maximum spacing exceeds $\pi / (N_\theta - 1)$
 by a factor of about $2\sqrt{N_\theta - 1} / \pi$ — roughly $5\times$ at
 $N_\theta = 65$ and $17\times$ at $N_\theta = 721$. For `"lobatto"` the excess is
@@ -181,8 +187,7 @@ Both routines answer the same question in dual spaces: given a grid, how much
 of an operator should be kept by default, and what happens when the caller says
 otherwise. `truncate_sht` bounds the spectrum an SHT retains; `truncate_support`
 bounds the angular radius a DISCO convolution or neighborhood attention reaches
-over. Each applies an explicit override if one is given and warns when its
-default differs from a previous release's.
+over. Each applies an explicit override if one is given.
 
 `max_exact_degree` is the native quadrature bound; `max_recoverable_degree`
 describes forward analysis and defaults to it. `max_azimuthal_order` is

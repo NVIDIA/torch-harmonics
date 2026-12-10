@@ -29,8 +29,13 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""One-dimensional quadrature rules and latitude/longitude nodes.
+
+Gauss--Legendre, Gauss--Lobatto, Clenshaw--Curtis, Fejér-1 and trapezoidal rules, and the
+helpers that turn them into the colatitudes, longitudes and weights of the grid descriptors.
+"""
+
 import math
-import warnings
 from typing import Optional, Tuple
 
 import numpy as np
@@ -203,34 +208,12 @@ def compute_theta_cutoff(nlat: int, grid: Optional[str] = "equiangular", scale: 
     float
         Cutoff angle in radians.
 
-    Warns
-    -----
-    UserWarning
-        On existing grids whose maximum node spacing differs from the
-        ``pi / (N_\theta - 1)`` heuristic used before v1.0.0. Equiangular and newly
-        introduced Fejér-1 grids do not warn.
-
     Notes
     -----
     The layers use :func:`torch_harmonics.truncate_support`, which takes a grid
     descriptor and also accounts for the longitudinal spacing; prefer it.
     """
-    dlat_max = compute_latitude_spacing(nlat, grid=grid)
-
-    # Equiangular keeps the superseded heuristic; Fejer-1 is also uniform, but its
-    # half-step nodes have spacing pi/nlat rather than pi/(nlat-1).
-    legacy = math.pi / float(nlat - 1)
-    if grid != "fejer1" and abs(dlat_max - legacy) > 1e-9 * legacy:
-        consequence = "the previous value under-covered the poles" if dlat_max > legacy else "the previous value was slightly wider than the grid warrants"
-        warnings.warn(
-            f"Default theta_cutoff changed in v1.0.0: the '{grid}' grid spacing differs from pi/(nlat-1), so the cutoff is now "
-            f"its maximum latitudinal node spacing ({dlat_max:.6f}) rather than pi/(nlat-1) ({legacy:.6f}); "
-            f"{consequence}. Specify theta_cutoff explicitly to override.",
-            UserWarning,
-            stacklevel=2,
-        )
-
-    return scale * dlat_max
+    return scale * compute_latitude_spacing(nlat, grid=grid)
 
 
 #: Fractional widening applied to ``theta_cutoff`` when a sparsity pattern is built, to keep the

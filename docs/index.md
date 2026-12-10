@@ -14,6 +14,7 @@ maxdepth: 2
 caption: Getting started
 ---
 install
+migration
 benchmarking
 tutorials/index
 ```
@@ -29,6 +30,7 @@ guide/spectral_convolutions
 guide/disco_convolutions
 guide/spherical_attention
 guide/distributed
+guide/distributed_training
 ```
 
 ```{toctree}
@@ -41,6 +43,7 @@ api/distributed_helpers
 api/distributed_layers
 api/distributed_primitives
 api/utilities
+api/examples
 ```
 
 ## Quick example
@@ -67,8 +70,11 @@ where the nodes sit: the quadrature weights, the node spacing localized
 operators take their default cutoff from, the degree an SHT can be truncated to,
 and how the grid decomposes across ranks. Operators mapping between two grids
 take `grid_in` and `grid_out` in that leading position. Besides the
-latitude-longitude grids there is HEALPix, which the attention layers and the DISCO
-convolutions accept on either side. See {ref}`grids`.
+latitude-longitude grids there is HEALPix, which every layer accepts, on either
+side of the layers that map between grids. The scalar and vector SHTs transform it
+with exact synthesis and iteratively refined analysis. The distributed layers
+accept HEALPix too, decomposed along latitude only. See
+{ref}`grids`.
 
 ## Citing torch-harmonics
 

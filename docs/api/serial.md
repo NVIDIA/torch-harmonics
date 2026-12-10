@@ -79,7 +79,7 @@ remains the spatial descriptor.
 ## Random fields
 
 ```{eval-rst}
-.. currentmodule:: torch_harmonics.random_fields
+.. currentmodule:: torch_harmonics
 
 .. autosummary::
    :toctree: generated

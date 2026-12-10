@@ -29,6 +29,13 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""torch-harmonics: differentiable signal processing on the sphere in PyTorch.
+
+Grid descriptors, spherical harmonic transforms, spectral and DISCO convolutions,
+attention, resampling and quadrature on :math:`S^2`, with distributed variants in
+:mod:`torch_harmonics.distributed`.
+"""
+
 # Generated at build time by setuptools-scm from the git tag; see
 # [tool.setuptools_scm] in pyproject.toml. Not checked in, so an unbuilt source
 # tree falls back to the sentinel rather than a stale hardcoded string.
@@ -59,10 +66,11 @@ from .grid import (
     require_point_set,
     require_regular_grid,
 )
-from .healpix import HealpixGrid
+from .healpix import HealpixGrid, HealpixGridShardS2
 from .integration import QuadratureS2, QuadratureVolume
 from .neighborhood import NeighborhoodArcsS2, precompute_neighborhood_arcs_s2, precompute_neighborhood_csr_s2
 from .radial import GeometricRadialGrid, LegendreGaussRadialGrid, RadialGrid, SphericalProductGrid, as_radial_grid, radial_grid_types
+from .random_fields import GaussianRandomFieldS2
 from .resample import ResampleS2
 from .sht import InverseRealSHT, InverseRealVectorSHT, RealSHT, RealVectorSHT
 from .spectral_convolution import SpectralConvS2
