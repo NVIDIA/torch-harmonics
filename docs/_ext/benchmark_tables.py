@@ -153,10 +153,13 @@ def parse_name(name):
 
 
 def _fmt(value):
-    """Milliseconds to one decimal place; a dash where there is no value."""
+    """Milliseconds to one decimal place, whole milliseconds from 100 up; a dash where there is no value."""
     if value in ("", None):
         return "–"
-    return f"{float(value):.1f}"
+    v = float(value)
+    if v >= 100:
+        return f"{v:.0f}"
+    return f"{v:.1f}"
 
 
 def _entry(text, classes=(), morecols=0, morerows=0):
