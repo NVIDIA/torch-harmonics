@@ -16,6 +16,7 @@ caption: Getting started
 install
 migration
 benchmarking
+benchmark_results
 tutorials/index
 ```
 

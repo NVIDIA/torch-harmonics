@@ -4,6 +4,8 @@
 # Configuration file for the Sphinx documentation builder.
 # https://www.sphinx-doc.org/en/master/usage/configuration.html
 
+import os
+import sys
 from importlib.metadata import version as _pkg_version
 
 # NOTE: we intentionally do NOT add the repository root to sys.path. This
@@ -11,6 +13,9 @@ from importlib.metadata import version as _pkg_version
 # pure-Python fallback, so autodoc must import the *installed* build
 # (``pip install ".[docs]"``) rather than the un-built source checkout, which
 # would otherwise shadow it and fail to import.
+
+# the project's own Sphinx extensions (docs/_ext), which do not import torch_harmonics
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "_ext"))
 
 # -- Project information -----------------------------------------------------
 
@@ -38,6 +43,7 @@ extensions = [
     "myst_nb",  # render Markdown pages and .ipynb notebooks
     "sphinx_copybutton",  # copy button on code blocks
     "sphinxcontrib.bibtex",  # BibTeX bibliography support
+    "benchmark_tables",  # tables of benchmarks/reference_results.csv (docs/_ext)
 ]
 
 # -- bibliography (sphinxcontrib-bibtex) -------------------------------------
