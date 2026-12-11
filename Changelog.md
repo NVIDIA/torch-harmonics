@@ -2,7 +2,7 @@
 
 ## Versioning
 
-### v1.0.0rc1 (unreleased)
+### v1.0.0
 
 #### Grids
 
@@ -103,6 +103,11 @@
 * The README and the guides describe HEALPix support and its latitude-only decomposition, the SHT's reduce-scatter scheme, and the K/V exchanges of the distributed attention layers.
 * New API page *Examples*: the example models, PDE solvers and their datasets in `torch_harmonics.examples`, marked as reference implementations outside the stable API.
 * New distributed benchmarks, `benchmarks/run_distributed.py`: the distributed SHT, inverse SHT and spectral convolution in both `polar_exchange` modes, on the polar x azimuth decomposition of the launch, with the slowest rank's time and the buffer and peak memory per rank, written to a CSV of their own.
+
+### v0.9.4
+
+* Fixed `DiscreteContinuousConvS2`, `DiscreteContinuousConvTransposeS2` and their distributed counterparts merging consecutive filter basis functions into one when one ends on the output row the next starts on: all of them were then applied as the first, and the others contributed nothing. This always happens when there is a single output latitude, so in particular for a distributed DISCO convolution whose polar decomposition leaves a rank one output latitude (e.g. a 4 x 9 output on 4 polar ranks), which returned wrong results.
+* Fixed the latitude halo exchange of `DistributedDiscreteContinuousConvS2` with a halo radius of 0, i.e. when the filter support stays within a rank's own input rows. It sent the rank's whole input band against a zero-row receive, a mismatched point-to-point transfer that NCCL is free to deliver into the next halo exchange on the polar group, corrupting a later layer. The exchange is now skipped when there is nothing to exchange.
 
 ### v0.9.3
 
