@@ -200,7 +200,7 @@ coordinates:
 - **Legendre-Gauss**: rings at the roots of the Legendre polynomial in $\cos\theta$, excluding the poles. Gaussian quadrature is exact up to the highest polynomial degree for a given number of rings, so this grid supports the highest SHT bandlimit per ring.
 - **Lobatto**: Gauss-Lobatto nodes, i.e. Legendre-Gauss-like rings that include both poles.
 - **Trapezoidal**: rings equally spaced in $\cos\theta$ with the trapezoidal rule, which places them densely near the equator and sparsely near the poles. Its quadrature converges only algebraically, so it is suited for quadrature and localized operators but not for an SHT at a high bandlimit.
-- **HEALPix** [8]: `12 * nside**2` pixels of equal area on `4 * nside - 1` rings of constant latitude. The rings have different lengths, so a field is stored as a flat tensor of shape `(..., npix)` in RING order. Every layer accepts HEALPix. Its SHT synthesis is exact, while its analysis is approximate: about 1e-2 relative error at the default `lmax = 2 * nside`, or about 1e-6 with `RealSHT(grid, iter=3)`. The distributed layers accept it too, decomposed along latitude only (see below).
+- **HEALPix** [8]: `12 * nside**2` pixels of equal area on `4 * nside - 1` rings of constant latitude. The rings have different lengths, so a field is stored as a flat tensor of shape `(..., npoints)`, with `npoints = 12 * nside**2`, in RING order. Every layer accepts HEALPix. Its SHT synthesis is exact, while its analysis is approximate: about 1e-2 relative error at the default `lmax = 2 * nside`, or about 1e-6 with `RealSHT(grid, iter=3)`. The distributed layers accept it too, decomposed along latitude only (see below).
 
 | grid type          | class                                      | field shape    | accepted by                                              |
 | ------------------ | ------------------------------------------ | -------------- | -------------------------------------------------------- |
@@ -209,7 +209,7 @@ coordinates:
 | `"legendre-gauss"` | `th.LegendreGaussGrid(nlat=..., nlon=...)` | `(nlat, nlon)` | every layer                                              |
 | `"lobatto"`        | `th.LobattoGrid(nlat=..., nlon=...)`       | `(nlat, nlon)` | every layer                                              |
 | `"trapezoidal"`    | `th.TrapezoidalGrid(nlat=..., nlon=...)`   | `(nlat, nlon)` | every layer                                              |
-| `"healpix"`        | `th.HealpixGrid(nside=...)`                | `(npix,)`      | every layer; distributed: polar splits only              |
+| `"healpix"`        | `th.HealpixGrid(nside=...)`                | `(npoints,)`   | every layer; distributed: polar splits only              |
 
 Equiangular and Fejér-1 grids use native quadrature at the default SHT
 truncation. Explicitly higher `lmax` bounds can use folded scalar and vector
@@ -228,7 +228,7 @@ ll = th.EquiangularGrid(nlat=33, nlon=64)
 attn = th.NeighborhoodAttentionS2(grid_in=hp, grid_out=hp, in_channels=32, num_heads=4)
 decode = th.AttentionS2(grid_in=hp, grid_out=ll, in_channels=32, num_heads=4)
 
-x = torch.randn(2, 32, hp.npoints)                     # a HEALPix field is flat: (..., npix)
+x = torch.randn(2, 32, hp.npoints)                     # a HEALPix field is flat: (..., npoints)
 h = attn(x)                                            # self-attention: (2, 32, 3072)
 
 q = torch.randn(2, 32, 33, 64)                         # queries live on the output grid,
