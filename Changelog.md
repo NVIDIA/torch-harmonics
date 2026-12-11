@@ -92,6 +92,10 @@
 * **Behaviour change**: the SFNO and LSNO blocks halve the gain of their MLP's initialization for an identity outer skip, as for a linear one, instead of for an identity inner skip. `FocalLossS2` takes the focusing factor from the predicted probability of the true class, so class weights and label smoothing no longer enter it; without them the loss is unchanged.
 * Fixed the example models with the `"zernike"` and `"fourier-bessel"` filter bases; `DiscreteContinuousDecoder`'s `bias`, the `LayerNorm` wrapper's `eps`, Segformer's `mlp_bias` and its upsamplers' activation, which were ignored; `DropPath()` in training; `no_weight_decay`, which named no actual parameter; the SFNO block's error for an unknown norm; `ShallowWaterSolver.dimensionless`, which shifted every coefficient of the geopotential instead of its mean; and the maxima and per-channel RGB and depth statistics that `Stanford2D3DSDownloader.convert_dataset` stores. The LSNO block refuses a linear outer skip it cannot add, the metrics and `DiceLossS2` an unknown `mode`, `ShallowWaterDataset` an unknown initial condition, and `SphericalSegformer` an attention dropout rate in neighborhood mode, which it ignored. `StanfordSegmentationDataset.set_return_index` takes effect, and `GreensOperator` is exported from `torch_harmonics.examples`. `ShallowWaterSolver.random_initial_condition` takes `lmax_ic`, the number of degrees and orders of its random spectrum, which was fixed at the default, 120.
 
+#### Packaging
+
+* Wheels: `torch-harmonics-cuda-latest` moves to CUDA 13.4 and PyTorch 2.15, and the CPU wheel to PyTorch 2.15. New Python 3.15 wheels on these two variants (not on the CUDA 12.x, 13.0 and 13.2 variants, whose PyTorch 2.9 and 2.12 do not support Python 3.15).
+
 #### Tests and documentation
 
 * `benchmarks/run.py`: `--save-csv` and `--save-json` refuse an existing file instead of silently truncating it (which wiped the other architectures' rows of the reference CSV). `--overwrite` replaces it; `--update` updates an existing CSV, replacing the rows this run measured, by benchmark and architecture, appending new ones and keeping the rest. Checked before the run.
