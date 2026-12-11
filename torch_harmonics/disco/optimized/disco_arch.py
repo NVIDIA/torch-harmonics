@@ -189,6 +189,29 @@ def hankel_forward_registered(family: str) -> bool:
     return family in HANKEL_FORWARD_OPS and extension(family) is not None and hasattr(torch.ops.disco_kernels, HANKEL_FORWARD_OPS[family] + "_run")
 
 
+def hankel_forward_left_out_of_build(device_index: int) -> bool:
+    """
+    Whether CUDA device ``device_index`` could run the Hankel/Toeplitz forward, and its extension is built and
+    loads, but the build left the forward out: the CUDA 13.2 build, whose ptxas cannot compile it (see
+    ``_NVCC_EXCLUDED_SOURCES`` in setup.py).
+    """
+    if torch.cuda.get_device_capability(device_index) not in HANKEL_FORWARD_CAPABILITIES:
+        return False
+    family = device_family(device_index)
+    return family is not None and extension(family) is not None and not hankel_forward_registered(family)
+
+
+@functools.lru_cache(maxsize=None)
+def warn_hankel_forward_left_out(family: str) -> None:
+    """Warn, once per family, that the Hankel/Toeplitz forward was asked for but this build does not have it."""
+    warnings.warn(
+        f"TORCH_HARMONICS_DISCO_ENABLE_HANKEL_KERNEL is set, but this build of {EXTENSIONS[family]} has no "
+        "Hankel/Toeplitz forward (the CUDA 13.2 build leaves it out: its ptxas cannot compile it). "
+        "The DISCO forward uses the kpacked kernel instead. Install a build for another CUDA version, "
+        "e.g. torch-harmonics-cuda-latest, to use it."
+    )
+
+
 def hankel_forward_supported_on_device(device_index: int) -> bool:
     """Whether the Hankel/Toeplitz forward can run on CUDA device ``device_index`` with this build."""
     if torch.cuda.get_device_capability(device_index) not in HANKEL_FORWARD_CAPABILITIES:

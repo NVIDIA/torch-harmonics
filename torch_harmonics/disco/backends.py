@@ -382,7 +382,14 @@ class RegularKpackedBackend(RegularOptimizedBackend):
 
     @staticmethod
     def _hankel_forward(device):
-        return hankel_kernel_enabled() and hankel_forward_available(device)
+        if not hankel_kernel_enabled():
+            return False
+        if hankel_forward_available(device):
+            return True
+        # asked for, and the device could run it, but this build left it out: say so instead of quietly declining
+        if device.type == "cuda" and disco_arch.hankel_forward_left_out_of_build(_device_index(device)):
+            disco_arch.warn_hankel_forward_left_out(disco_arch.device_family(_device_index(device)))
+        return False
 
     def _kpacked_plan(self, layer, state, device):
         """
