@@ -170,7 +170,7 @@ inspection. HEALPix transforms store their tables in the same blocks.
 ## SHT on HEALPix
 
 `RealSHT`, `InverseRealSHT`, `RealVectorSHT` and `InverseRealVectorSHT` accept a
-`HealpixGrid`. Fields are flat, `(..., npix)` in RING order (`(..., 2, npix)` for a
+`HealpixGrid`. Fields are flat, `(..., npoints)` in RING order (`(..., 2, npoints)` for a
 vector field), and coefficients have the usual `(..., lmax, mmax)` layout:
 
 ```python
@@ -300,7 +300,7 @@ Synthesis evaluates Legendre functions directly on the requested grid.
 
 On a latitude-longitude grid a field has shape `(..., nlat, nlon)`. A HEALPix
 field cannot be a rectangle, so it is stored flat, ring after ring, with shape
-`(..., npix)`. `grid.shape` gives the trailing shape in both cases:
+`(..., npoints)`. `grid.shape` gives the trailing shape in both cases:
 
 ```python
 ll = th.as_grid("equiangular", nlat=33, nlon=64)

@@ -227,7 +227,7 @@ Each polar rank holds a contiguous band of whole rings. The bands are cut so
 that every rank holds about the same number of **pixels** rather than rings, so
 ranks near the poles hold more, shorter rings. In RING order a band is a
 contiguous slice of the flat pixel axis, so the local field is
-`(batch, channels, npix_local)` and splitting is a single `torch.split`:
+`(batch, channels, npoints_local)` and splitting is a single `torch.split`:
 
 ```python
 grid = th.HealpixGrid(nside=256)
@@ -236,7 +236,7 @@ shard = grid.shard(polar=(polar_rank, num_polar))   # a HealpixGridShardS2
 pixel_shapes = list(shard.pixel_shapes)  # pixels held by every polar rank
 shard.ring_shapes                        # rings held by every polar rank
 shard.ring_offset, shard.pixel_offset    # where this rank's band starts
-npix_local, = shard.shape
+npoints_local, = shard.shape
 
 x_local = torch.split(x_global, pixel_shapes, dim=-1)[polar_rank]
 ```
@@ -290,7 +290,7 @@ the neighbouring ranks raises a `ValueError` that names `"reduce-scatter"`.
 Once the communicator grid is set up and each rank holds its local tile, the
 distributed modules are drop-in replacements for their serial counterparts.
 Note that the input must have at least one leading dimension in front of the
-spatial ones, `(N, nlat_local, nlon_local)` on a regular grid and `(N, npix_local)`
+spatial ones, `(N, nlat_local, nlon_local)` on a regular grid and `(N, npoints_local)`
 on HEALPix, where `N = B * C` is the product of all leading (batch and channel)
 dimensions:
 
