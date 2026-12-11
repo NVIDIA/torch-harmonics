@@ -151,5 +151,5 @@ done
 
 Without GPUs the ranks run on the CPU over gloo (`--cpu` forces this).
 
-`benchmarks/reference_results_distributed.csv` holds reference results on GB200 and H100
+`benchmarks/reference_results_distributed.csv` holds reference results on GB200, GB300 and H100
 (NCCL): every decomposition of 2, 4 and 8 ranks, from 1 x 2 to 8 x 1.
