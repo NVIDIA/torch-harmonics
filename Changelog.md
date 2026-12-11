@@ -95,6 +95,7 @@
 #### Packaging
 
 * Wheels: `torch-harmonics-cuda-latest` moves to CUDA 13.4 and PyTorch 2.15, and the CPU wheel to PyTorch 2.15. New Python 3.15 wheels on these two variants (not on the CUDA 12.x, 13.0 and 13.2 variants, whose PyTorch 2.9 and 2.12 do not support Python 3.15).
+* `torch-harmonics-cu132` has no Hankel/Toeplitz forward on B200/GB200 and B300/GB300: the ptxas of CUDA 13.2 cannot compile it, so the CUDA 13.2 build leaves it out. With `TORCH_HARMONICS_DISCO_ENABLE_HANKEL_KERNEL=1` there, the DISCO forward warns once and uses the kpacked kernel. Every other CUDA wheel, `torch-harmonics-cuda-latest` included, has it, and the cu132 wheel keeps it on H100.
 
 #### Tests and documentation
 

@@ -2346,6 +2346,37 @@ class TestKpackedDeviceGate(unittest.TestCase):
             ):
                 self.assertEqual(getattr(disco_arch, supported)(0), expected)
 
+    @parameterized.expand(
+        [
+            # extension loads, Hankel ops registered, device capability, left out (and warned about)
+            [True, False, (10, 0), True],  # the CUDA 13.2 build on a B200
+            [True, False, (10, 3), True],
+            [True, True, (10, 0), False],  # a build that has it
+            [False, False, (10, 0), False],  # no sm100 extension at all: nothing was left out
+            [True, False, (8, 0), False],  # a device that could not run it anyway
+        ]
+    )
+    def test_a_build_without_the_hankel_forward_says_so(self, loads, registered, capability, left_out):
+        """The Hankel/Toeplitz forward asked for on a device that could run it, but left out of this build: one warning."""
+        disco_arch.warn_hankel_forward_left_out.cache_clear()
+        self.addCleanup(disco_arch.warn_hankel_forward_left_out.cache_clear)
+        with (
+            mock.patch.object(disco_arch, "built_targets", return_value=frozenset({"9.0a", "10.0a", "10.3a"})),
+            mock.patch("torch.cuda.get_device_capability", return_value=capability),
+            mock.patch.object(disco_arch, "extension", return_value=types.SimpleNamespace() if loads else None),
+            mock.patch.object(disco_arch, "hankel_forward_registered", return_value=registered),
+            mock.patch.dict(os.environ, {disco_backends.ENABLE_HANKEL_KERNEL: "1"}),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            self.assertEqual(disco_arch.hankel_forward_left_out_of_build(0), left_out)
+            if left_out:
+                device = torch.device("cuda", 0)
+                for _ in range(2):
+                    self.assertFalse(disco_backends.RegularKpackedBackend._hankel_forward(device))
+                messages = [str(w.message) for w in caught if "Hankel/Toeplitz forward" in str(w.message)]
+                self.assertEqual(len(messages), 1, messages)
+
     def test_the_table_covers_every_kpacked_target(self):
         self.assertEqual({target: capability for capability, (_, target) in disco_arch.DEVICE_TARGETS.items()}, self._TARGETS)
         # every family a device maps to has a kpacked forward and an extension
