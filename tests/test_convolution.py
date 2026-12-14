@@ -1374,6 +1374,12 @@ class _CountingPlan(ArcPlanS2):
         return super().scatter_split(g, self._with_own_vals(t), tc, nlat_in, nlon_in)
 
 
+# _KeyedPlan's records, kept at module level: dynamo before PyTorch 2.12 cannot trace
+# list.append on a class attribute, but can on a global, so compiled calls record too.
+# The class attributes name the same lists; setUp clears them in place.
+_KEYED_BUILT, _KEYED_SHAPES, _KEYED_USED = [], [], []
+
+
 class _KeyedPlan(ArcPlanS2):
     """
     The arc plan with call state: each operation reads its values from state built for the
@@ -1382,23 +1388,23 @@ class _KeyedPlan(ArcPlanS2):
     """
 
     has_call_state = True
-    built = None
-    shapes = None
-    used = None
+    built = _KEYED_BUILT
+    shapes = _KEYED_SHAPES
+    used = _KEYED_USED
 
     def has_gather(self, dtype):
         return True
 
     def call_state(self, op, bc, dtype, in_shape, t):
-        type(self).built.append((op, bc, dtype))
-        type(self).shapes.append(in_shape)
+        _KEYED_BUILT.append((op, bc, dtype))
+        _KEYED_SHAPES.append(in_shape)
         # the values, and the key they were built for
         return (self.arcs(t)[-1].clone(), torch.tensor([bc], device=t[0].device))
 
     def _use(self, op, x, t, tc):
         vals, bc = tc
         if not torch.compiler.is_compiling():
-            type(self).used.append((op, int(bc.item()), x.shape[0] * x.shape[1]))
+            _KEYED_USED.append((op, int(bc.item()), x.shape[0] * x.shape[1]))
         return t[: self._index["psi_vals"]] + (vals,) + t[self._index["psi_vals"] + 1 :]
 
     def gather(self, x, t, tc=()):
@@ -1440,7 +1446,8 @@ class TestDiscoPlan(unittest.TestCase):
         if (self.device.type == "cuda") and (not cuda_kernels_is_available()):
             raise unittest.SkipTest("skipping test because CUDA kernels are not available")
         _CountingPlan.calls = {"gather": 0, "scatter": 0, "scatter_split": 0}
-        _KeyedPlan.built, _KeyedPlan.shapes, _KeyedPlan.used = [], [], []
+        for records in (_KEYED_BUILT, _KEYED_SHAPES, _KEYED_USED):
+            records.clear()
 
     def _pair(self, in_channels, out_channels, fused, backend=None):
         """The same layer twice, with the counting (or the given) backend and with the arc backend."""
