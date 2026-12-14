@@ -77,16 +77,24 @@ def _render(leading: Leading, trailing: Tuple[int, ...]) -> str:
     return "(" + ", ".join(names + [str(d) for d in trailing]) + ")"
 
 
-@torch.compiler.assume_constant_result
 def _grid_shape(grid: Union[PointSetS2, GridShardS2]) -> Tuple[int, ...]:
     """
-    ``grid.shape``, evaluated eagerly while tracing.
+    ``grid.shape``, evaluated eagerly while tracing (PyTorch 2.12 and later).
 
     A descriptor is immutable, so its shape is a constant of the compiled graph. Resolving
     it outside the trace keeps dynamo out of the descriptor's internals -- on a shard that
     is the split arithmetic -- which it would otherwise trace on every compile.
     """
     return tuple(int(d) for d in grid.shape)
+
+
+# Before PyTorch 2.12, dynamo cannot hand a descriptor, a frozen dataclass, to a function it
+# evaluates eagerly ("currently can't reconstruct arbitrary frozen dataclass instances"),
+# which failed the compilation of every layer that checks its input. There it traces
+# grid.shape instead: the same constant, at the cost of tracing the descriptor's internals.
+# A pre-release such as 2.12.0a0+nv counts as its release.
+if tuple(int(part) for part in torch.__version__.split("+")[0].split(".")[:2]) >= (2, 12):
+    _grid_shape = torch.compiler.assume_constant_result(_grid_shape)
 
 
 def _check_shape(x: torch.Tensor, leading: Leading, trailing: Tuple[int, ...], name: str, where: Callable[[], str]) -> None:

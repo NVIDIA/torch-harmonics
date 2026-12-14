@@ -38,7 +38,7 @@ from unittest import mock
 
 import torch
 from parameterized import parameterized, parameterized_class
-from testutils import _is_sm90, _is_sm100, _ProductGridAsRagged, compare_tensors, make_grid, maybe_autocast, param_grad_ulps, requires_torch_compile, set_seed
+from testutils import _is_sm90, _is_sm100, _ProductGridAsRagged, compare_tensors, make_grid, maybe_autocast, param_grad_ulps, requires_torch_compile, set_seed, torch_release
 from torch.library import opcheck
 
 from torch_harmonics import DiscreteContinuousConvS2, DiscreteContinuousConvTransposeS2, HealpixGrid, as_grid
@@ -1374,6 +1374,11 @@ class _CountingPlan(ArcPlanS2):
         return super().scatter_split(g, self._with_own_vals(t), tc, nlat_in, nlon_in)
 
 
+# For a test that compiles a _KeyedPlan: dynamo before PyTorch 2.12 cannot trace its
+# bookkeeping, list.append on a class attribute. A limit of the test, not of the plans.
+requires_keyed_plan_compile = unittest.skipIf(torch_release() < (2, 12), "dynamo before PyTorch 2.12 cannot trace _KeyedPlan's bookkeeping")
+
+
 class _KeyedPlan(ArcPlanS2):
     """
     The arc plan with call state: each operation reads its values from state built for the
@@ -1702,6 +1707,7 @@ class TestDiscoPlan(unittest.TestCase):
 
     @parameterized.expand([[False], [True]])
     @requires_torch_compile
+    @requires_keyed_plan_compile
     def test_keyed_plan_compiles(self, fused):
         """
         A keyed plan's conv traces as a whole. A compiled call that misses the cache builds its
@@ -1731,6 +1737,7 @@ class TestDiscoPlan(unittest.TestCase):
             self.assertTrue(compare_tensors(f"weight grad, {name}", gw, results[0][2], atol=1e-6, rtol=1e-6))
 
     @requires_torch_compile
+    @requires_keyed_plan_compile
     def test_compiled_inference_does_not_poison_training(self):
         """Call state a compiled call builds under inference mode is not cached, so a later training call builds and trains."""
         conv, conv_arc = self._pair(4, 4, False, backend=_KeyedBackend)

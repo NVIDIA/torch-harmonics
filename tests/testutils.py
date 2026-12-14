@@ -52,6 +52,11 @@ from torch_harmonics.utils import torch_compile_supported
 requires_torch_compile = unittest.skipUnless(torch_compile_supported(), "torch.compile is unavailable with this PyTorch and Python")
 
 
+def torch_release():
+    """(major, minor) of the installed PyTorch; a pre-release such as 2.12.0a0+nv counts as its release."""
+    return tuple(int(part) for part in torch.__version__.split("+")[0].split(".")[:2])
+
+
 def _is_sm90():
     """Return True when the default CUDA device is Hopper (SM 9.0)."""
     if not torch.cuda.is_available():
