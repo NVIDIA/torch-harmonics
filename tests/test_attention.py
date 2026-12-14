@@ -2728,12 +2728,23 @@ class TestAttentionS2SdpaDispatch(unittest.TestCase):
             raise unittest.SkipTest("this PyTorch's sdpa_kernel cannot set a priority, so the layer leaves SDPA's dispatch alone")
         # whether cuDNN attention runs here at all (it needs sm_80 and cuDNN 9) is SDPA's to
         # decide; ask it with a masked call of the layer's shape rather than duplicating its checks
-        q = torch.randn(1, 1, 8, 16, device=self.device, dtype=torch.bfloat16)
+        if not self._cudnn_runs():
+            raise unittest.SkipTest("cuDNN attention is not available on this device")
+        # cuDNN attention with dropout depends on the PyTorch and cuDNN versions: PyTorch 2.9.1
+        # with cuDNN 9.10 runs it on H100, where newer versions leave it to the memory-efficient
+        # kernel; the case with dropout in training expects whichever SDPA accepts
+        self.cudnn_dropout = self._cudnn_runs(dropout_p=0.1)
+
+    def _cudnn_runs(self, dropout_p=0.0):
+        """Whether SDPA runs cuDNN attention for a masked bf16 call of the layer's shape, forward and backward."""
+        q = torch.randn(1, 1, 8, 16, device=self.device, dtype=torch.bfloat16, requires_grad=True)
         try:
             with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
-                F.scaled_dot_product_attention(q, q, q, attn_mask=torch.zeros(1, 1, 1, 8, device=self.device, dtype=torch.bfloat16))
+                out = F.scaled_dot_product_attention(q, q, q, attn_mask=torch.zeros(1, 1, 1, 8, device=self.device, dtype=torch.bfloat16), dropout_p=dropout_p)
+                out.sum().backward()
         except RuntimeError:
-            raise unittest.SkipTest("cuDNN attention is not available on this device")
+            return False
+        return True
 
     def _model(self, grid=None, **kwargs):
         set_seed(333)
@@ -2758,9 +2769,10 @@ class TestAttentionS2SdpaDispatch(unittest.TestCase):
             ["half layer", {}, torch.float16, False, False, "cudnn"],
             ["head dim 128", dict(in_channels=128, num_heads=1), torch.bfloat16, True, False, "cudnn"],
             ["dropout, in eval", dict(drop_rate=0.1), torch.bfloat16, True, False, "cudnn"],
-            # cuDNN attention is fp16/bf16 only and has no dropout: the memory-efficient kernel, as before
+            # cuDNN attention is fp16/bf16 only: the memory-efficient kernel, as before
             ["fp32", {}, torch.float32, False, False, "efficient"],
-            ["dropout, training", dict(drop_rate=0.1), torch.bfloat16, True, True, "efficient"],
+            # dropout in training: cuDNN where this PyTorch and cuDNN run it with dropout, else the memory-efficient kernel
+            ["dropout, training", dict(drop_rate=0.1), torch.bfloat16, True, True, "cudnn-if-dropout"],
         ],
         skip_on_empty=True,
     )
@@ -2773,6 +2785,8 @@ class TestAttentionS2SdpaDispatch(unittest.TestCase):
         flags = global_attention_module._enabled_sdpa_backends()
         priority = torch._C._get_sdp_priority_order()
 
+        if expected == "cudnn-if-dropout":
+            expected = "cudnn" if self.cudnn_dropout else "efficient"
         forward, backward = _sdpa_kernels(lambda: self._run(model, dtype, autocast))
 
         self.assertEqual((forward, backward), ({expected}, {expected}), name)
