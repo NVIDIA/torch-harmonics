@@ -38,7 +38,7 @@ from unittest import mock
 
 import torch
 from parameterized import parameterized, parameterized_class
-from testutils import _is_sm90, _is_sm100, _ProductGridAsRagged, compare_tensors, make_grid, maybe_autocast, param_grad_ulps, requires_torch_compile, set_seed, torch_release
+from testutils import _is_sm90, _is_sm100, _ProductGridAsRagged, compare_tensors, make_grid, maybe_autocast, param_grad_ulps, requires_torch_compile, set_seed
 from torch.library import opcheck
 
 from torch_harmonics import DiscreteContinuousConvS2, DiscreteContinuousConvTransposeS2, HealpixGrid, as_grid
@@ -1374,9 +1374,10 @@ class _CountingPlan(ArcPlanS2):
         return super().scatter_split(g, self._with_own_vals(t), tc, nlat_in, nlon_in)
 
 
-# For a test that compiles a _KeyedPlan: dynamo before PyTorch 2.12 cannot trace its
-# bookkeeping, list.append on a class attribute. A limit of the test, not of the plans.
-requires_keyed_plan_compile = unittest.skipIf(torch_release() < (2, 12), "dynamo before PyTorch 2.12 cannot trace _KeyedPlan's bookkeeping")
+# _KeyedPlan's records, kept at module level: dynamo before PyTorch 2.12 cannot trace
+# list.append on a class attribute, but can on a global, so compiled calls record too.
+# The class attributes name the same lists; setUp clears them in place.
+_KEYED_BUILT, _KEYED_SHAPES, _KEYED_USED = [], [], []
 
 
 class _KeyedPlan(ArcPlanS2):
@@ -1387,23 +1388,23 @@ class _KeyedPlan(ArcPlanS2):
     """
 
     has_call_state = True
-    built = None
-    shapes = None
-    used = None
+    built = _KEYED_BUILT
+    shapes = _KEYED_SHAPES
+    used = _KEYED_USED
 
     def has_gather(self, dtype):
         return True
 
     def call_state(self, op, bc, dtype, in_shape, t):
-        type(self).built.append((op, bc, dtype))
-        type(self).shapes.append(in_shape)
+        _KEYED_BUILT.append((op, bc, dtype))
+        _KEYED_SHAPES.append(in_shape)
         # the values, and the key they were built for
         return (self.arcs(t)[-1].clone(), torch.tensor([bc], device=t[0].device))
 
     def _use(self, op, x, t, tc):
         vals, bc = tc
         if not torch.compiler.is_compiling():
-            type(self).used.append((op, int(bc.item()), x.shape[0] * x.shape[1]))
+            _KEYED_USED.append((op, int(bc.item()), x.shape[0] * x.shape[1]))
         return t[: self._index["psi_vals"]] + (vals,) + t[self._index["psi_vals"] + 1 :]
 
     def gather(self, x, t, tc=()):
@@ -1445,7 +1446,8 @@ class TestDiscoPlan(unittest.TestCase):
         if (self.device.type == "cuda") and (not cuda_kernels_is_available()):
             raise unittest.SkipTest("skipping test because CUDA kernels are not available")
         _CountingPlan.calls = {"gather": 0, "scatter": 0, "scatter_split": 0}
-        _KeyedPlan.built, _KeyedPlan.shapes, _KeyedPlan.used = [], [], []
+        for records in (_KEYED_BUILT, _KEYED_SHAPES, _KEYED_USED):
+            records.clear()
 
     def _pair(self, in_channels, out_channels, fused, backend=None):
         """The same layer twice, with the counting (or the given) backend and with the arc backend."""
@@ -1707,7 +1709,6 @@ class TestDiscoPlan(unittest.TestCase):
 
     @parameterized.expand([[False], [True]])
     @requires_torch_compile
-    @requires_keyed_plan_compile
     def test_keyed_plan_compiles(self, fused):
         """
         A keyed plan's conv traces as a whole. A compiled call that misses the cache builds its
@@ -1737,7 +1738,6 @@ class TestDiscoPlan(unittest.TestCase):
             self.assertTrue(compare_tensors(f"weight grad, {name}", gw, results[0][2], atol=1e-6, rtol=1e-6))
 
     @requires_torch_compile
-    @requires_keyed_plan_compile
     def test_compiled_inference_does_not_poison_training(self):
         """Call state a compiled call builds under inference mode is not cached, so a later training call builds and trains."""
         conv, conv_arc = self._pair(4, 4, False, backend=_KeyedBackend)
